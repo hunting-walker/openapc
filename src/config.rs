@@ -1,0 +1,303 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::{app_error, AppResult};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpsDriverKind {
+    Mock,
+    Serial,
+    Usb,
+}
+
+impl UpsDriverKind {
+    pub fn parse(value: &str) -> AppResult<Self> {
+        match value.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "mock" => Ok(Self::Mock),
+            "serial" | "microlink_serial" => Ok(Self::Serial),
+            "usb" | "hidraw" | "microlink_usb" => Ok(Self::Usb),
+            _ => Err(app_error("expected UPS driver mock/serial/usb")),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mock => "mock",
+            Self::Serial => "serial",
+            Self::Usb => "usb",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentConfig {
+    pub ups_driver: UpsDriverKind,
+    pub poll_interval_secs: u64,
+    pub shutdown_delay_secs: u64,
+    pub shutdown_grace_secs: u64,
+    pub low_runtime_secs: u64,
+    pub low_battery_percent: u8,
+    pub event_log: Option<PathBuf>,
+    pub mock_state_file: Option<PathBuf>,
+    pub serial_port: Option<PathBuf>,
+    pub serial_baud_rate: Option<u32>,
+    pub usb_hidraw_path: Option<PathBuf>,
+    pub usb_report_id: u8,
+    pub usb_report_size: usize,
+    pub notify_all: bool,
+    pub execute_shutdown: bool,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            ups_driver: UpsDriverKind::Mock,
+            poll_interval_secs: 5,
+            shutdown_delay_secs: 60,
+            shutdown_grace_secs: 10,
+            low_runtime_secs: 300,
+            low_battery_percent: 15,
+            event_log: None,
+            mock_state_file: None,
+            serial_port: None,
+            serial_baud_rate: None,
+            usb_hidraw_path: None,
+            usb_report_id: 0,
+            usb_report_size: 64,
+            notify_all: false,
+            execute_shutdown: false,
+        }
+    }
+}
+
+impl AgentConfig {
+    pub fn from_optional_file(path: Option<&Path>) -> AppResult<Self> {
+        match path {
+            Some(path) => Self::from_file(path),
+            None => Ok(Self::default()),
+        }
+    }
+
+    pub fn from_file(path: &Path) -> AppResult<Self> {
+        let contents = fs::read_to_string(path)?;
+        Self::from_ini_str(&contents)
+    }
+
+    pub fn from_ini_str(contents: &str) -> AppResult<Self> {
+        let mut config = Self::default();
+        let mut section = String::new();
+
+        for (index, raw_line) in contents.lines().enumerate() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+
+            if line.starts_with('[') && line.ends_with(']') {
+                section = line[1..line.len() - 1].trim().to_ascii_lowercase();
+                continue;
+            }
+
+            let Some((raw_key, raw_value)) = line.split_once('=') else {
+                return Err(app_error(format!(
+                    "invalid config line {}: expected key=value",
+                    index + 1
+                )));
+            };
+
+            let key = normalize_key(&section, raw_key);
+            let value = clean_value(raw_value);
+            config.apply(&key, &value).map_err(|err| {
+                app_error(format!("invalid config line {} for {key}: {err}", index + 1))
+            })?;
+        }
+
+        Ok(config)
+    }
+
+    fn apply(&mut self, key: &str, value: &str) -> AppResult<()> {
+        match key {
+            "ups.driver" | "agent.driver" | "driver" => {
+                self.ups_driver = UpsDriverKind::parse(value)?
+            }
+            "agent.poll_interval_secs" | "agent.poll_interval" | "poll_interval_secs"
+            | "poll_interval" => self.poll_interval_secs = parse_u64(value)?,
+            "shutdown.delay_secs" | "shutdown.shutdown_delay_secs" | "shutdown_delay_secs"
+            | "shutdown_delay" => self.shutdown_delay_secs = parse_u64(value)?,
+            "shutdown.grace_secs" | "shutdown.shutdown_grace_secs" | "shutdown_grace_secs"
+            | "shutdown_grace" => self.shutdown_grace_secs = parse_u64(value)?,
+            "shutdown.execute" | "shutdown.execute_shutdown" | "execute_shutdown" => {
+                self.execute_shutdown = parse_bool(value)?
+            }
+            "ups.low_runtime_secs" | "low_runtime_secs" | "low_runtime" => {
+                self.low_runtime_secs = parse_u64(value)?
+            }
+            "ups.low_battery_percent" | "low_battery_percent" | "low_battery" => {
+                self.low_battery_percent = parse_percent(value)?
+            }
+            "events.event_log" | "event_log" | "log_file" => {
+                self.event_log = non_empty_path(value)
+            }
+            "ups.mock_state_file" | "mock_state_file" | "mock_state" => {
+                self.mock_state_file = non_empty_path(value)
+            }
+            "ups.serial_port" | "ups.serial_path" | "serial.port" | "serial.path"
+            | "serial_port" | "serial_path" => self.serial_port = non_empty_path(value),
+            "ups.serial_baud" | "ups.serial_baud_rate" | "serial.baud"
+            | "serial.baud_rate" | "serial_baud" | "serial_baud_rate" => {
+                self.serial_baud_rate = non_empty_u32(value)?
+            }
+            "ups.usb_hidraw_path" | "ups.usb_hidraw" | "usb.hidraw_path"
+            | "usb.hidraw" | "usb_hidraw_path" | "usb_hidraw" => {
+                self.usb_hidraw_path = non_empty_path(value)
+            }
+            "ups.usb_report_id" | "usb.report_id" | "usb_report_id" => {
+                self.usb_report_id = parse_u8(value)?
+            }
+            "ups.usb_report_size" | "usb.report_size" | "usb_report_size" => {
+                self.usb_report_size = parse_usize(value)?
+            }
+            "notify.all" | "notify_all" => self.notify_all = parse_bool(value)?,
+            _ => {}
+        }
+
+        Ok(())
+    }
+}
+
+fn normalize_key(section: &str, raw_key: &str) -> String {
+    let key = raw_key.trim().to_ascii_lowercase().replace('-', "_");
+    if section.is_empty() || key.contains('.') {
+        key
+    } else {
+        format!("{section}.{key}")
+    }
+}
+
+fn clean_value(raw_value: &str) -> String {
+    let value = raw_value.trim();
+    if value.len() >= 2 {
+        let bytes = value.as_bytes();
+        if (bytes[0] == b'"' && bytes[value.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[value.len() - 1] == b'\'')
+        {
+            return value[1..value.len() - 1].to_string();
+        }
+    }
+    value.to_string()
+}
+
+fn non_empty_path(value: &str) -> Option<PathBuf> {
+    if value.trim().is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(value))
+    }
+}
+
+fn parse_u64(value: &str) -> AppResult<u64> {
+    Ok(value.parse::<u64>()?)
+}
+
+fn parse_u8(value: &str) -> AppResult<u8> {
+    Ok(value.parse::<u8>()?)
+}
+
+fn parse_u32(value: &str) -> AppResult<u32> {
+    Ok(value.parse::<u32>()?)
+}
+
+fn parse_usize(value: &str) -> AppResult<usize> {
+    Ok(value.parse::<usize>()?)
+}
+
+fn non_empty_u32(value: &str) -> AppResult<Option<u32>> {
+    if value.trim().is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(parse_u32(value)?))
+    }
+}
+
+fn parse_percent(value: &str) -> AppResult<u8> {
+    let parsed = value.parse::<u8>()?;
+    if parsed > 100 {
+        return Err(app_error("percent must be between 0 and 100"));
+    }
+    Ok(parsed)
+}
+
+fn parse_bool(value: &str) -> AppResult<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(app_error("expected boolean value")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_grouped_agent_config() {
+        let config = AgentConfig::from_ini_str(
+            r#"
+            [agent]
+            poll_interval_secs = 2
+
+            [ups]
+            low_runtime_secs = 120
+            low_battery_percent = 20
+            mock_state_file = "/tmp/openapc-state.ini"
+
+            [shutdown]
+            delay_secs = 30
+            execute = yes
+
+            [notify]
+            all = true
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(config.poll_interval_secs, 2);
+        assert_eq!(config.ups_driver, UpsDriverKind::Mock);
+        assert_eq!(config.low_runtime_secs, 120);
+        assert_eq!(config.low_battery_percent, 20);
+        assert_eq!(config.shutdown_delay_secs, 30);
+        assert_eq!(
+            config.mock_state_file,
+            Some(PathBuf::from("/tmp/openapc-state.ini"))
+        );
+        assert!(config.execute_shutdown);
+        assert!(config.notify_all);
+    }
+
+    #[test]
+    fn parses_native_device_config() {
+        let config = AgentConfig::from_ini_str(
+            r#"
+            [ups]
+            driver = usb
+
+            [serial]
+            port = /dev/ttyUSB0
+            baud_rate = 57600
+
+            [usb]
+            hidraw = /dev/hidraw2
+            report_id = 1
+            report_size = 128
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(config.ups_driver, UpsDriverKind::Usb);
+        assert_eq!(config.serial_port, Some(PathBuf::from("/dev/ttyUSB0")));
+        assert_eq!(config.serial_baud_rate, Some(57_600));
+        assert_eq!(config.usb_hidraw_path, Some(PathBuf::from("/dev/hidraw2")));
+        assert_eq!(config.usb_report_id, 1);
+        assert_eq!(config.usb_report_size, 128);
+    }
+}

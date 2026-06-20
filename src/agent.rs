@@ -1,0 +1,428 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use crate::config::{AgentConfig, UpsDriverKind};
+use crate::events::{Event, EventKind, EventLogger};
+use crate::notify::{Notifier, NotifyTarget};
+use crate::shutdown::{self, ShutdownOperation, ShutdownRequest};
+use crate::ups::{LineState, MicroLinkUpsDriver, MockUpsDriver, UpsDriver, UpsSnapshot};
+use crate::AppResult;
+
+#[derive(Debug, Clone)]
+pub struct AgentOptions {
+    pub config_path: Option<PathBuf>,
+    pub mock_state_file: Option<PathBuf>,
+    pub ups_driver: Option<UpsDriverKind>,
+    pub serial_port: Option<PathBuf>,
+    pub serial_baud_rate: Option<u32>,
+    pub usb_hidraw_path: Option<PathBuf>,
+    pub usb_report_id: Option<u8>,
+    pub usb_report_size: Option<usize>,
+    pub once: bool,
+    pub execute_shutdown: bool,
+    pub poll_interval_secs: Option<u64>,
+    pub shutdown_delay_secs: Option<u64>,
+}
+
+impl AgentOptions {
+    pub fn from_env_args() -> AppResult<Self> {
+        let mut options = Self {
+            config_path: None,
+            mock_state_file: None,
+            ups_driver: None,
+            serial_port: None,
+            serial_baud_rate: None,
+            usb_hidraw_path: None,
+            usb_report_id: None,
+            usb_report_size: None,
+            once: false,
+            execute_shutdown: false,
+            poll_interval_secs: None,
+            shutdown_delay_secs: None,
+        };
+
+        let mut args = std::env::args().skip(1);
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--config" => options.config_path = args.next().map(PathBuf::from),
+                "--mock-state" => options.mock_state_file = args.next().map(PathBuf::from),
+                "--driver" | "--ups-driver" => {
+                    let value = expect_string_value(&arg, args.next())?;
+                    options.ups_driver = Some(UpsDriverKind::parse(&value)?);
+                }
+                "--serial-port" | "--serial-path" => {
+                    options.serial_port = Some(PathBuf::from(expect_string_value(
+                        &arg,
+                        args.next(),
+                    )?))
+                }
+                "--serial-baud" | "--serial-baud-rate" | "--baud" => {
+                    options.serial_baud_rate = Some(expect_u32_value(&arg, args.next())?)
+                }
+                "--usb-hidraw" | "--usb-hidraw-path" | "--hidraw" => {
+                    options.usb_hidraw_path = Some(PathBuf::from(expect_string_value(
+                        &arg,
+                        args.next(),
+                    )?))
+                }
+                "--usb-report-id" => {
+                    options.usb_report_id = Some(expect_u8_value(&arg, args.next())?)
+                }
+                "--usb-report-size" => {
+                    options.usb_report_size = Some(expect_usize_value(&arg, args.next())?)
+                }
+                "--once" => options.once = true,
+                "--execute-shutdown" => options.execute_shutdown = true,
+                "--poll-seconds" => {
+                    options.poll_interval_secs =
+                        Some(expect_u64_value("--poll-seconds", args.next())?)
+                }
+                "--shutdown-delay" => {
+                    options.shutdown_delay_secs =
+                        Some(expect_u64_value("--shutdown-delay", args.next())?)
+                }
+                "-h" | "--help" => {
+                    print_agent_usage();
+                    std::process::exit(0);
+                }
+                _ => return Err(crate::app_error(format!("unknown argument: {arg}"))),
+            }
+        }
+
+        Ok(options)
+    }
+}
+
+pub fn run_from_options(options: AgentOptions) -> AppResult<()> {
+    let mut config = AgentConfig::from_optional_file(options.config_path.as_deref())?;
+    if let Some(path) = options.mock_state_file {
+        config.mock_state_file = Some(path);
+    }
+    if let Some(driver) = options.ups_driver {
+        config.ups_driver = driver;
+    }
+    if let Some(path) = options.serial_port {
+        config.serial_port = Some(path);
+    }
+    if let Some(baud_rate) = options.serial_baud_rate {
+        config.serial_baud_rate = Some(baud_rate);
+    }
+    if let Some(path) = options.usb_hidraw_path {
+        config.usb_hidraw_path = Some(path);
+    }
+    if let Some(report_id) = options.usb_report_id {
+        config.usb_report_id = report_id;
+    }
+    if let Some(report_size) = options.usb_report_size {
+        config.usb_report_size = report_size;
+    }
+    if let Some(seconds) = options.poll_interval_secs {
+        config.poll_interval_secs = seconds;
+    }
+    if let Some(seconds) = options.shutdown_delay_secs {
+        config.shutdown_delay_secs = seconds;
+    }
+    if options.execute_shutdown {
+        config.execute_shutdown = true;
+    }
+
+    let driver = build_ups_driver(&config)?;
+    let logger = EventLogger::new(config.event_log.clone());
+    let notifier = Notifier::default();
+    let target = if config.notify_all {
+        NotifyTarget::All
+    } else {
+        NotifyTarget::Users(Vec::new())
+    };
+
+    run_agent(config, driver, logger, notifier, target, options.once)
+}
+
+fn build_ups_driver(config: &AgentConfig) -> AppResult<Box<dyn UpsDriver>> {
+    match config.ups_driver {
+        UpsDriverKind::Mock => Ok(Box::new(MockUpsDriver::new(config.mock_state_file.clone()))),
+        UpsDriverKind::Serial => build_serial_ups_driver(config),
+        UpsDriverKind::Usb => build_usb_ups_driver(config),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn build_serial_ups_driver(config: &AgentConfig) -> AppResult<Box<dyn UpsDriver>> {
+    let path = config.serial_port.as_ref().ok_or_else(|| {
+        crate::app_error("serial UPS driver requires serial.port or --serial-port")
+    })?;
+    let translator =
+        crate::linux::open_microlink_serial_auto(path, config.serial_baud_rate, None)?;
+    Ok(Box::new(
+        MicroLinkUpsDriver::new("microlink-serial", translator).with_pending_blob(),
+    ))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn build_serial_ups_driver(_config: &AgentConfig) -> AppResult<Box<dyn UpsDriver>> {
+    Err(crate::app_error(
+        "serial UPS driver is currently implemented for Linux only",
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn build_usb_ups_driver(config: &AgentConfig) -> AppResult<Box<dyn UpsDriver>> {
+    let translator = if let Some(path) = &config.usb_hidraw_path {
+        crate::linux::open_microlink_hidraw(
+            path,
+            config.usb_report_id,
+            config.usb_report_size,
+        )?
+    } else {
+        crate::linux::open_first_microlink_hidraw(config.usb_report_id, config.usb_report_size)?
+    };
+
+    Ok(Box::new(MicroLinkUpsDriver::new("microlink-usb", translator)))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn build_usb_ups_driver(_config: &AgentConfig) -> AppResult<Box<dyn UpsDriver>> {
+    Err(crate::app_error(
+        "USB hidraw UPS driver is currently implemented for Linux only",
+    ))
+}
+
+pub fn run_agent<D: UpsDriver>(
+    config: AgentConfig,
+    mut driver: D,
+    logger: EventLogger,
+    notifier: Notifier,
+    notify_target: NotifyTarget,
+    once: bool,
+) -> AppResult<()> {
+    let shutdown_scheduled = Arc::new(AtomicBool::new(false));
+    let mut previous: Option<UpsSnapshot> = None;
+
+    logger.log(&Event::new(
+        EventKind::Info,
+        format!("openapc-agent started with {} UPS driver", driver.name()),
+    ))?;
+
+    loop {
+        let snapshot = match driver.snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
+                logger.log(&Event::new(
+                    EventKind::CommunicationLost,
+                    format!("UPS snapshot failed: {err}"),
+                ))?;
+                if once {
+                    return Err(err);
+                }
+                thread::sleep(Duration::from_secs(config.poll_interval_secs));
+                continue;
+            }
+        };
+
+        emit_state_events(
+            &config,
+            &logger,
+            &notifier,
+            &notify_target,
+            previous.as_ref(),
+            &snapshot,
+        )?;
+
+        if should_shutdown(&config, &snapshot)
+            && !shutdown_scheduled.swap(true, Ordering::SeqCst)
+        {
+            schedule_shutdown(&config, &logger, shutdown_scheduled.clone())?;
+        }
+
+        previous = Some(snapshot);
+
+        if once {
+            break;
+        }
+
+        thread::sleep(Duration::from_secs(config.poll_interval_secs));
+    }
+
+    Ok(())
+}
+
+fn emit_state_events(
+    config: &AgentConfig,
+    logger: &EventLogger,
+    notifier: &Notifier,
+    notify_target: &NotifyTarget,
+    previous: Option<&UpsSnapshot>,
+    current: &UpsSnapshot,
+) -> AppResult<()> {
+    let changed = previous
+        .map(|snapshot| snapshot.line_state != current.line_state)
+        .unwrap_or(true);
+
+    if changed {
+        match current.line_state {
+            LineState::Online => {
+                let event = Event::new(EventKind::Online, "UPS input power is online");
+                logger.log(&event)?;
+            }
+            LineState::OnBattery => {
+                let event = Event::new(EventKind::OnBattery, "UPS is running on battery");
+                logger.log(&event)?;
+                let _ = notifier.notify(notify_target, "OpenAPC", &event.message);
+            }
+            LineState::Unknown => {
+                let event = Event::new(EventKind::CommunicationLost, "UPS line state is unknown");
+                logger.log(&event)?;
+            }
+        }
+    }
+
+    if crossed_percent_threshold(
+        previous.and_then(|snapshot| snapshot.battery_capacity_percent),
+        current.battery_capacity_percent,
+        config.low_battery_percent,
+    ) {
+        logger.log(&Event::new(
+            EventKind::LowBattery,
+            format!(
+                "UPS battery capacity is {}%",
+                current.battery_capacity_percent.unwrap_or(0)
+            ),
+        ))?;
+    }
+
+    if crossed_runtime_threshold(
+        previous.and_then(|snapshot| snapshot.runtime_remaining_secs),
+        current.runtime_remaining_secs,
+        config.low_runtime_secs,
+    ) {
+        logger.log(&Event::new(
+            EventKind::RuntimeLow,
+            format!(
+                "UPS runtime remaining is {} seconds",
+                current.runtime_remaining_secs.unwrap_or(0)
+            ),
+        ))?;
+    }
+
+    Ok(())
+}
+
+fn crossed_percent_threshold(previous: Option<u8>, current: Option<u8>, threshold: u8) -> bool {
+    let Some(current) = current else {
+        return false;
+    };
+    if current > threshold {
+        return false;
+    }
+    previous.map(|value| value > threshold).unwrap_or(true)
+}
+
+fn crossed_runtime_threshold(previous: Option<u64>, current: Option<u64>, threshold: u64) -> bool {
+    let Some(current) = current else {
+        return false;
+    };
+    if current > threshold {
+        return false;
+    }
+    previous.map(|value| value > threshold).unwrap_or(true)
+}
+
+fn should_shutdown(config: &AgentConfig, snapshot: &UpsSnapshot) -> bool {
+    if snapshot.line_state != LineState::OnBattery {
+        return false;
+    }
+
+    let battery_low = snapshot
+        .battery_capacity_percent
+        .map(|percent| percent <= config.low_battery_percent)
+        .unwrap_or(false);
+    let runtime_low = snapshot
+        .runtime_remaining_secs
+        .map(|seconds| seconds <= config.low_runtime_secs)
+        .unwrap_or(false);
+
+    battery_low || runtime_low
+}
+
+fn schedule_shutdown(
+    config: &AgentConfig,
+    logger: &EventLogger,
+    scheduled: Arc<AtomicBool>,
+) -> AppResult<()> {
+    let request = ShutdownRequest {
+        delay_secs: config.shutdown_delay_secs,
+        grace_secs: config.shutdown_grace_secs,
+        message: "OpenAPC has initiated a system shutdown.".to_string(),
+        execute: config.execute_shutdown,
+        operation: ShutdownOperation::Halt,
+    };
+
+    logger.log(&Event::new(
+        EventKind::ShutdownScheduled,
+        format!(
+            "shutdown scheduled in {} seconds (execute={})",
+            request.delay_secs.saturating_add(request.grace_secs),
+            request.execute
+        ),
+    ))?;
+
+    thread::spawn(move || {
+        let result = shutdown::run_after_delay(request);
+        if result.is_err() {
+            scheduled.store(false, Ordering::SeqCst);
+        }
+    });
+
+    Ok(())
+}
+
+fn expect_string_value(name: &str, value: Option<String>) -> AppResult<String> {
+    let value = value.ok_or_else(|| crate::app_error(format!("{name} requires a value")))?;
+    Ok(value)
+}
+
+fn expect_u64_value(name: &str, value: Option<String>) -> AppResult<u64> {
+    Ok(expect_string_value(name, value)?.parse::<u64>()?)
+}
+
+fn expect_u32_value(name: &str, value: Option<String>) -> AppResult<u32> {
+    Ok(expect_string_value(name, value)?.parse::<u32>()?)
+}
+
+fn expect_u8_value(name: &str, value: Option<String>) -> AppResult<u8> {
+    Ok(expect_string_value(name, value)?.parse::<u8>()?)
+}
+
+fn expect_usize_value(name: &str, value: Option<String>) -> AppResult<usize> {
+    Ok(expect_string_value(name, value)?.parse::<usize>()?)
+}
+
+pub fn print_agent_usage() {
+    println!(
+        "Usage: openapc-agent [--config PATH] [--driver mock|serial|usb] [--serial-port PATH] [--serial-baud N] [--usb-hidraw PATH] [--once] [--poll-seconds N] [--shutdown-delay N] [--execute-shutdown]"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_threshold_fires_only_when_crossed_or_initially_low() {
+        assert!(crossed_percent_threshold(None, Some(10), 15));
+        assert!(crossed_percent_threshold(Some(20), Some(10), 15));
+        assert!(!crossed_percent_threshold(Some(10), Some(9), 15));
+        assert!(!crossed_percent_threshold(Some(20), Some(30), 15));
+    }
+
+    #[test]
+    fn runtime_threshold_fires_only_when_crossed_or_initially_low() {
+        assert!(crossed_runtime_threshold(None, Some(60), 120));
+        assert!(crossed_runtime_threshold(Some(180), Some(60), 120));
+        assert!(!crossed_runtime_threshold(Some(60), Some(30), 120));
+        assert!(!crossed_runtime_threshold(Some(180), Some(240), 120));
+    }
+}
