@@ -314,8 +314,7 @@ impl<T: Read + Write> SerialStreamTranslator<T> {
             row_size: DEFAULT_ROW_SIZE,
             device_open: false,
             baud_rate,
-            delay_between_write_and_read_ms: delay_override_ms
-                .unwrap_or(DEFAULT_SERIAL_DELAY_MS),
+            delay_between_write_and_read_ms: delay_override_ms.unwrap_or(DEFAULT_SERIAL_DELAY_MS),
         }
     }
 
@@ -681,7 +680,8 @@ impl DescriptorUsage {
         Ok(Self {
             fqun: format!("{path}{id:X}"),
             id,
-            offset: usize::try_from(offset).map_err(|_| app_error("negative descriptor usage offset"))?,
+            offset: usize::try_from(offset)
+                .map_err(|_| app_error("negative descriptor usage offset"))?,
             row_size,
             size: 2,
             bitmask: None,
@@ -785,9 +785,11 @@ fn unsigned_be(bytes: &[u8]) -> Option<u64> {
     if bytes.is_empty() || bytes.len() > 8 {
         return None;
     }
-    Some(bytes.iter().fold(0u64, |value, byte| {
-        (value << 8) | u64::from(*byte)
-    }))
+    Some(
+        bytes
+            .iter()
+            .fold(0u64, |value, byte| (value << 8) | u64::from(*byte)),
+    )
 }
 
 struct DescriptorParser<'a> {
@@ -1120,7 +1122,8 @@ impl<'a> DescriptorParser<'a> {
         offset: isize,
         usages: &mut [DescriptorUsage],
     ) -> AppResult<()> {
-        let offset = usize::try_from(offset).map_err(|_| app_error("negative descriptor usage offset"))?;
+        let offset =
+            usize::try_from(offset).map_err(|_| app_error("negative descriptor usage offset"))?;
         if let Some(usage) = self.current_usage.as_mut() {
             usage.offset = offset;
         }
@@ -1135,7 +1138,8 @@ impl<'a> DescriptorParser<'a> {
         offset: isize,
         usages: &mut [DescriptorUsage],
     ) -> AppResult<()> {
-        let offset = usize::try_from(offset).map_err(|_| app_error("negative descriptor usage offset"))?;
+        let offset =
+            usize::try_from(offset).map_err(|_| app_error("negative descriptor usage offset"))?;
         if let Some(usage) = self.previous_usage.as_mut() {
             usage.offset = offset;
         }
@@ -1166,13 +1170,14 @@ impl<'a> DescriptorParser<'a> {
 
     fn close_atomic(&mut self, usages: &mut [DescriptorUsage]) -> AppResult<()> {
         if self.previous_usage.is_some() {
-            let remaining = self.row_size as isize
-                - (self.atomic_described_start % self.row_size as isize);
+            let remaining =
+                self.row_size as isize - (self.atomic_described_start % self.row_size as isize);
             let atomic_size = self.usage_offset - self.atomic_described_start;
             if remaining < atomic_size {
                 for index in &self.atomic_usage_indices {
-                    usages[*index].offset = usize::try_from(usages[*index].offset as isize + remaining)
-                        .map_err(|_| app_error("negative atomic descriptor usage offset"))?;
+                    usages[*index].offset =
+                        usize::try_from(usages[*index].offset as isize + remaining)
+                            .map_err(|_| app_error("negative atomic descriptor usage offset"))?;
                 }
                 self.usage_offset += remaining;
             }
@@ -1262,7 +1267,9 @@ pub fn parse_usb_report(report: &[u8], row_length: &mut usize) -> AppResult<Row>
         .checked_add(row_len)
         .ok_or_else(|| app_error("USB microlink report length overflow"))?;
     if report.len() < end {
-        return Err(app_error("USB microlink report does not contain a complete row"));
+        return Err(app_error(
+            "USB microlink report does not contain a complete row",
+        ));
     }
 
     Row::parse(&report[1..end])
@@ -1537,7 +1544,10 @@ mod tests {
         .unwrap();
         let mut blob = Blob::default();
         assert!(blob.init(row0));
-        assert!(blob.set_row(Row::from_data(1, &[9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20])));
+        assert!(blob.set_row(Row::from_data(
+            1,
+            &[9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+        )));
 
         assert_eq!(
             blob.copy_device_descriptor_range(10, 4).unwrap(),
@@ -1550,8 +1560,7 @@ mod tests {
     fn parses_descriptor_usages_and_reads_described_data() {
         let mut row0_data = vec![10, 32, 2, 0x12, 0x34, 5, 8, 0, 1, 0, 1, 0];
         row0_data.extend_from_slice(&[
-            0xF8, 0x02, 0xFE, 0x04, 0xFE, 0x09, 0x44, 0xFC, 0x08, 0xFF, 0xFF, 0xFF,
-            0xF6,
+            0xF8, 0x02, 0xFE, 0x04, 0xFE, 0x09, 0x44, 0xFC, 0x08, 0xFF, 0xFF, 0xFF, 0xF6,
         ]);
         row0_data.resize(32, 0);
         let row0 = Row0::parse(Row::from_data(0, &row0_data)).unwrap();
@@ -1682,8 +1691,7 @@ mod tests {
     fn serial_stream_translator_tracks_open_state_and_rw() {
         let row0 = Row::from_data(0, &[1, 12, 2, 0x12, 0x34, 5, 8, 0, 2, 0, 0, 8]);
         let cursor = std::io::Cursor::new(row0.raw().to_vec());
-        let mut translator =
-            SerialStreamTranslator::new(cursor, LOW_SERIAL_BAUD_RATE, Some(55));
+        let mut translator = SerialStreamTranslator::new(cursor, LOW_SERIAL_BAUD_RATE, Some(55));
 
         assert!(!translator.is_device_open());
         assert!(!translator.write_single_byte_command(NAK).unwrap());
@@ -1701,7 +1709,10 @@ mod tests {
 
         let output = translator.into_inner().into_inner();
         assert_eq!(output[row0.raw().len()], NAK);
-        assert_eq!(&output[row0.raw().len() + 1..row0.raw().len() + 4], &[1, 0, 2]);
+        assert_eq!(
+            &output[row0.raw().len() + 1..row0.raw().len() + 4],
+            &[1, 0, 2]
+        );
     }
 
     #[test]

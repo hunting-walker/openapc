@@ -258,7 +258,9 @@ pub struct HidrawMicroLinkTranslator {
 impl HidrawMicroLinkTranslator {
     pub fn open(path: impl AsRef<Path>, report_id: u8, report_size: usize) -> AppResult<Self> {
         if report_size < 10 {
-            return Err(app_error("hidraw microlink report size must be at least 10"));
+            return Err(app_error(
+                "hidraw microlink report size must be at least 10",
+            ));
         }
 
         let file = OpenOptions::new()
@@ -566,7 +568,10 @@ mod tests {
             "#,
         );
 
-        assert_eq!(find_uevent_value(&values, "HID_NAME").as_deref(), Some("American Power Conversion UPS"));
+        assert_eq!(
+            find_uevent_value(&values, "HID_NAME").as_deref(),
+            Some("American Power Conversion UPS")
+        );
         assert!(is_apc_hid_id("0003:0000051D:00000003"));
         assert!(is_apc_hid_id("0003:051d:0002"));
         assert!(!is_apc_hid_id("0003:046D:0001"));

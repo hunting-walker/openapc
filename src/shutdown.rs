@@ -87,7 +87,9 @@ pub fn execute_now(request: &ShutdownRequest) -> AppResult<PlannedCommand> {
         return Ok(planned);
     }
 
-    let status = Command::new(&planned.program).args(&planned.args).status()?;
+    let status = Command::new(&planned.program)
+        .args(&planned.args)
+        .status()?;
     if !status.success() {
         return Err(app_error(format!(
             "{} exited with {status}",

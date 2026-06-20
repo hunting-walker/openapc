@@ -108,7 +108,10 @@ impl AgentConfig {
             let key = normalize_key(&section, raw_key);
             let value = clean_value(raw_value);
             config.apply(&key, &value).map_err(|err| {
-                app_error(format!("invalid config line {} for {key}: {err}", index + 1))
+                app_error(format!(
+                    "invalid config line {} for {key}: {err}",
+                    index + 1
+                ))
             })?;
         }
 
@@ -120,11 +123,17 @@ impl AgentConfig {
             "ups.driver" | "agent.driver" | "driver" => {
                 self.ups_driver = UpsDriverKind::parse(value)?
             }
-            "agent.poll_interval_secs" | "agent.poll_interval" | "poll_interval_secs"
+            "agent.poll_interval_secs"
+            | "agent.poll_interval"
+            | "poll_interval_secs"
             | "poll_interval" => self.poll_interval_secs = parse_u64(value)?,
-            "shutdown.delay_secs" | "shutdown.shutdown_delay_secs" | "shutdown_delay_secs"
+            "shutdown.delay_secs"
+            | "shutdown.shutdown_delay_secs"
+            | "shutdown_delay_secs"
             | "shutdown_delay" => self.shutdown_delay_secs = parse_u64(value)?,
-            "shutdown.grace_secs" | "shutdown.shutdown_grace_secs" | "shutdown_grace_secs"
+            "shutdown.grace_secs"
+            | "shutdown.shutdown_grace_secs"
+            | "shutdown_grace_secs"
             | "shutdown_grace" => self.shutdown_grace_secs = parse_u64(value)?,
             "shutdown.execute" | "shutdown.execute_shutdown" | "execute_shutdown" => {
                 self.execute_shutdown = parse_bool(value)?
@@ -135,22 +144,24 @@ impl AgentConfig {
             "ups.low_battery_percent" | "low_battery_percent" | "low_battery" => {
                 self.low_battery_percent = parse_percent(value)?
             }
-            "events.event_log" | "event_log" | "log_file" => {
-                self.event_log = non_empty_path(value)
-            }
+            "events.event_log" | "event_log" | "log_file" => self.event_log = non_empty_path(value),
             "ups.mock_state_file" | "mock_state_file" | "mock_state" => {
                 self.mock_state_file = non_empty_path(value)
             }
             "ups.serial_port" | "ups.serial_path" | "serial.port" | "serial.path"
             | "serial_port" | "serial_path" => self.serial_port = non_empty_path(value),
-            "ups.serial_baud" | "ups.serial_baud_rate" | "serial.baud"
-            | "serial.baud_rate" | "serial_baud" | "serial_baud_rate" => {
-                self.serial_baud_rate = non_empty_u32(value)?
-            }
-            "ups.usb_hidraw_path" | "ups.usb_hidraw" | "usb.hidraw_path"
-            | "usb.hidraw" | "usb_hidraw_path" | "usb_hidraw" => {
-                self.usb_hidraw_path = non_empty_path(value)
-            }
+            "ups.serial_baud"
+            | "ups.serial_baud_rate"
+            | "serial.baud"
+            | "serial.baud_rate"
+            | "serial_baud"
+            | "serial_baud_rate" => self.serial_baud_rate = non_empty_u32(value)?,
+            "ups.usb_hidraw_path"
+            | "ups.usb_hidraw"
+            | "usb.hidraw_path"
+            | "usb.hidraw"
+            | "usb_hidraw_path"
+            | "usb_hidraw" => self.usb_hidraw_path = non_empty_path(value),
             "ups.usb_report_id" | "usb.report_id" | "usb_report_id" => {
                 self.usb_report_id = parse_u8(value)?
             }

@@ -7,8 +7,8 @@ use std::time::Duration;
 use crate::microlink::{
     descriptor_bpi_value, descriptor_string_value, descriptor_unsigned_value,
     parse_device_descriptor_usages, Blob, DeviceTranslator, MicroLinkBlobReader,
-    FQUN_BATTERY_CAPACITY, FQUN_MODEL_NAME, FQUN_OUTPUT_LOAD_PERCENT,
-    FQUN_RUNTIME_REMAINING, FQUN_SERIAL_NUMBER, FQUN_UPS_STATUS, NAK,
+    FQUN_BATTERY_CAPACITY, FQUN_MODEL_NAME, FQUN_OUTPUT_LOAD_PERCENT, FQUN_RUNTIME_REMAINING,
+    FQUN_SERIAL_NUMBER, FQUN_UPS_STATUS, NAK,
 };
 use crate::{app_error, AppResult};
 
@@ -186,7 +186,9 @@ pub fn snapshot_from_microlink_blob(blob: &Blob) -> UpsSnapshot {
     let status_value = descriptor_unsigned_value(blob, &usages, FQUN_UPS_STATUS);
 
     UpsSnapshot {
-        line_state: status_value.map(line_state_from_status).unwrap_or(LineState::Unknown),
+        line_state: status_value
+            .map(line_state_from_status)
+            .unwrap_or(LineState::Unknown),
         battery_capacity_percent: descriptor_bpi_value(blob, &usages, FQUN_BATTERY_CAPACITY, 9)
             .and_then(percent_from_float),
         runtime_remaining_secs: descriptor_unsigned_value(blob, &usages, FQUN_RUNTIME_REMAINING),
@@ -357,16 +359,14 @@ mod tests {
     fn snapshot_blob(status: u16) -> Blob {
         let mut row0_data = vec![10, 64, 2, 0x12, 0x34, 5, 8, 0, 1, 0, 1, 0];
         row0_data.extend_from_slice(&[
-            0xF8, 0x02, 0xFE, 0x04, 0xFE, 0x09, 0x44, 0xFC, 0x08, 0x40, 0xFC, 0x08,
-            0xFF, 0xFE, 0x05, 0x9F, 0xFC, 0x04, 0x20, 0xFC, 0x02, 0xFF, 0xFE, 0x07,
-            0x28, 0xFC, 0x02, 0xFF, 0x0A, 0xFC, 0x02, 0xFF, 0xFF, 0xF6,
+            0xF8, 0x02, 0xFE, 0x04, 0xFE, 0x09, 0x44, 0xFC, 0x08, 0x40, 0xFC, 0x08, 0xFF, 0xFE,
+            0x05, 0x9F, 0xFC, 0x04, 0x20, 0xFC, 0x02, 0xFF, 0xFE, 0x07, 0x28, 0xFC, 0x02, 0xFF,
+            0x0A, 0xFC, 0x02, 0xFF, 0xFF, 0xF6,
         ]);
         row0_data.resize(64, 0);
 
-        let row0 = crate::microlink::Row0::parse(crate::microlink::Row::from_data(
-            0, &row0_data,
-        ))
-        .unwrap();
+        let row0 =
+            crate::microlink::Row0::parse(crate::microlink::Row::from_data(0, &row0_data)).unwrap();
         let mut blob = Blob::default();
         assert!(blob.init(row0));
 
