@@ -21,6 +21,7 @@ fn main() {
 struct Options {
     device: Option<PathBuf>,
     allow_write: bool,
+    allow_power_off: bool,
     command: Command,
 }
 
@@ -30,10 +31,12 @@ enum Command {
     List,
     Read { target: HidTarget },
     Write { target: HidTarget, value: i32 },
+    ShutdownTarget,
+    ShutdownAfterDelay { seconds: i32 },
 }
 
 #[cfg(target_os = "linux")]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HidTarget {
     Usage(u32),
     Path { collection: u32, usage_code: u32 },
@@ -96,6 +99,26 @@ fn run() -> AppResult<()> {
                 target_name(target)
             );
         }
+        Command::ShutdownTarget => {
+            let target = choose_shutdown_target(&driver)?;
+            let current = read_target(&driver, target)?;
+            println!("target={} current={current}", target_name(target));
+        }
+        Command::ShutdownAfterDelay { seconds } => {
+            if !options.allow_power_off {
+                return Err(app_error(
+                    "shutdown-after-delay requires --allow-power-off; this may turn UPS output off",
+                ));
+            }
+            let target = choose_shutdown_target(&driver)?;
+            let value = shutdown_write_value(target, seconds);
+            write_target(&driver, target, value)?;
+            let current = read_target(&driver, target)?;
+            println!(
+                "target={} delay_secs={seconds} written={value} current={current}",
+                target_name(target)
+            );
+        }
     }
 
     Ok(())
@@ -106,6 +129,7 @@ impl Options {
     fn from_env_args() -> AppResult<Self> {
         let mut device = None;
         let mut allow_write = false;
+        let mut allow_power_off = false;
         let mut positional = Vec::new();
         let mut args = std::env::args().skip(1);
 
@@ -115,6 +139,7 @@ impl Options {
                     device = Some(PathBuf::from(expect_string_value(&arg, args.next())?));
                 }
                 "--allow-write" => allow_write = true,
+                "--allow-power-off" => allow_power_off = true,
                 "-h" | "--help" => {
                     print_usage();
                     std::process::exit(0);
@@ -130,6 +155,7 @@ impl Options {
         Ok(Self {
             device,
             allow_write,
+            allow_power_off,
             command,
         })
     }
@@ -148,9 +174,19 @@ fn parse_command(args: &[String]) -> AppResult<Command> {
                 .parse::<i32>()
                 .map_err(|_| app_error(format!("invalid i32 value: {value}")))?,
         }),
+        [command] if command == "shutdown-target" => Ok(Command::ShutdownTarget),
+        [command, seconds] if command == "shutdown-after-delay" => {
+            let seconds = seconds
+                .parse::<i32>()
+                .map_err(|_| app_error(format!("invalid delay seconds: {seconds}")))?;
+            if seconds < 0 {
+                return Err(app_error("delay seconds must be non-negative"));
+            }
+            Ok(Command::ShutdownAfterDelay { seconds })
+        }
         [] => Err(app_error("missing command; use list, read, or write")),
         _ => Err(app_error(
-            "invalid command; use list, read USAGE, or write USAGE VALUE",
+            "invalid command; use list, read TARGET, write TARGET VALUE, shutdown-target, or shutdown-after-delay SECONDS",
         )),
     }
 }
@@ -225,6 +261,57 @@ fn write_target(
             collection,
             usage_code,
         } => driver.write_hid_path(collection, usage_code, value),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn choose_shutdown_target(
+    driver: &openapc::linux::HiddevStandardUpsDriver,
+) -> AppResult<HidTarget> {
+    let fixed_command = pc_path_target(0xff86, 0x05, 0xff86, 0x7c);
+    let power_summary_delay = pc_path_target(0x84, 0x24, 0x84, 0x57);
+    if read_target(driver, fixed_command).is_ok()
+        && read_target(driver, power_summary_delay).is_ok()
+    {
+        return Ok(power_summary_delay);
+    }
+
+    for target in [
+        pc_path_target(0xff86, 0x05, 0xff86, 0x7d),
+        fixed_command,
+        pc_path_target(0x84, 0x1c, 0xff86, 0x7d),
+        pc_path_target(0xff86, 0x05, 0x84, 0x57),
+        pc_path_target(0x84, 0x1c, 0x84, 0x57),
+    ] {
+        if read_target(driver, target).is_ok() {
+            return Ok(target);
+        }
+    }
+
+    Err(app_error(
+        "no PowerChute-compatible UPS shutdown HID path is available",
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn shutdown_write_value(target: HidTarget, seconds: i32) -> i32 {
+    if target == pc_path_target(0xff86, 0x05, 0xff86, 0x7c) {
+        1
+    } else {
+        seconds
+    }
+}
+
+#[cfg(target_os = "linux")]
+const fn pc_path_target(
+    collection_page: u32,
+    collection_usage: u32,
+    usage_page: u32,
+    usage: u32,
+) -> HidTarget {
+    HidTarget::Path {
+        collection: (collection_page << 16) | collection_usage,
+        usage_code: (usage_page << 16) | usage,
     }
 }
 
@@ -378,6 +465,8 @@ fn print_usage() {
   openapc-upsctl [--device /dev/usb/hiddevN] list
   openapc-upsctl [--device /dev/usb/hiddevN] read TARGET
   openapc-upsctl [--device /dev/usb/hiddevN] --allow-write write TARGET VALUE
+  openapc-upsctl [--device /dev/usb/hiddevN] shutdown-target
+  openapc-upsctl [--device /dev/usb/hiddevN] --allow-power-off shutdown-after-delay SECONDS
 
 TARGET can be a HID usage code such as 0x00840057 or a PowerChute HID path
 such as 0x84:0x1c:0x84:0x57."
