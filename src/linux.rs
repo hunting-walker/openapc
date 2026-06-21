@@ -12,6 +12,7 @@ use crate::microlink::{
     SerialStreamTranslator, DEFAULT_SERIAL_DELAY_MS, HIGH_SERIAL_BAUD_RATE, LOW_SERIAL_BAUD_RATE,
     NAK,
 };
+use crate::ups::{LineState, UpsDriver, UpsSnapshot};
 use crate::upslink::{UpsLinkDriver, UPSLINK_SERIAL_BAUD_RATE};
 use crate::{app_error, AppResult};
 
@@ -49,9 +50,18 @@ const B9600: u32 = 0o0000015;
 const B57600: u32 = 0o010001;
 const B115200: u32 = 0o010002;
 
+const HID_REPORT_ID_FIRST: u32 = 0x0000_0100;
+const HID_REPORT_ID_NEXT: u32 = 0x0000_0200;
+const HID_REPORT_TYPE_INPUT: u32 = 1;
 const HID_REPORT_TYPE_OUTPUT: u32 = 2;
+const HID_REPORT_TYPE_FEATURE: u32 = 3;
 const HIDIOCGDEVINFO: c_ulong = 0x801c_4803;
+const HIDIOCINITREPORT: c_ulong = 0x4805;
 const HIDIOCSREPORT: c_ulong = 0x400c_4808;
+const HIDIOCGREPORTINFO: c_ulong = 0xc00c_4809;
+const HIDIOCGFIELDINFO: c_ulong = 0xc038_480a;
+const HIDIOCGUSAGE: c_ulong = 0xc018_480b;
+const HIDIOCGUCODE: c_ulong = 0xc018_480d;
 const HIDIOCSUSAGES: c_ulong = 0x501c_4814;
 const APC_VENDOR_ID: u16 = 0x051d;
 const APC_HIDDEV_MICROLINK_USAGE: u32 = 0xff86_00fd;
@@ -59,6 +69,11 @@ const APC_HIDDEV_DEFAULT_INPUT_REPORT_ID: u8 = 0x89;
 const APC_HIDDEV_DEFAULT_OUTPUT_REPORT_ID: u8 = 0x90;
 const APC_HIDDEV_DEFAULT_REPORT_SIZE: usize = 64;
 const HIDDEV_MAX_MULTI_USAGES: usize = 1024;
+const HID_USAGE_BATTERY_REMAINING_CAPACITY: u32 = 0x0085_0066;
+const HID_USAGE_BATTERY_RUNTIME_TO_EMPTY: u32 = 0x0085_0068;
+const HID_USAGE_BATTERY_DISCHARGING: u32 = 0x0085_0045;
+const HID_USAGE_BATTERY_AC_PRESENT: u32 = 0x0085_00d0;
+const HID_USAGE_POWER_PERCENT_LOAD: u32 = 0x0084_0035;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -106,6 +121,25 @@ struct HiddevReportInfo {
     report_type: u32,
     report_id: u32,
     num_fields: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct HiddevFieldInfo {
+    report_type: u32,
+    report_id: u32,
+    field_index: u32,
+    maxusage: u32,
+    flags: u32,
+    physical: u32,
+    logical: u32,
+    application: u32,
+    logical_minimum: i32,
+    logical_maximum: i32,
+    physical_minimum: i32,
+    physical_maximum: i32,
+    unit_exponent: u32,
+    unit: u32,
 }
 
 #[repr(C)]
@@ -617,6 +651,111 @@ impl DeviceTranslator for HiddevMicroLinkTranslator {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct HiddevUsageLocation {
+    report_type: u32,
+    report_id: u32,
+    field_index: u32,
+    usage_index: u32,
+    usage_code: u32,
+}
+
+#[derive(Debug)]
+pub struct HiddevStandardUpsDriver {
+    file: File,
+    usages: Vec<HiddevUsageLocation>,
+    model: Option<String>,
+    serial: Option<String>,
+}
+
+impl HiddevStandardUpsDriver {
+    pub fn open(path: impl AsRef<Path>) -> AppResult<Self> {
+        let path = path.as_ref();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(O_NOCTTY)
+            .open(path)?;
+        let _ = unsafe { ioctl(file.as_raw_fd(), HIDIOCINITREPORT) };
+        let usages = enumerate_hiddev_usages(file.as_raw_fd())?;
+
+        Ok(Self {
+            file,
+            usages,
+            model: hiddev_usb_sysfs_value(path, "product"),
+            serial: hiddev_usb_sysfs_value(path, "serial"),
+        })
+    }
+
+    fn read_usage(&self, usage_code: u32) -> Option<i32> {
+        let location = self
+            .usages
+            .iter()
+            .find(|usage| usage.usage_code == usage_code)?;
+        let mut usage = HiddevUsageRef {
+            report_type: location.report_type,
+            report_id: location.report_id,
+            field_index: location.field_index,
+            usage_index: location.usage_index,
+            usage_code: location.usage_code,
+            value: 0,
+        };
+        if unsafe {
+            ioctl(
+                self.file.as_raw_fd(),
+                HIDIOCGUSAGE,
+                &mut usage as *mut HiddevUsageRef,
+            )
+        } < 0
+        {
+            return None;
+        }
+        Some(usage.value)
+    }
+}
+
+impl UpsDriver for HiddevStandardUpsDriver {
+    fn name(&self) -> &str {
+        "hiddev-usb"
+    }
+
+    fn snapshot(&mut self) -> AppResult<UpsSnapshot> {
+        let ac_present = self.read_usage(HID_USAGE_BATTERY_AC_PRESENT);
+        let discharging = self.read_usage(HID_USAGE_BATTERY_DISCHARGING);
+        let line_state = if discharging == Some(1) || ac_present == Some(0) {
+            LineState::OnBattery
+        } else if ac_present == Some(1) {
+            LineState::Online
+        } else {
+            LineState::Unknown
+        };
+
+        Ok(UpsSnapshot {
+            line_state,
+            battery_capacity_percent: self
+                .read_usage(HID_USAGE_BATTERY_REMAINING_CAPACITY)
+                .and_then(i32_to_percent),
+            runtime_remaining_secs: self
+                .read_usage(HID_USAGE_BATTERY_RUNTIME_TO_EMPTY)
+                .and_then(i32_to_u64),
+            load_percent: self
+                .read_usage(HID_USAGE_POWER_PERCENT_LOAD)
+                .and_then(i32_to_percent),
+            model: self.model.clone(),
+            serial: self.serial.clone(),
+            raw_status: Some(format!(
+                "hiddev ac_present={} discharging={}",
+                ac_present
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "unknown".to_string()),
+                discharging
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "unknown".to_string())
+            )),
+        })
+    }
+}
+
 pub fn open_microlink_hidraw(
     path: impl AsRef<Path>,
     report_id: u8,
@@ -662,6 +801,20 @@ pub fn open_microlink_usb_device(
             report_size,
         )?))
     }
+}
+
+pub fn open_hiddev_standard_ups(path: impl AsRef<Path>) -> AppResult<HiddevStandardUpsDriver> {
+    HiddevStandardUpsDriver::open(path)
+}
+
+pub fn open_first_hiddev_standard_ups() -> AppResult<Option<HiddevStandardUpsDriver>> {
+    first_apc_hiddev_device()?
+        .map(|device| open_hiddev_standard_ups(device.path))
+        .transpose()
+}
+
+pub fn is_hiddev_device_path(path: impl AsRef<Path>) -> bool {
+    is_hiddev_path(path.as_ref())
 }
 
 pub fn open_first_microlink_hidraw(
@@ -796,6 +949,97 @@ fn hiddev_device_info(path: &Path) -> io::Result<HiddevDeviceInfo> {
         vendor_id: info.vendor as u16,
         product_id: info.product as u16,
     })
+}
+
+fn enumerate_hiddev_usages(fd: RawFd) -> AppResult<Vec<HiddevUsageLocation>> {
+    let mut usages = Vec::new();
+    for report_type in [HID_REPORT_TYPE_INPUT, HID_REPORT_TYPE_FEATURE] {
+        let mut report = HiddevReportInfo {
+            report_type,
+            report_id: HID_REPORT_ID_FIRST,
+            num_fields: 0,
+        };
+        while unsafe { ioctl(fd, HIDIOCGREPORTINFO, &mut report as *mut HiddevReportInfo) } >= 0 {
+            for field_index in 0..report.num_fields {
+                let mut field = HiddevFieldInfo {
+                    report_type,
+                    report_id: report.report_id,
+                    field_index,
+                    maxusage: 0,
+                    flags: 0,
+                    physical: 0,
+                    logical: 0,
+                    application: 0,
+                    logical_minimum: 0,
+                    logical_maximum: 0,
+                    physical_minimum: 0,
+                    physical_maximum: 0,
+                    unit_exponent: 0,
+                    unit: 0,
+                };
+                if unsafe { ioctl(fd, HIDIOCGFIELDINFO, &mut field as *mut HiddevFieldInfo) } < 0 {
+                    continue;
+                }
+
+                for usage_index in 0..field.maxusage {
+                    let mut usage = HiddevUsageRef {
+                        report_type,
+                        report_id: report.report_id,
+                        field_index,
+                        usage_index,
+                        usage_code: 0,
+                        value: 0,
+                    };
+                    if unsafe { ioctl(fd, HIDIOCGUCODE, &mut usage as *mut HiddevUsageRef) } >= 0 {
+                        usages.push(HiddevUsageLocation {
+                            report_type,
+                            report_id: report.report_id,
+                            field_index,
+                            usage_index,
+                            usage_code: usage.usage_code,
+                        });
+                    }
+                }
+            }
+            report.report_id |= HID_REPORT_ID_NEXT;
+        }
+    }
+
+    if usages.is_empty() {
+        Err(app_error("hiddev UPS device exposes no HID usages"))
+    } else {
+        Ok(usages)
+    }
+}
+
+fn hiddev_usb_sysfs_value(path: &Path, name: &str) -> Option<String> {
+    let device = path.file_name()?.to_str()?;
+    let interface_path =
+        fs::canonicalize(Path::new("/sys/class/usbmisc").join(device).join("device")).ok()?;
+    let usb_device_path = interface_path.parent()?;
+    let value = fs::read_to_string(usb_device_path.join(name)).ok()?;
+    non_empty_trimmed(value)
+}
+
+fn non_empty_trimmed(value: String) -> Option<String> {
+    let value = value.trim().to_string();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value)
+    }
+}
+
+fn i32_to_percent(value: i32) -> Option<u8> {
+    if value < 0 {
+        None
+    } else {
+        Some(value.clamp(0, 100) as u8)
+    }
+}
+
+fn i32_to_u64(value: i32) -> Option<u64> {
+    u64::try_from(value).ok()
 }
 
 fn is_hiddev_path(path: &Path) -> bool {

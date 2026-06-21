@@ -214,16 +214,34 @@ fn build_serial_ups_driver(_config: &AgentConfig) -> AppResult<Box<dyn UpsDriver
 
 #[cfg(target_os = "linux")]
 fn build_usb_ups_driver(config: &AgentConfig) -> AppResult<Box<dyn UpsDriver>> {
-    let translator = if let Some(path) = &config.usb_hidraw_path {
-        crate::linux::open_microlink_usb_device(path, config.usb_report_id, config.usb_report_size)?
-    } else {
-        crate::linux::open_first_microlink_usb_device(config.usb_report_id, config.usb_report_size)?
-    };
+    if let Some(path) = &config.usb_hidraw_path {
+        if crate::linux::is_hiddev_device_path(path) {
+            return Ok(Box::new(crate::linux::open_hiddev_standard_ups(path)?));
+        }
 
-    Ok(Box::new(MicroLinkUpsDriver::new(
-        "microlink-usb",
-        translator,
-    )))
+        let translator = crate::linux::open_microlink_usb_device(
+            path,
+            config.usb_report_id,
+            config.usb_report_size,
+        )?;
+        return Ok(Box::new(MicroLinkUpsDriver::new(
+            "microlink-usb",
+            translator,
+        )));
+    }
+
+    if let Some(driver) = crate::linux::open_first_hiddev_standard_ups()? {
+        Ok(Box::new(driver))
+    } else {
+        let translator = crate::linux::open_first_microlink_usb_device(
+            config.usb_report_id,
+            config.usb_report_size,
+        )?;
+        Ok(Box::new(MicroLinkUpsDriver::new(
+            "microlink-usb",
+            translator,
+        )))
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
