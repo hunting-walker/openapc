@@ -8,6 +8,16 @@ These files provide a minimal deployment for the Rust OpenAPC agent.
 cargo build --release --bins
 ```
 
+Build a Debian package:
+
+```bash
+scripts/build-deb.sh
+```
+
+The script builds release binaries, stages a complete package tree in `/tmp`,
+dynamically writes Debian control metadata and maintainer scripts, and writes
+the final release artifact to `target/deb/`.
+
 ## Install
 
 ```bash
@@ -88,6 +98,21 @@ not lost. To remove them too:
 ```bash
 sudo packaging/uninstall.sh --purge
 ```
+
+## Debian Package
+
+After `scripts/build-deb.sh`, install the generated package with:
+
+```bash
+sudo apt install ./target/deb/openapc_0.1.0_amd64.deb
+```
+
+The `.deb` installs binaries to `/usr/bin`, the config file to
+`/etc/openapc/openapc.toml`, and the unit file to
+`/usr/lib/systemd/system/openapc-agent.service`. It does not auto-enable or
+auto-start the service. The package marks `/etc/openapc/openapc.toml` as a
+conffile, and `postinst` creates `/etc/openapc/api.token` with mode `0600` if it
+does not already exist.
 
 ## Enabling Real Shutdown
 

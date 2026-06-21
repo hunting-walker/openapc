@@ -30,13 +30,13 @@ Verified hardware:
 ## Build
 
 ```bash
-cargo build --bin openapc-agent --bin openapc-upsctl
+cargo build --bins
 ```
 
 Release build for deployment:
 
 ```bash
-cargo build --release --bin openapc-agent --bin openapc-upsctl
+cargo build --release --bins
 ```
 
 Run tests:
@@ -285,8 +285,13 @@ Packaging examples are provided under `packaging/`:
   to PowerChute's familiar `127.0.0.1:6547` and uses systemd `LoadCredential`
   for the bearer token.
 
+Build a local release artifact `.deb` with:
+
+```bash
+scripts/build-deb.sh
+```
+
 ## Next Work
 
 - Add a local web API and UI over the typed PowerChute capability model.
-- Add install/uninstall scripts when the packaging flow settles.
 - Expand real hardware verification across more APC models.
