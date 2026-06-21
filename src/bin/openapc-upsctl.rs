@@ -185,6 +185,12 @@ fn run() -> AppResult<()> {
                 ));
             }
             let setting = find_powerchute_usage_by_name(&name)?;
+            if !powerchute::is_named_write_supported(setting) {
+                return Err(app_error(format!(
+                    "{} is read-only in the PowerChute capability model; use raw write TARGET VALUE for low-level experiments",
+                    setting.name
+                )));
+            }
             let parsed_value = powerchute::parse_value(setting, &value).map_err(app_error)?;
             let target = powerchute_usage_target(setting);
             write_target(&driver, target, parsed_value)?;

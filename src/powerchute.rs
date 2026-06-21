@@ -304,6 +304,10 @@ pub fn usage_coverage(entry: &PowerChuteUsage) -> PowerChuteCoverage {
     }
 }
 
+pub fn is_named_write_supported(entry: &PowerChuteUsage) -> bool {
+    matches!(usage_coverage(entry).access, "read-write" | "command")
+}
+
 pub fn value_info(entry: &PowerChuteUsage) -> PowerChuteValueInfo {
     match entry.name {
         "BATTERY_PRESENT" | "NEEDS_REPLACEMENT" | "AC_PRESENT" | "OVERLOAD" | "DISCHARGING" => {
@@ -577,6 +581,19 @@ mod tests {
         let alarm = find_usage_by_name("alarm").unwrap();
         assert_eq!(describe_value(alarm, 1), "disabled");
         assert_eq!(describe_value(alarm, 2), "enabled");
+    }
+
+    #[test]
+    fn classifies_named_write_support() {
+        assert!(is_named_write_supported(
+            find_usage_by_name("sensitivity").unwrap()
+        ));
+        assert!(is_named_write_supported(
+            find_usage_by_name("self-test").unwrap()
+        ));
+        assert!(!is_named_write_supported(
+            find_usage_by_name("battery").unwrap()
+        ));
     }
 
     #[test]

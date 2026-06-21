@@ -180,9 +180,11 @@ sudo ./target/debug/openapc-upsctl --allow-write write-setting alarm enabled
 ```
 
 Named writes accept decoded labels for mapped values and still accept raw
-integers when needed. Always read the current value and confirm the setting is
-available before writing. `settings` and `coverage` print decoded labels for
-mapped values such as `APC_TRANSFER_SENSITIVITY`
+integers when needed. They are limited to entries marked as `read-write` or
+`command` in the PowerChute capability model; raw `write TARGET VALUE` remains
+available for low-level experiments. Always read the current value and confirm
+the setting is available before writing. `settings` and `coverage` print
+decoded labels for mapped values such as `APC_TRANSFER_SENSITIVITY`
 (`0:high,1:medium,2:low`), `APC_TEST_SCHEDULE`
 (`0:never,1:at-startup,2:weekly,3:biweekly`), and
 `AUDIBLE_ALARM_CONTROL` (`1:disabled,2:enabled`).
