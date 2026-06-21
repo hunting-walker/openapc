@@ -150,6 +150,17 @@ List known PowerChute HID settings and whether this UPS exposes them:
 sudo ./target/debug/openapc-upsctl settings
 ```
 
+Show the same PowerChute HID map with OpenAPC coverage metadata:
+
+```bash
+sudo ./target/debug/openapc-upsctl coverage
+```
+
+For each mapped PowerChute HID point, this reports the target path, domain,
+access type, risk level, OpenAPC command coverage, and whether the connected UPS
+exposes it. This is the current low-level source of truth for future web
+settings and monitoring pages.
+
 Read a named setting:
 
 ```bash

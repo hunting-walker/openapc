@@ -32,6 +32,7 @@ struct Options {
 enum Command {
     List,
     Settings,
+    Coverage,
     Read { target: HidTarget },
     Write { target: HidTarget, value: i32 },
     ReadSetting { name: String },
@@ -103,6 +104,33 @@ fn run() -> AppResult<()> {
                         "name={} target={} available=false error={err}",
                         setting.name,
                         target_name(target)
+                    ),
+                }
+            }
+        }
+        Command::Coverage => {
+            println!("device={}", device.display());
+            for setting in POWERCHUTE_USB_USAGES {
+                let target = powerchute_usage_target(setting);
+                let coverage = powerchute_usage_coverage(setting);
+                match read_target(&driver, target) {
+                    Ok(value) => println!(
+                        "name={} target={} domain={} access={} risk={} openapc={} available=true value={value}",
+                        setting.name,
+                        target_name(target),
+                        coverage.domain,
+                        coverage.access,
+                        coverage.risk,
+                        coverage.openapc
+                    ),
+                    Err(err) => println!(
+                        "name={} target={} domain={} access={} risk={} openapc={} available=false error={err}",
+                        setting.name,
+                        target_name(target),
+                        coverage.domain,
+                        coverage.access,
+                        coverage.risk,
+                        coverage.openapc
                     ),
                 }
             }
@@ -242,6 +270,7 @@ fn parse_command(args: &[String]) -> AppResult<Command> {
     match args {
         [command] if command == "list" => Ok(Command::List),
         [command] if command == "settings" => Ok(Command::Settings),
+        [command] if command == "coverage" || command == "capabilities" => Ok(Command::Coverage),
         [command, target] if command == "read" => Ok(Command::Read {
             target: parse_target(target)?,
         }),
@@ -274,9 +303,11 @@ fn parse_command(args: &[String]) -> AppResult<Command> {
             }
             Ok(Command::ShutdownAfterDelay { seconds })
         }
-        [] => Err(app_error("missing command; use list, settings, read, or write")),
+        [] => Err(app_error(
+            "missing command; use list, settings, coverage, read, or write",
+        )),
         _ => Err(app_error(
-            "invalid command; use list, settings, read TARGET, write TARGET VALUE, read-setting NAME, write-setting NAME VALUE, test-status, self-test, shutdown-target, or shutdown-after-delay SECONDS",
+            "invalid command; use list, settings, coverage, read TARGET, write TARGET VALUE, read-setting NAME, write-setting NAME VALUE, test-status, self-test, shutdown-target, or shutdown-after-delay SECONDS",
         )),
     }
 }
@@ -523,6 +554,105 @@ struct PowerChuteUsage {
 }
 
 #[cfg(target_os = "linux")]
+struct PowerChuteCoverage {
+    domain: &'static str,
+    access: &'static str,
+    risk: &'static str,
+    openapc: &'static str,
+}
+
+#[cfg(target_os = "linux")]
+fn powerchute_usage_coverage(entry: &PowerChuteUsage) -> PowerChuteCoverage {
+    let domain = match entry.name {
+        "UPS_NAME_READ" | "MANUFACTURER_NAME" | "SERIAL_NUMBER" | "PRODUCT" => "identity",
+        "BATTERY_PRESENT"
+        | "NEEDS_REPLACEMENT"
+        | "LOW_RUNTIME_WARNING"
+        | "RUNTIME_REMAINING"
+        | "BATTERY_TEMPERATURE"
+        | "VOLTAGE_DC"
+        | "BATTERY_CAPACITY"
+        | "BATTERY_PACKS"
+        | "APC_REMAINING_CAPACITY_BEFORE_TURN_ON"
+        | "INSTALL_DATE" => "battery",
+        "AC_PRESENT" | "DISCHARGING" | "OVERLOAD" | "APC_UPS_STATUS" | "APC_LINE_FAIL_CAUSE" => {
+            "state"
+        }
+        "INPUT_FREQUENCY"
+        | "INPUT_VOLTAGE_AC"
+        | "INPUT_HI_VOLTAGE_XFER"
+        | "INPUT_LOW_VOLTAGE_XFER"
+        | "APC_TRANSFER_SENSITIVITY" => "input",
+        "CONFIG_VOLTAGE" | "OUTPUT_FREQUENCY" | "OUTPUT_VOLTAGE_AC" | "PERCENT_LOAD"
+        | "OUTPUT_CURRENT_AC" => "output",
+        "TEST" | "APC_TEST_SCHEDULE" => "diagnostic",
+        "AUDIBLE_ALARM_CONTROL" => "ui",
+        _ if entry.name.contains("SHUTDOWN")
+            || entry.name.contains("REBOOT")
+            || entry.name.contains("STARTUP")
+            || entry.name.contains("TURN_ON")
+            || entry.name.contains("BYPASS") =>
+        {
+            "power-control"
+        }
+        _ => "other",
+    };
+
+    let access = match entry.name {
+        "TEST"
+        | "APC_BYPASS_INVERTER_CMD"
+        | "APCGENERAL_APC_SHUTDOWN_AFTER_DELAY"
+        | "APCGENERAL_APC_DELAY_BEFORE_SHUTDOWN"
+        | "APCGENERAL_DELAY_BEFORE_SHUTDOWN"
+        | "OUTPUT_APC_DELAY_BEFORE_SHUTDOWN"
+        | "POWERSUMMARY_DELAY_BEFORE_SHUTDOWN"
+        | "OUTPUT_DELAY_BEFORE_SHUTDOWN" => "command",
+        "AUDIBLE_ALARM_CONTROL"
+        | "APC_TEST_SCHEDULE"
+        | "INPUT_HI_VOLTAGE_XFER"
+        | "INPUT_LOW_VOLTAGE_XFER"
+        | "APC_TRANSFER_SENSITIVITY"
+        | "CONFIG_VOLTAGE"
+        | "APC_REMAINING_CAPACITY_BEFORE_TURN_ON"
+        | "APC_DELAY_BEFORE_TURN_ON"
+        | "OUTPUT_DELAY_BEFORE_STARTUP"
+        | "DELAY_BEFORE_REBOOT"
+        | "APC_SHUTDOWN_DELAY" => "read-write",
+        _ => "read",
+    };
+
+    let risk = match domain {
+        "power-control" => "power",
+        "diagnostic" if entry.name == "TEST" => "test",
+        "input" | "output" | "ui" | "diagnostic" => "config",
+        _ => "read-only",
+    };
+
+    let openapc = match entry.name {
+        "BATTERY_CAPACITY" | "RUNTIME_REMAINING" | "PERCENT_LOAD" | "AC_PRESENT"
+        | "DISCHARGING" => "agent-snapshot",
+        "TEST" => "test-status,self-test,read-setting,write-setting",
+        "POWERSUMMARY_DELAY_BEFORE_SHUTDOWN"
+        | "APCGENERAL_APC_SHUTDOWN_AFTER_DELAY"
+        | "APCGENERAL_APC_DELAY_BEFORE_SHUTDOWN"
+        | "APCGENERAL_DELAY_BEFORE_SHUTDOWN"
+        | "OUTPUT_APC_DELAY_BEFORE_SHUTDOWN"
+        | "OUTPUT_DELAY_BEFORE_SHUTDOWN" => {
+            "shutdown-target,shutdown-after-delay,read-setting,write-setting"
+        }
+        _ if access == "read" => "settings,read-setting",
+        _ => "settings,read-setting,write-setting",
+    };
+
+    PowerChuteCoverage {
+        domain,
+        access,
+        risk,
+        openapc,
+    }
+}
+
+#[cfg(target_os = "linux")]
 const SETTING_ALIASES: &[(&str, &str)] = &[
     ("ALARM", "AUDIBLE_ALARM_CONTROL"),
     ("AUDIBLE_ALARM", "AUDIBLE_ALARM_CONTROL"),
@@ -630,6 +760,7 @@ fn print_usage() {
         "Usage:
   openapc-upsctl [--device /dev/usb/hiddevN] list
   openapc-upsctl [--device /dev/usb/hiddevN] settings
+  openapc-upsctl [--device /dev/usb/hiddevN] coverage
   openapc-upsctl [--device /dev/usb/hiddevN] read TARGET
   openapc-upsctl [--device /dev/usb/hiddevN] --allow-write write TARGET VALUE
   openapc-upsctl [--device /dev/usb/hiddevN] read-setting NAME
@@ -657,6 +788,12 @@ mod tests {
     fn parses_setting_commands() {
         let command = parse_command(&["settings".to_string()]).unwrap();
         assert!(matches!(command, Command::Settings));
+
+        let command = parse_command(&["coverage".to_string()]).unwrap();
+        assert!(matches!(command, Command::Coverage));
+
+        let command = parse_command(&["capabilities".to_string()]).unwrap();
+        assert!(matches!(command, Command::Coverage));
 
         let command = parse_command(&["read-setting".to_string(), "battery".to_string()]).unwrap();
         assert!(matches!(command, Command::ReadSetting { name } if name == "battery"));
@@ -713,5 +850,23 @@ mod tests {
             describe_test_status(0x42),
             "in-progress-or-warning,unknown-bits=0x40"
         );
+    }
+
+    #[test]
+    fn classifies_powerchute_usage_coverage() {
+        let test = find_powerchute_usage_by_name("self-test").unwrap();
+        let coverage = powerchute_usage_coverage(test);
+        assert_eq!(coverage.domain, "diagnostic");
+        assert_eq!(coverage.access, "command");
+        assert_eq!(coverage.risk, "test");
+        assert_eq!(
+            coverage.openapc,
+            "test-status,self-test,read-setting,write-setting"
+        );
+
+        let shutdown = find_powerchute_usage_by_name("POWERSUMMARY_DELAY_BEFORE_SHUTDOWN").unwrap();
+        let coverage = powerchute_usage_coverage(shutdown);
+        assert_eq!(coverage.domain, "power-control");
+        assert_eq!(coverage.risk, "power");
     }
 }
