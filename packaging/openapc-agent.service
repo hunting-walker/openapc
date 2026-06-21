@@ -1,0 +1,12 @@
+[Unit]
+Description=OpenAPC UPS shutdown agent
+Documentation=file:/usr/share/doc/openapc/README.md
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/openapc-agent --config /etc/openapc/openapc.toml
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

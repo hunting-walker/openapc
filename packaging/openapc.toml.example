@@ -1,0 +1,26 @@
+[ups]
+driver = "usb"
+
+# Optional. If omitted, OpenAPC auto-detects the first APC USB hiddev device.
+# usb_hiddev = "/dev/usb/hiddev0"
+
+# Shutdown trigger thresholds.
+low_runtime_secs = 300
+low_battery_percent = 15
+
+# Optional. When host shutdown is actually executed, request UPS output
+# shutdown after this delay. This stays disabled unless explicitly enabled.
+turn_off_on_shutdown = false
+turn_off_delay_secs = 120
+
+[shutdown]
+# Keep this disabled for dry-run testing. Set to true for production.
+execute = false
+delay_secs = 60
+grace_secs = 10
+
+[agent]
+poll_interval_secs = 5
+
+[notify]
+all = false

@@ -33,6 +33,12 @@ Verified hardware:
 cargo build --bin openapc-agent --bin openapc-upsctl
 ```
 
+Release build for deployment:
+
+```bash
+cargo build --release --bin openapc-agent --bin openapc-upsctl
+```
+
 Run tests:
 
 ```bash
@@ -81,42 +87,42 @@ The agent only executes a real OS shutdown when one of these is set:
 
 or:
 
-```ini
+```toml
 [shutdown]
-execute = yes
+execute = true
 ```
 
 UPS output power-off is also opt-in. It is only attempted when both are true:
 
-```ini
+```toml
 [shutdown]
-execute = yes
+execute = true
 
 [ups]
-turn_off_on_shutdown = yes
+turn_off_on_shutdown = true
 ```
 
-If `execute = no`, UPS output power-off is skipped even when
-`turn_off_on_shutdown = yes`.
+If `execute = false`, UPS output power-off is skipped even when
+`turn_off_on_shutdown = true`.
 
 ## Example Config
 
-```ini
+```toml
 [ups]
-driver = usb
+driver = "usb"
 # Optional. If omitted, the agent auto-detects the APC USB UPS.
-# usb_hiddev = /dev/usb/hiddev0
+# usb_hiddev = "/dev/usb/hiddev0"
 
 low_runtime_secs = 300
 low_battery_percent = 15
 
 # Optional: request UPS output shutdown after host shutdown is scheduled.
-turn_off_on_shutdown = yes
+turn_off_on_shutdown = false
 turn_off_delay_secs = 120
 
 [shutdown]
-# Default is no. Keep this off while testing.
-execute = yes
+# Default is false. Keep this off while testing.
+execute = false
 delay_secs = 60
 grace_secs = 10
 
@@ -127,7 +133,7 @@ poll_interval_secs = 5
 Run with a config file:
 
 ```bash
-sudo ./target/debug/openapc-agent --config openapc.ini
+sudo ./target/debug/openapc-agent --config openapc.toml
 ```
 
 ## UPS Control Tool
@@ -192,10 +198,17 @@ Force UPSLink:
 sudo ./target/debug/openapc-agent --driver serial --serial-port /dev/ttyUSB0 --serial-baud 2400 --probe
 ```
 
+## Deployment
+
+Packaging examples are provided under `packaging/`:
+
+- `openapc.toml.example`: conservative default config with dry-run shutdown.
+- `openapc-agent.service`: systemd service using `/etc/openapc/openapc.toml`.
+- `README.md`: manual install and enable steps.
+
 ## Next Work
 
-- Add systemd service and install/uninstall scripts.
-- Add packaged default config.
 - Document supported UPS control settings beyond shutdown, such as audible
   alarm, sensitivity, self-test, and transfer voltage.
+- Add install/uninstall scripts when the packaging flow settles.
 - Expand real hardware verification across more APC models.

@@ -84,7 +84,20 @@ impl AgentConfig {
 
     pub fn from_file(path: &Path) -> AppResult<Self> {
         let contents = fs::read_to_string(path)?;
-        Self::from_ini_str(&contents)
+        if path.extension().and_then(|value| value.to_str()) == Some("toml") {
+            Self::from_toml_str(&contents)
+        } else {
+            Self::from_ini_str(&contents)
+        }
+    }
+
+    pub fn from_toml_str(contents: &str) -> AppResult<Self> {
+        let value = contents
+            .parse::<toml::Value>()
+            .map_err(|err| app_error(format!("invalid TOML config: {err}")))?;
+        let mut config = Self::default();
+        apply_toml_value(&mut config, "", &value)?;
+        Ok(config)
     }
 
     pub fn from_ini_str(contents: &str) -> AppResult<Self> {
@@ -202,6 +215,31 @@ impl AgentConfig {
         }
 
         Ok(())
+    }
+}
+
+fn apply_toml_value(config: &mut AgentConfig, prefix: &str, value: &toml::Value) -> AppResult<()> {
+    match value {
+        toml::Value::Table(table) => {
+            for (key, value) in table {
+                let normalized = normalize_key(prefix, key);
+                apply_toml_value(config, &normalized, value)?;
+            }
+            Ok(())
+        }
+        toml::Value::String(value) => config.apply(prefix, value),
+        toml::Value::Integer(value) => {
+            if *value < 0 {
+                return Err(app_error(format!(
+                    "invalid config value for {prefix}: expected non-negative integer"
+                )));
+            }
+            config.apply(prefix, &value.to_string())
+        }
+        toml::Value::Boolean(value) => config.apply(prefix, if *value { "true" } else { "false" }),
+        toml::Value::Float(_) | toml::Value::Datetime(_) | toml::Value::Array(_) => Err(app_error(
+            format!("invalid config value for {prefix}: expected string, integer, or boolean"),
+        )),
     }
 }
 
@@ -343,5 +381,55 @@ mod tests {
         assert_eq!(config.usb_hidraw_path, Some(PathBuf::from("/dev/hidraw2")));
         assert_eq!(config.usb_report_id, 1);
         assert_eq!(config.usb_report_size, 128);
+    }
+
+    #[test]
+    fn parses_toml_agent_config() {
+        let config = AgentConfig::from_toml_str(
+            r#"
+            [ups]
+            driver = "usb"
+            low_runtime_secs = 120
+            low_battery_percent = 20
+            mock_state_file = "/tmp/openapc-state.toml"
+            turn_off_on_shutdown = true
+            turn_off_delay_secs = 180
+
+            [serial]
+            port = "/dev/ttyUSB0"
+            baud_rate = 57600
+
+            [usb]
+            hiddev = "/dev/usb/hiddev0"
+
+            [shutdown]
+            delay_secs = 30
+            execute = true
+
+            [notify]
+            all = true
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(config.ups_driver, UpsDriverKind::Usb);
+        assert_eq!(config.poll_interval_secs, 5);
+        assert_eq!(config.low_runtime_secs, 120);
+        assert_eq!(config.low_battery_percent, 20);
+        assert_eq!(
+            config.mock_state_file,
+            Some(PathBuf::from("/tmp/openapc-state.toml"))
+        );
+        assert!(config.ups_turn_off_on_shutdown);
+        assert_eq!(config.ups_turn_off_delay_secs, 180);
+        assert_eq!(config.serial_port, Some(PathBuf::from("/dev/ttyUSB0")));
+        assert_eq!(config.serial_baud_rate, Some(57_600));
+        assert_eq!(
+            config.usb_hidraw_path,
+            Some(PathBuf::from("/dev/usb/hiddev0"))
+        );
+        assert_eq!(config.shutdown_delay_secs, 30);
+        assert!(config.execute_shutdown);
+        assert!(config.notify_all);
     }
 }
