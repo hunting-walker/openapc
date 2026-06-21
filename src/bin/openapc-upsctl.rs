@@ -97,9 +97,10 @@ fn run() -> AppResult<()> {
                 let target = powerchute_usage_target(setting);
                 match read_target(&driver, target) {
                     Ok(value) => println!(
-                        "name={} target={} available=true value={value}",
+                        "name={} target={} available=true value={value} decoded={}",
                         setting.name,
-                        target_name(target)
+                        target_name(target),
+                        powerchute::describe_value(setting, value)
                     ),
                     Err(err) => println!(
                         "name={} target={} available=false error={err}",
@@ -114,24 +115,35 @@ fn run() -> AppResult<()> {
             for setting in powerchute::POWERCHUTE_USB_USAGES {
                 let target = powerchute_usage_target(setting);
                 let coverage = powerchute::usage_coverage(setting);
+                let value_info = powerchute::value_info(setting);
+                let unit = value_info.unit.unwrap_or("-");
+                let values =
+                    powerchute::describe_allowed_values(setting).unwrap_or_else(|| "-".to_string());
                 match read_target(&driver, target) {
                     Ok(value) => println!(
-                        "name={} target={} domain={} access={} risk={} openapc={} available=true value={value}",
+                        "name={} target={} domain={} access={} risk={} openapc={} value_kind={} unit={} values={} available=true value={value} decoded={}",
                         setting.name,
                         target_name(target),
                         coverage.domain,
                         coverage.access,
                         coverage.risk,
-                        coverage.openapc
+                        coverage.openapc,
+                        value_info.kind,
+                        unit,
+                        values,
+                        powerchute::describe_value(setting, value)
                     ),
                     Err(err) => println!(
-                        "name={} target={} domain={} access={} risk={} openapc={} available=false error={err}",
+                        "name={} target={} domain={} access={} risk={} openapc={} value_kind={} unit={} values={} available=false error={err}",
                         setting.name,
                         target_name(target),
                         coverage.domain,
                         coverage.access,
                         coverage.risk,
-                        coverage.openapc
+                        coverage.openapc,
+                        value_info.kind,
+                        unit,
+                        values
                     ),
                 }
             }
@@ -158,9 +170,10 @@ fn run() -> AppResult<()> {
             let target = powerchute_usage_target(setting);
             let value = read_target(&driver, target)?;
             println!(
-                "name={} target={} value={value}",
+                "name={} target={} value={value} decoded={}",
                 setting.name,
-                target_name(target)
+                target_name(target),
+                powerchute::describe_value(setting, value)
             );
         }
         Command::WriteSetting { name, value } => {
@@ -174,9 +187,10 @@ fn run() -> AppResult<()> {
             write_target(&driver, target, value)?;
             let current = read_target(&driver, target)?;
             println!(
-                "name={} target={} written={value} current={current}",
+                "name={} target={} written={value} current={current} decoded={}",
                 setting.name,
-                target_name(target)
+                target_name(target),
+                powerchute::describe_value(setting, current)
             );
         }
         Command::TestStatus => {

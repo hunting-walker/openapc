@@ -42,6 +42,19 @@ pub struct PowerChuteCoverage {
     pub openapc: &'static str,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PowerChuteValueLabel {
+    pub value: i32,
+    pub label: &'static str,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PowerChuteValueInfo {
+    pub kind: &'static str,
+    pub unit: Option<&'static str>,
+    pub labels: &'static [PowerChuteValueLabel],
+}
+
 pub const HID_PATH_TEST: HidPath = HidPath::from_parts(0x84, 0x12, 0x84, 0x58);
 pub const HID_PATH_APC_SHUTDOWN_AFTER_DELAY: HidPath =
     HidPath::from_parts(0xff86, 0x05, 0xff86, 0x7c);
@@ -130,6 +143,55 @@ const SETTING_ALIASES: &[(&str, &str)] = &[
     ("TEST_SCHEDULE", "APC_TEST_SCHEDULE"),
     ("TRANSFER_SENSITIVITY", "APC_TRANSFER_SENSITIVITY"),
 ];
+
+const BOOLEAN_LABELS: &[PowerChuteValueLabel] = &[value_label(0, "false"), value_label(1, "true")];
+
+const ALARM_LABELS: &[PowerChuteValueLabel] =
+    &[value_label(1, "disabled"), value_label(2, "enabled")];
+
+const SENSITIVITY_LABELS: &[PowerChuteValueLabel] = &[
+    value_label(0, "high"),
+    value_label(1, "medium"),
+    value_label(2, "low"),
+];
+
+const TEST_SCHEDULE_LABELS: &[PowerChuteValueLabel] = &[
+    value_label(0, "never"),
+    value_label(1, "at-startup"),
+    value_label(2, "weekly"),
+    value_label(3, "biweekly"),
+];
+
+const TEST_COMMAND_LABELS: &[PowerChuteValueLabel] = &[
+    value_label(0, "no-test"),
+    value_label(1, "start-self-test"),
+    value_label(2, "start-runtime-calibration"),
+    value_label(3, "abort-runtime-calibration"),
+    value_label(4, "passed"),
+    value_label(5, "warning"),
+    value_label(6, "error"),
+    value_label(7, "aborted"),
+    value_label(8, "in-progress-battery-calibration"),
+    value_label(9, "none-initiated"),
+    value_label(10, "result-pending-self-test"),
+    value_label(11, "unavailable"),
+];
+
+const RAW_VALUE_INFO: PowerChuteValueInfo = make_value_info("raw", None, &[]);
+const BOOLEAN_VALUE_INFO: PowerChuteValueInfo = make_value_info("boolean", None, BOOLEAN_LABELS);
+const PERCENT_VALUE_INFO: PowerChuteValueInfo = make_value_info("integer", Some("%"), &[]);
+const SECONDS_VALUE_INFO: PowerChuteValueInfo = make_value_info("integer", Some("s"), &[]);
+const VOLTS_VALUE_INFO: PowerChuteValueInfo = make_value_info("integer", Some("V"), &[]);
+const HERTZ_VALUE_INFO: PowerChuteValueInfo = make_value_info("integer", Some("Hz"), &[]);
+const CELSIUS_VALUE_INFO: PowerChuteValueInfo = make_value_info("integer", Some("C"), &[]);
+const AMPS_VALUE_INFO: PowerChuteValueInfo = make_value_info("integer", Some("A"), &[]);
+const ENUM_ALARM_VALUE_INFO: PowerChuteValueInfo = make_value_info("enum", None, ALARM_LABELS);
+const ENUM_SENSITIVITY_VALUE_INFO: PowerChuteValueInfo =
+    make_value_info("enum", None, SENSITIVITY_LABELS);
+const ENUM_TEST_SCHEDULE_VALUE_INFO: PowerChuteValueInfo =
+    make_value_info("enum", None, TEST_SCHEDULE_LABELS);
+const TEST_COMMAND_VALUE_INFO: PowerChuteValueInfo =
+    make_value_info("command", None, TEST_COMMAND_LABELS);
 
 pub fn find_usage(collection: u32, usage_code: u32) -> Option<&'static PowerChuteUsage> {
     POWERCHUTE_USB_USAGES
@@ -240,6 +302,70 @@ pub fn usage_coverage(entry: &PowerChuteUsage) -> PowerChuteCoverage {
     }
 }
 
+pub fn value_info(entry: &PowerChuteUsage) -> PowerChuteValueInfo {
+    match entry.name {
+        "BATTERY_PRESENT" | "NEEDS_REPLACEMENT" | "AC_PRESENT" | "OVERLOAD" | "DISCHARGING" => {
+            BOOLEAN_VALUE_INFO
+        }
+        "AUDIBLE_ALARM_CONTROL" => ENUM_ALARM_VALUE_INFO,
+        "APC_TRANSFER_SENSITIVITY" => ENUM_SENSITIVITY_VALUE_INFO,
+        "APC_TEST_SCHEDULE" => ENUM_TEST_SCHEDULE_VALUE_INFO,
+        "TEST" => TEST_COMMAND_VALUE_INFO,
+        "BATTERY_CAPACITY" | "PERCENT_LOAD" | "APC_REMAINING_CAPACITY_BEFORE_TURN_ON" => {
+            PERCENT_VALUE_INFO
+        }
+        "RUNTIME_REMAINING"
+        | "LOW_RUNTIME_WARNING"
+        | "OUTPUT_DELAY_BEFORE_SHUTDOWN"
+        | "APC_SHUTDOWN_DELAY"
+        | "DELAY_BEFORE_REBOOT"
+        | "APC_DELAY_BEFORE_TURN_ON"
+        | "OUTPUT_DELAY_BEFORE_STARTUP"
+        | "POWERSUMMARY_DELAY_BEFORE_SHUTDOWN"
+        | "APCGENERAL_APC_DELAY_BEFORE_SHUTDOWN"
+        | "APCGENERAL_APC_SHUTDOWN_AFTER_DELAY"
+        | "APCGENERAL_DELAY_BEFORE_SHUTDOWN"
+        | "OUTPUT_APC_DELAY_BEFORE_SHUTDOWN" => SECONDS_VALUE_INFO,
+        "BATTERY_TEMPERATURE" => CELSIUS_VALUE_INFO,
+        "VOLTAGE_DC"
+        | "INPUT_VOLTAGE_AC"
+        | "INPUT_HI_VOLTAGE_XFER"
+        | "INPUT_LOW_VOLTAGE_XFER"
+        | "CONFIG_VOLTAGE"
+        | "OUTPUT_VOLTAGE_AC" => VOLTS_VALUE_INFO,
+        "INPUT_FREQUENCY" | "OUTPUT_FREQUENCY" => HERTZ_VALUE_INFO,
+        "OUTPUT_CURRENT_AC" => AMPS_VALUE_INFO,
+        _ => RAW_VALUE_INFO,
+    }
+}
+
+pub fn describe_value(entry: &PowerChuteUsage, value: i32) -> String {
+    let info = value_info(entry);
+    if let Some(label) = info.labels.iter().find(|label| label.value == value) {
+        return label.label.to_string();
+    }
+    if let Some(unit) = info.unit {
+        format!("{value}{unit}")
+    } else {
+        value.to_string()
+    }
+}
+
+pub fn describe_allowed_values(entry: &PowerChuteUsage) -> Option<String> {
+    let info = value_info(entry);
+    if info.labels.is_empty() {
+        return None;
+    }
+
+    Some(
+        info.labels
+            .iter()
+            .map(|label| format!("{}:{}", label.value, label.label))
+            .collect::<Vec<_>>()
+            .join(","),
+    )
+}
+
 pub fn describe_test_status(value: i32) -> String {
     let mut parts = Vec::new();
     if value == 0 {
@@ -294,6 +420,18 @@ const fn pc_usage(
     }
 }
 
+const fn value_label(value: i32, label: &'static str) -> PowerChuteValueLabel {
+    PowerChuteValueLabel { value, label }
+}
+
+const fn make_value_info(
+    kind: &'static str,
+    unit: Option<&'static str>,
+    labels: &'static [PowerChuteValueLabel],
+) -> PowerChuteValueInfo {
+    PowerChuteValueInfo { kind, unit, labels }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,5 +483,31 @@ mod tests {
         let coverage = usage_coverage(shutdown);
         assert_eq!(coverage.domain, "power-control");
         assert_eq!(coverage.risk, "power");
+    }
+
+    #[test]
+    fn describes_typed_values() {
+        let battery = find_usage_by_name("battery").unwrap();
+        assert_eq!(describe_value(battery, 95), "95%");
+
+        let runtime = find_usage_by_name("runtime").unwrap();
+        assert_eq!(describe_value(runtime, 120), "120s");
+
+        let sensitivity = find_usage_by_name("sensitivity").unwrap();
+        assert_eq!(value_info(sensitivity).kind, "enum");
+        assert_eq!(describe_value(sensitivity, 0), "high");
+        assert_eq!(describe_value(sensitivity, 1), "medium");
+        assert_eq!(describe_value(sensitivity, 2), "low");
+
+        let schedule = find_usage_by_name("test-schedule").unwrap();
+        assert_eq!(describe_value(schedule, 3), "biweekly");
+        assert_eq!(
+            describe_allowed_values(schedule).unwrap(),
+            "0:never,1:at-startup,2:weekly,3:biweekly"
+        );
+
+        let alarm = find_usage_by_name("alarm").unwrap();
+        assert_eq!(describe_value(alarm, 1), "disabled");
+        assert_eq!(describe_value(alarm, 2), "enabled");
     }
 }

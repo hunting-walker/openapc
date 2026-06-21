@@ -144,7 +144,8 @@ List HID usages and PowerChute names:
 sudo ./target/debug/openapc-upsctl list
 ```
 
-List known PowerChute HID settings and whether this UPS exposes them:
+List known PowerChute HID settings and whether this UPS exposes them. Known
+values are decoded into labels or units where PowerChute semantics are mapped:
 
 ```bash
 sudo ./target/debug/openapc-upsctl settings
@@ -157,9 +158,9 @@ sudo ./target/debug/openapc-upsctl coverage
 ```
 
 For each mapped PowerChute HID point, this reports the target path, domain,
-access type, risk level, OpenAPC command coverage, and whether the connected UPS
-exposes it. This is the current low-level source of truth for future web
-settings and monitoring pages.
+access type, risk level, OpenAPC command coverage, value kind, unit, known enum
+values, and whether the connected UPS exposes it. This is the current low-level
+source of truth for future web settings and monitoring pages.
 
 Read a named setting:
 
@@ -176,13 +177,12 @@ Write a named setting:
 sudo ./target/debug/openapc-upsctl --allow-write write-setting sensitivity 2
 ```
 
-Named writes use the raw integer values exposed by the UPS HID descriptor.
+Named writes still use the raw integer values exposed by the UPS HID descriptor.
 Always read the current value and confirm the setting is available before
-writing. Supported names come from the PowerChute USB usage map and include
-status values such as `BATTERY_CAPACITY`, `RUNTIME_REMAINING`, `PERCENT_LOAD`,
-and configurable points when the device exposes them, such as
-`AUDIBLE_ALARM_CONTROL`, `INPUT_LOW_VOLTAGE_XFER`, `INPUT_HI_VOLTAGE_XFER`,
-`APC_TRANSFER_SENSITIVITY`, and `APC_TEST_SCHEDULE`.
+writing. `settings` and `coverage` print decoded labels for mapped values such
+as `APC_TRANSFER_SENSITIVITY` (`0:high,1:medium,2:low`),
+`APC_TEST_SCHEDULE` (`0:never,1:at-startup,2:weekly,3:biweekly`), and
+`AUDIBLE_ALARM_CONTROL` (`1:disabled,2:enabled`).
 
 PowerChute-compatible battery self-test control is mapped to HID
 `0x84:0x12:0x84:0x58`. Read the raw status:
@@ -265,7 +265,7 @@ Packaging examples are provided under `packaging/`:
 
 ## Next Work
 
-- Expand decoded meanings for model-specific raw HID settings and test result
-  bit fields.
+- Add typed write helpers for common settings so users do not need raw HID
+  integers.
 - Add install/uninstall scripts when the packaging flow settles.
 - Expand real hardware verification across more APC models.
