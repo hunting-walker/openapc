@@ -1,24 +1,34 @@
 # OpenAPC Deployment
 
-These files provide a minimal manual deployment for the Rust OpenAPC agent.
+These files provide a minimal deployment for the Rust OpenAPC agent.
 
 ## Build
 
 ```bash
-cargo build --release --bin openapc-agent --bin openapc-upsctl
+cargo build --release --bins
 ```
 
 ## Install
 
 ```bash
-sudo install -Dm755 target/release/openapc-agent /usr/local/bin/openapc-agent
-sudo install -Dm755 target/release/openapc-upsctl /usr/local/bin/openapc-upsctl
-sudo install -Dm644 packaging/openapc.toml.example /etc/openapc/openapc.toml
-sudo install -Dm644 README.md /usr/share/doc/openapc/README.md
-sudo install -Dm644 packaging/README.md /usr/share/doc/openapc/deployment.md
-sudo install -Dm644 packaging/openapc-agent.service /etc/systemd/system/openapc-agent.service
-sudo systemctl daemon-reload
+sudo packaging/install.sh
 ```
+
+The installer places binaries under `/usr/local/bin`, installs the systemd unit
+under `/etc/systemd/system`, creates `/etc/openapc/openapc.toml` if missing, and
+generates `/etc/openapc/api.token` if missing. Existing config and token files
+are preserved.
+
+The future local API/web UI is reserved on PowerChute's familiar local port by
+default:
+
+```toml
+[web]
+bind = "127.0.0.1:6547"
+```
+
+If APC PowerChute is still installed and running, stop it or change this port
+before enabling the OpenAPC web/API service.
 
 Keep `/etc/openapc/openapc.toml` in dry-run mode until probing and event
 handling are verified:
@@ -50,6 +60,33 @@ View logs:
 
 ```bash
 journalctl -u openapc-agent -f
+```
+
+## Bearer Token
+
+The installer creates a random bearer token for the future local API/web UI:
+
+```text
+/etc/openapc/api.token
+```
+
+The file is created with mode `0600`. Do not pass this token in URLs or shell
+command arguments; use an `Authorization: Bearer ...` header for API clients.
+The systemd unit uses `LoadCredential=openapc-api-token:/etc/openapc/api.token`
+and sets `OPENAPC_API_TOKEN_FILE` to the per-service credential path, so the
+agent can read the token without directly opening the original secret file.
+
+## Uninstall
+
+```bash
+sudo packaging/uninstall.sh
+```
+
+By default, uninstall keeps `/etc/openapc` so local config and token material are
+not lost. To remove them too:
+
+```bash
+sudo packaging/uninstall.sh --purge
 ```
 
 ## Enabling Real Shutdown

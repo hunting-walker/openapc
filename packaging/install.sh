@@ -1,0 +1,79 @@
+#!/usr/bin/env sh
+set -eu
+
+PREFIX="${PREFIX:-/usr/local}"
+SYSCONFDIR="${SYSCONFDIR:-/etc}"
+SYSTEMD_DIR="${SYSTEMD_DIR:-/etc/systemd/system}"
+BUILD_DIR="${BUILD_DIR:-target/release}"
+
+BINDIR="$PREFIX/bin"
+DOCDIR="$PREFIX/share/doc/openapc"
+CONFIG_DIR="$SYSCONFDIR/openapc"
+CONFIG_FILE="$CONFIG_DIR/openapc.toml"
+TOKEN_FILE="$CONFIG_DIR/api.token"
+SERVICE_FILE="$SYSTEMD_DIR/openapc-agent.service"
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "install.sh must be run as root" >&2
+    exit 1
+fi
+
+install_binary() {
+    name="$1"
+    source="$BUILD_DIR/$name"
+    if [ ! -x "$source" ]; then
+        echo "missing $source; run cargo build --release --bins first" >&2
+        exit 1
+    fi
+    install -Dm755 "$source" "$BINDIR/$name"
+}
+
+generate_token() {
+    umask 077
+    if command -v openssl >/dev/null 2>&1; then
+        openssl rand -base64 48 >"$TOKEN_FILE"
+    else
+        dd if=/dev/urandom bs=48 count=1 2>/dev/null | base64 >"$TOKEN_FILE"
+    fi
+    chmod 600 "$TOKEN_FILE"
+}
+
+install_binary openapc-agent
+install_binary openapc-upsctl
+
+if [ -x "$BUILD_DIR/openapc-notify" ]; then
+    install_binary openapc-notify
+fi
+
+if [ -x "$BUILD_DIR/openapc-shutdown" ]; then
+    install_binary openapc-shutdown
+fi
+
+install -d -m755 "$CONFIG_DIR"
+
+if [ ! -f "$CONFIG_FILE" ]; then
+    install -m644 packaging/openapc.toml.example "$CONFIG_FILE"
+    echo "installed default config: $CONFIG_FILE"
+else
+    echo "kept existing config: $CONFIG_FILE"
+fi
+
+if [ ! -f "$TOKEN_FILE" ]; then
+    generate_token
+    echo "generated bearer token: $TOKEN_FILE"
+else
+    chmod 600 "$TOKEN_FILE"
+    echo "kept existing bearer token: $TOKEN_FILE"
+fi
+
+install -Dm644 README.md "$DOCDIR/README.md"
+install -Dm644 packaging/README.md "$DOCDIR/deployment.md"
+install -Dm644 packaging/openapc-agent.service "$SERVICE_FILE"
+
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload
+fi
+
+echo "installed OpenAPC binaries under $BINDIR"
+echo "probe before enabling: $BINDIR/openapc-agent --config $CONFIG_FILE --probe"
+echo "enable service: systemctl enable --now openapc-agent"

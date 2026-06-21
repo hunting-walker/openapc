@@ -24,3 +24,13 @@ poll_interval_secs = 5
 
 [notify]
 all = false
+
+[web]
+# Future API/web UI defaults. Keep local-only unless explicitly exposing the UI.
+bind = "127.0.0.1:6547"
+
+[web.auth]
+mode = "bearer"
+# The systemd unit loads this file via LoadCredential and exposes it through
+# OPENAPC_API_TOKEN_FILE. Non-systemd runs can read this path directly.
+token_file = "/etc/openapc/api.token"

@@ -277,7 +277,13 @@ Packaging examples are provided under `packaging/`:
 
 - `openapc.toml.example`: conservative default config with dry-run shutdown.
 - `openapc-agent.service`: systemd service using `/etc/openapc/openapc.toml`.
-- `README.md`: manual install and enable steps.
+- `install.sh`: installs release binaries, config, systemd unit, docs, and a
+  local bearer token file.
+- `uninstall.sh`: removes installed files, keeping `/etc/openapc` unless
+  `--purge` is passed.
+- `README.md`: install and enable steps. The future local API/web UI defaults
+  to PowerChute's familiar `127.0.0.1:6547` and uses systemd `LoadCredential`
+  for the bearer token.
 
 ## Next Work
 

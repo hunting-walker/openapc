@@ -1,12 +1,17 @@
 [Unit]
 Description=OpenAPC UPS shutdown agent
-Documentation=file:/usr/share/doc/openapc/README.md
+Documentation=file:/usr/local/share/doc/openapc/README.md
 
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/openapc-agent --config /etc/openapc/openapc.toml
 Restart=on-failure
 RestartSec=5s
+LoadCredential=openapc-api-token:/etc/openapc/api.token
+Environment=OPENAPC_API_TOKEN_FILE=%d/openapc-api-token
+NoNewPrivileges=true
+ProtectHome=true
+ProtectSystem=full
 
 [Install]
 WantedBy=multi-user.target
