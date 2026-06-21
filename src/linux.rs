@@ -1,6 +1,6 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::raw::{c_int, c_short, c_ulong};
+use std::os::raw::{c_int, c_short, c_uint, c_ulong, c_void};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
@@ -12,6 +12,7 @@ use crate::microlink::{
     SerialStreamTranslator, DEFAULT_SERIAL_DELAY_MS, HIGH_SERIAL_BAUD_RATE, LOW_SERIAL_BAUD_RATE,
     NAK,
 };
+use crate::upslink::{UpsLinkDriver, UPSLINK_SERIAL_BAUD_RATE};
 use crate::{app_error, AppResult};
 
 const NCCS: usize = 32;
@@ -48,6 +49,17 @@ const B9600: u32 = 0o0000015;
 const B57600: u32 = 0o010001;
 const B115200: u32 = 0o010002;
 
+const HID_REPORT_TYPE_OUTPUT: u32 = 2;
+const HIDIOCGDEVINFO: c_ulong = 0x801c_4803;
+const HIDIOCSREPORT: c_ulong = 0x400c_4808;
+const HIDIOCSUSAGES: c_ulong = 0x501c_4814;
+const APC_VENDOR_ID: u16 = 0x051d;
+const APC_HIDDEV_MICROLINK_USAGE: u32 = 0xff86_00fd;
+const APC_HIDDEV_DEFAULT_INPUT_REPORT_ID: u8 = 0x89;
+const APC_HIDDEV_DEFAULT_OUTPUT_REPORT_ID: u8 = 0x90;
+const APC_HIDDEV_DEFAULT_REPORT_SIZE: usize = 64;
+const HIDDEV_MAX_MULTI_USAGES: usize = 1024;
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 struct Termios {
@@ -68,6 +80,53 @@ struct PollFd {
     revents: c_short,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct HiddevEvent {
+    hid: c_uint,
+    value: c_int,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct HiddevDevInfo {
+    bustype: u32,
+    busnum: u32,
+    devnum: u32,
+    ifnum: u32,
+    vendor: i16,
+    product: i16,
+    version: i16,
+    num_applications: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct HiddevReportInfo {
+    report_type: u32,
+    report_id: u32,
+    num_fields: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct HiddevUsageRef {
+    report_type: u32,
+    report_id: u32,
+    field_index: u32,
+    usage_index: u32,
+    usage_code: u32,
+    value: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct HiddevUsageRefMulti {
+    uref: HiddevUsageRef,
+    num_values: u32,
+    values: [i32; HIDDEV_MAX_MULTI_USAGES],
+}
+
 extern "C" {
     fn tcgetattr(fd: c_int, termios_p: *mut Termios) -> c_int;
     fn tcsetattr(fd: c_int, optional_actions: c_int, termios_p: *const Termios) -> c_int;
@@ -75,6 +134,8 @@ extern "C" {
     fn cfsetospeed(termios_p: *mut Termios, speed: u32) -> c_int;
     fn tcflush(fd: c_int, queue_selector: c_int) -> c_int;
     fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
+    fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+    fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
 }
 
 #[derive(Debug)]
@@ -195,6 +256,14 @@ pub fn open_microlink_serial_auto(
         path.display(),
         errors.join("; ")
     )))
+}
+
+pub fn open_upslink_serial(path: impl AsRef<Path>) -> AppResult<UpsLinkDriver<LinuxSerialPort>> {
+    let stream = LinuxSerialPort::open(path, UPSLINK_SERIAL_BAUD_RATE, 100)?;
+    stream.flush_input_output()?;
+    let mut driver = UpsLinkDriver::new("upslink-serial", stream);
+    driver.probe_smart_mode()?;
+    Ok(driver)
 }
 
 fn probe_microlink_serial(
@@ -364,12 +433,235 @@ impl DeviceTranslator for HidrawMicroLinkTranslator {
     }
 }
 
+#[derive(Debug)]
+pub struct HiddevMicroLinkTranslator {
+    file: File,
+    row_length: usize,
+    input_report_id: u8,
+    output_report_id: u8,
+    report_size: usize,
+    device_open: bool,
+    read_timeout_ms: c_int,
+}
+
+impl HiddevMicroLinkTranslator {
+    pub fn open(
+        path: impl AsRef<Path>,
+        output_report_id: u8,
+        report_size: usize,
+    ) -> AppResult<Self> {
+        if report_size < 10 || report_size > APC_HIDDEV_DEFAULT_REPORT_SIZE {
+            return Err(app_error(
+                "hiddev microlink report size must be between 10 and 64",
+            ));
+        }
+
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(O_NOCTTY)
+            .open(path)?;
+
+        Ok(Self {
+            file,
+            row_length: crate::microlink::DEFAULT_ROW_SIZE,
+            input_report_id: APC_HIDDEV_DEFAULT_INPUT_REPORT_ID,
+            output_report_id,
+            report_size,
+            device_open: true,
+            read_timeout_ms: 1000,
+        })
+    }
+
+    fn wait_readable(&self) -> io::Result<bool> {
+        let mut fd = PollFd {
+            fd: self.file.as_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        };
+        match cvt(unsafe { poll(&mut fd, 1, self.read_timeout_ms) })? {
+            0 => Ok(false),
+            _ => Ok(fd.revents & POLLIN != 0),
+        }
+    }
+
+    fn write_payload(&mut self, payload: &[u8]) -> AppResult<()> {
+        let mut usages = build_hiddev_output_usages(self.output_report_id, payload)?;
+        cvt(unsafe {
+            ioctl(
+                self.file.as_raw_fd(),
+                HIDIOCSUSAGES,
+                &mut usages as *mut HiddevUsageRefMulti,
+            )
+        })?;
+
+        let mut report = HiddevReportInfo {
+            report_type: HID_REPORT_TYPE_OUTPUT,
+            report_id: u32::from(self.output_report_id),
+            num_fields: 1,
+        };
+        cvt(unsafe {
+            ioctl(
+                self.file.as_raw_fd(),
+                HIDIOCSREPORT,
+                &mut report as *mut HiddevReportInfo,
+            )
+        })?;
+        Ok(())
+    }
+
+    fn read_report(&mut self) -> AppResult<Vec<u8>> {
+        let mut report = Vec::with_capacity(self.report_size + 1);
+        report.push(self.input_report_id);
+
+        while report.len() < self.report_size + 1 {
+            if !self.wait_readable()? {
+                return Err(app_error("hiddev microlink read timed out"));
+            }
+
+            let mut events = vec![HiddevEvent { hid: 0, value: 0 }; self.report_size];
+            let raw = unsafe {
+                read(
+                    self.file.as_raw_fd(),
+                    events.as_mut_ptr().cast(),
+                    events.len() * std::mem::size_of::<HiddevEvent>(),
+                )
+            };
+            if raw < 0 {
+                return Err(Box::new(io::Error::last_os_error()));
+            }
+            if raw == 0 {
+                continue;
+            }
+
+            let event_count = usize::try_from(raw)
+                .ok()
+                .and_then(|value| value.checked_div(std::mem::size_of::<HiddevEvent>()))
+                .unwrap_or(0);
+            if event_count == 0 {
+                continue;
+            }
+            if events[0].hid != APC_HIDDEV_MICROLINK_USAGE {
+                continue;
+            }
+
+            for event in events.iter().take(event_count) {
+                report.push(event.value as u8);
+                if report.len() >= self.report_size + 1 {
+                    break;
+                }
+            }
+
+            if report.len() >= 4 && report[1] == 0 {
+                self.row_length = usize::from(report[3]);
+            }
+            let needed = self
+                .row_length
+                .checked_add(4)
+                .ok_or_else(|| app_error("hiddev microlink report length overflow"))?;
+            if report.len() >= needed {
+                break;
+            }
+        }
+
+        Ok(report)
+    }
+}
+
+impl DeviceTranslator for HiddevMicroLinkTranslator {
+    fn open_device(&mut self) -> AppResult<()> {
+        self.device_open = true;
+        Ok(())
+    }
+
+    fn close_device(&mut self) -> AppResult<()> {
+        self.device_open = false;
+        Ok(())
+    }
+
+    fn is_device_open(&self) -> bool {
+        self.device_open
+    }
+
+    fn read_row(&mut self) -> AppResult<Row> {
+        if !self.device_open {
+            return Err(app_error("hiddev microlink device is not open"));
+        }
+
+        let report = self.read_report()?;
+        parse_usb_report(&report, &mut self.row_length)
+    }
+
+    fn is_microlink_supported(&self) -> bool {
+        true
+    }
+
+    fn write_single_byte_command(&mut self, command: u8) -> AppResult<bool> {
+        if !self.device_open {
+            return Ok(false);
+        }
+        self.write_payload(&[command])?;
+        Ok(true)
+    }
+
+    fn write_multi_byte_message(&mut self, message: &MultiByteMessage) -> AppResult<bool> {
+        if !self.device_open {
+            return Ok(false);
+        }
+        self.write_payload(message.message())?;
+        Ok(true)
+    }
+
+    fn delay_between_write_and_read_ms(&self) -> u64 {
+        0
+    }
+}
+
 pub fn open_microlink_hidraw(
     path: impl AsRef<Path>,
     report_id: u8,
     report_size: usize,
 ) -> AppResult<HidrawMicroLinkTranslator> {
     HidrawMicroLinkTranslator::open(path, report_id, report_size)
+}
+
+pub fn open_microlink_hiddev(
+    path: impl AsRef<Path>,
+    report_id: u8,
+    report_size: usize,
+) -> AppResult<HiddevMicroLinkTranslator> {
+    let output_report_id = if report_id == 0 {
+        APC_HIDDEV_DEFAULT_OUTPUT_REPORT_ID
+    } else {
+        report_id
+    };
+    let report_size = if report_size == 0 {
+        APC_HIDDEV_DEFAULT_REPORT_SIZE
+    } else {
+        report_size
+    };
+    HiddevMicroLinkTranslator::open(path, output_report_id, report_size)
+}
+
+pub fn open_microlink_usb_device(
+    path: impl AsRef<Path>,
+    report_id: u8,
+    report_size: usize,
+) -> AppResult<Box<dyn DeviceTranslator>> {
+    let path = path.as_ref();
+    if is_hiddev_path(path) {
+        Ok(Box::new(open_microlink_hiddev(
+            path,
+            report_id,
+            report_size,
+        )?))
+    } else {
+        Ok(Box::new(open_microlink_hidraw(
+            path,
+            report_id,
+            report_size,
+        )?))
+    }
 }
 
 pub fn open_first_microlink_hidraw(
@@ -380,6 +672,24 @@ pub fn open_first_microlink_hidraw(
         app_error("no APC USB hidraw device found; set usb.hidraw or --usb-hidraw")
     })?;
     open_microlink_hidraw(device.path, report_id, report_size)
+}
+
+pub fn open_first_microlink_usb_device(
+    report_id: u8,
+    report_size: usize,
+) -> AppResult<Box<dyn DeviceTranslator>> {
+    if let Some(device) = first_apc_hiddev_device()? {
+        return Ok(Box::new(open_microlink_hiddev(
+            device.path,
+            report_id,
+            report_size,
+        )?));
+    }
+
+    Ok(Box::new(open_first_microlink_hidraw(
+        report_id,
+        report_size,
+    )?))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -419,6 +729,105 @@ pub fn find_apc_hidraw_devices() -> io::Result<Vec<HidrawDeviceInfo>> {
 
 pub fn first_apc_hidraw_device() -> AppResult<Option<HidrawDeviceInfo>> {
     Ok(find_apc_hidraw_devices()?.into_iter().next())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HiddevDeviceInfo {
+    pub path: PathBuf,
+    pub vendor_id: u16,
+    pub product_id: u16,
+}
+
+pub fn find_apc_hiddev_devices() -> io::Result<Vec<HiddevDeviceInfo>> {
+    let mut devices = Vec::new();
+    for root in [Path::new("/dev/usb"), Path::new("/dev")] {
+        let Ok(entries) = fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            if !name.to_string_lossy().starts_with("hiddev") {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(info) = hiddev_device_info(&path) else {
+                continue;
+            };
+            if info.vendor_id == APC_VENDOR_ID {
+                devices.push(info);
+            }
+        }
+    }
+    devices.sort_by(|left, right| left.path.cmp(&right.path));
+    devices.dedup_by(|left, right| left.path == right.path);
+    Ok(devices)
+}
+
+pub fn first_apc_hiddev_device() -> AppResult<Option<HiddevDeviceInfo>> {
+    Ok(find_apc_hiddev_devices()?.into_iter().next())
+}
+
+fn hiddev_device_info(path: &Path) -> io::Result<HiddevDeviceInfo> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(O_NOCTTY)
+        .open(path)?;
+    let mut info = HiddevDevInfo {
+        bustype: 0,
+        busnum: 0,
+        devnum: 0,
+        ifnum: 0,
+        vendor: 0,
+        product: 0,
+        version: 0,
+        num_applications: 0,
+    };
+    cvt(unsafe {
+        ioctl(
+            file.as_raw_fd(),
+            HIDIOCGDEVINFO,
+            &mut info as *mut HiddevDevInfo,
+        )
+    })?;
+    Ok(HiddevDeviceInfo {
+        path: path.to_path_buf(),
+        vendor_id: info.vendor as u16,
+        product_id: info.product as u16,
+    })
+}
+
+fn is_hiddev_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| name.starts_with("hiddev"))
+        .unwrap_or(false)
+}
+
+fn build_hiddev_output_usages(report_id: u8, payload: &[u8]) -> AppResult<HiddevUsageRefMulti> {
+    if payload.is_empty() || payload.len() > 63 {
+        return Err(app_error(
+            "hiddev microlink payload length must be between 1 and 63",
+        ));
+    }
+
+    let mut usages = HiddevUsageRefMulti {
+        uref: HiddevUsageRef {
+            report_type: HID_REPORT_TYPE_OUTPUT,
+            report_id: u32::from(report_id),
+            field_index: 0,
+            usage_index: 0,
+            usage_code: 0,
+            value: 0,
+        },
+        num_values: payload.len() as u32,
+        values: [0; HIDDEV_MAX_MULTI_USAGES],
+    };
+    for (index, byte) in payload.iter().enumerate() {
+        usages.values[index] = i32::from(*byte);
+    }
+    Ok(usages)
 }
 
 fn build_hidraw_output_report(

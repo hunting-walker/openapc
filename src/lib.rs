@@ -7,6 +7,7 @@ pub mod microlink;
 pub mod notify;
 pub mod shutdown;
 pub mod ups;
+pub mod upslink;
 
 use std::error::Error;
 use std::fmt;

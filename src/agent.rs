@@ -60,7 +60,8 @@ impl AgentOptions {
                 "--serial-baud" | "--serial-baud-rate" | "--baud" => {
                     options.serial_baud_rate = Some(expect_u32_value(&arg, args.next())?)
                 }
-                "--usb-hidraw" | "--usb-hidraw-path" | "--hidraw" => {
+                "--usb-device" | "--usb-path" | "--usb-hiddev" | "--usb-hiddev-path"
+                | "--hiddev" | "--usb-hidraw" | "--usb-hidraw-path" | "--hidraw" => {
                     options.usb_hidraw_path =
                         Some(PathBuf::from(expect_string_value(&arg, args.next())?))
                 }
@@ -150,10 +151,26 @@ fn build_serial_ups_driver(config: &AgentConfig) -> AppResult<Box<dyn UpsDriver>
     let path = config.serial_port.as_ref().ok_or_else(|| {
         crate::app_error("serial UPS driver requires serial.port or --serial-port")
     })?;
-    let translator = crate::linux::open_microlink_serial_auto(path, config.serial_baud_rate, None)?;
-    Ok(Box::new(
-        MicroLinkUpsDriver::new("microlink-serial", translator).with_pending_blob(),
-    ))
+
+    if config.serial_baud_rate == Some(crate::upslink::UPSLINK_SERIAL_BAUD_RATE) {
+        return Ok(Box::new(crate::linux::open_upslink_serial(path)?));
+    }
+
+    match crate::linux::open_microlink_serial_auto(path, config.serial_baud_rate, None) {
+        Ok(translator) => Ok(Box::new(
+            MicroLinkUpsDriver::new("microlink-serial", translator).with_pending_blob(),
+        )),
+        Err(microlink_err) if config.serial_baud_rate.is_none() => {
+            match crate::linux::open_upslink_serial(path) {
+                Ok(driver) => Ok(Box::new(driver)),
+                Err(upslink_err) => Err(crate::app_error(format!(
+                    "failed to open serial UPS device {} (microlink: {microlink_err}; upslink: {upslink_err})",
+                    path.display()
+                ))),
+            }
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -166,9 +183,9 @@ fn build_serial_ups_driver(_config: &AgentConfig) -> AppResult<Box<dyn UpsDriver
 #[cfg(target_os = "linux")]
 fn build_usb_ups_driver(config: &AgentConfig) -> AppResult<Box<dyn UpsDriver>> {
     let translator = if let Some(path) = &config.usb_hidraw_path {
-        crate::linux::open_microlink_hidraw(path, config.usb_report_id, config.usb_report_size)?
+        crate::linux::open_microlink_usb_device(path, config.usb_report_id, config.usb_report_size)?
     } else {
-        crate::linux::open_first_microlink_hidraw(config.usb_report_id, config.usb_report_size)?
+        crate::linux::open_first_microlink_usb_device(config.usb_report_id, config.usb_report_size)?
     };
 
     Ok(Box::new(MicroLinkUpsDriver::new(
@@ -394,7 +411,7 @@ fn expect_usize_value(name: &str, value: Option<String>) -> AppResult<usize> {
 
 pub fn print_agent_usage() {
     println!(
-        "Usage: openapc-agent [--config PATH] [--driver mock|serial|usb] [--serial-port PATH] [--serial-baud N] [--usb-hidraw PATH] [--once] [--poll-seconds N] [--shutdown-delay N] [--execute-shutdown]"
+        "Usage: openapc-agent [--config PATH] [--driver mock|serial|usb] [--serial-port PATH] [--serial-baud N] [--usb-device PATH] [--once] [--poll-seconds N] [--shutdown-delay N] [--execute-shutdown]"
     );
 }
 

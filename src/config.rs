@@ -158,10 +158,23 @@ impl AgentConfig {
             | "serial_baud_rate" => self.serial_baud_rate = non_empty_u32(value)?,
             "ups.usb_hidraw_path"
             | "ups.usb_hidraw"
+            | "ups.usb_device"
+            | "ups.usb_device_path"
+            | "ups.usb_hiddev"
+            | "ups.usb_hiddev_path"
+            | "usb.device"
+            | "usb.device_path"
             | "usb.hidraw_path"
             | "usb.hidraw"
+            | "usb.hiddev_path"
+            | "usb.hiddev"
+            | "usb.path"
             | "usb_hidraw_path"
-            | "usb_hidraw" => self.usb_hidraw_path = non_empty_path(value),
+            | "usb_hidraw"
+            | "usb_hiddev_path"
+            | "usb_hiddev"
+            | "usb_device"
+            | "usb_device_path" => self.usb_hidraw_path = non_empty_path(value),
             "ups.usb_report_id" | "usb.report_id" | "usb_report_id" => {
                 self.usb_report_id = parse_u8(value)?
             }
