@@ -16,6 +16,8 @@ Implemented and verified:
 - Host shutdown scheduling, dry-run by default.
 - Optional UPS output power-off scheduling for standard HID APC UPS devices.
 - PowerChute-compatible HID shutdown target selection.
+- Local bearer-token REST API for snapshots, config, PowerChute settings, and
+  guarded UPS commands.
 
 Verified hardware:
 
@@ -128,12 +130,65 @@ grace_secs = 10
 
 [agent]
 poll_interval_secs = 5
+
+[web]
+enabled = true
+bind = "127.0.0.1:6547"
+allow_writes = false
+allow_power_off = false
+
+[web.auth]
+token_file = "/etc/openapc/api.token"
 ```
 
 Run with a config file:
 
 ```bash
 sudo ./target/debug/openapc-agent --config openapc.toml
+```
+
+## REST API
+
+The agent can expose a local bearer-token protected REST API. The packaged
+config enables it on `127.0.0.1:6547` and reads the token from
+`/etc/openapc/api.token` or the systemd credential path in
+`OPENAPC_API_TOKEN_FILE`.
+
+Read-only endpoints:
+
+```bash
+TOKEN="$(sudo cat /etc/openapc/api.token)"
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:6547/api/v1/health
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:6547/api/v1/ups/snapshot
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:6547/api/v1/config
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:6547/api/v1/powerchute/settings
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:6547/api/v1/powerchute/settings/battery
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:6547/api/v1/ups/shutdown-target
+```
+
+Write endpoints are disabled unless `[web] allow_writes = true`:
+
+```bash
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"value":"low"}' \
+  http://127.0.0.1:6547/api/v1/powerchute/settings/sensitivity
+
+curl -X POST -H "Authorization: Bearer $TOKEN" \
+  http://127.0.0.1:6547/api/v1/ups/self-tests
+
+curl -X POST -H "Authorization: Bearer $TOKEN" \
+  http://127.0.0.1:6547/api/v1/ups/runtime-calibrations
+
+curl -X DELETE -H "Authorization: Bearer $TOKEN" \
+  http://127.0.0.1:6547/api/v1/ups/runtime-calibrations/current
+```
+
+UPS output shutdown is separately disabled unless `[web] allow_power_off = true`:
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"seconds":120}' \
+  http://127.0.0.1:6547/api/v1/ups/output-shutdowns
 ```
 
 ## UPS Control Tool
@@ -281,9 +336,9 @@ Packaging examples are provided under `packaging/`:
   local bearer token file.
 - `uninstall.sh`: removes installed files, keeping `/etc/openapc` unless
   `--purge` is passed.
-- `README.md`: install and enable steps. The future local API/web UI defaults
-  to PowerChute's familiar `127.0.0.1:6547` and uses systemd `LoadCredential`
-  for the bearer token.
+- `README.md`: install and enable steps. The local REST API defaults to
+  PowerChute's familiar `127.0.0.1:6547` and uses systemd `LoadCredential` for
+  the bearer token.
 
 Build a local release artifact `.deb` with:
 
@@ -293,5 +348,5 @@ scripts/build-deb.sh
 
 ## Next Work
 
-- Add a local web API and UI over the typed PowerChute capability model.
+- Add a local web UI over the typed PowerChute capability model.
 - Expand real hardware verification across more APC models.

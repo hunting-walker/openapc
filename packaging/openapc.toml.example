@@ -26,8 +26,11 @@ poll_interval_secs = 5
 all = false
 
 [web]
-# Future API/web UI defaults. Keep local-only unless explicitly exposing the UI.
+# Local REST API. Keep local-only unless explicitly exposing the API.
+enabled = true
 bind = "127.0.0.1:6547"
+allow_writes = false
+allow_power_off = false
 
 [web.auth]
 mode = "bearer"

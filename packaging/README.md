@@ -29,16 +29,20 @@ under `/etc/systemd/system`, creates `/etc/openapc/openapc.toml` if missing, and
 generates `/etc/openapc/api.token` if missing. Existing config and token files
 are preserved.
 
-The future local API/web UI is reserved on PowerChute's familiar local port by
-default:
+The local REST API is enabled in the packaged example config on PowerChute's
+familiar local port:
 
 ```toml
 [web]
+enabled = true
 bind = "127.0.0.1:6547"
+allow_writes = false
+allow_power_off = false
 ```
 
 If APC PowerChute is still installed and running, stop it or change this port
-before enabling the OpenAPC web/API service.
+before enabling the OpenAPC API service. Keep `allow_writes` and
+`allow_power_off` disabled until you intentionally need API write operations.
 
 Keep `/etc/openapc/openapc.toml` in dry-run mode until probing and event
 handling are verified:
@@ -72,9 +76,9 @@ View logs:
 journalctl -u openapc-agent -f
 ```
 
-## Bearer Token
+## REST API Bearer Token
 
-The installer creates a random bearer token for the future local API/web UI:
+The installer creates a random bearer token for the local REST API:
 
 ```text
 /etc/openapc/api.token
@@ -85,6 +89,15 @@ command arguments; use an `Authorization: Bearer ...` header for API clients.
 The systemd unit uses `LoadCredential=openapc-api-token:/etc/openapc/api.token`
 and sets `OPENAPC_API_TOKEN_FILE` to the per-service credential path, so the
 agent can read the token without directly opening the original secret file.
+
+Example read-only API calls:
+
+```bash
+TOKEN="$(sudo cat /etc/openapc/api.token)"
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:6547/api/v1/health
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:6547/api/v1/ups/snapshot
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:6547/api/v1/powerchute/settings
+```
 
 ## Uninstall
 

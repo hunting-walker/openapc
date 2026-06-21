@@ -1097,7 +1097,7 @@ impl<'a> DescriptorParser<'a> {
         self.previous_usage = self.current_usage.clone();
         self.previous_usage_index = self.current_usage_index;
         let usage = DescriptorUsage::new(path, id, self.usage_offset, self.row_size)?;
-        let should_record = !skip && !matches!(id, 1 | 2 | 3);
+        let should_record = !skip && !matches!(id, 1..=3);
         if should_record {
             usages.push(usage.clone());
             self.current_usage_index = Some(usages.len() - 1);
@@ -1156,7 +1156,7 @@ impl<'a> DescriptorParser<'a> {
         let Some(previous) = self.previous_usage.as_ref() else {
             return Ok(());
         };
-        if matches!(previous.id, 1 | 2 | 3) || previous.size > 8 || previous.size > self.row_size {
+        if matches!(previous.id, 1..=3) || previous.size > 8 || previous.size > self.row_size {
             return Ok(());
         }
 

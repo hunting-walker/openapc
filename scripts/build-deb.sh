@@ -149,8 +149,8 @@ real host shutdown is enabled.
 Default agent configuration.
 .TP
 .I /etc/openapc/api.token
-Bearer token file for the local API/web service. The systemd unit loads it via
-systemd credentials.
+Bearer token file for the local REST API. The systemd unit loads it via systemd
+credentials.
 .SH SEE ALSO
 .BR openapc-upsctl (1),
 .BR openapc-shutdown (1)

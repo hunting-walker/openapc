@@ -491,7 +491,7 @@ impl HiddevMicroLinkTranslator {
         output_report_id: u8,
         report_size: usize,
     ) -> AppResult<Self> {
-        if report_size < 10 || report_size > APC_HIDDEV_DEFAULT_REPORT_SIZE {
+        if !(10..=APC_HIDDEV_DEFAULT_REPORT_SIZE).contains(&report_size) {
             return Err(app_error(
                 "hiddev microlink report size must be between 10 and 64",
             ));
@@ -588,7 +588,7 @@ impl HiddevMicroLinkTranslator {
 
             for event in events.iter().take(event_count) {
                 report.push(event.value as u8);
-                if report.len() >= self.report_size + 1 {
+                if report.len() > self.report_size {
                     break;
                 }
             }

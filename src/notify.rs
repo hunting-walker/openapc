@@ -57,9 +57,6 @@ fn run_with_stdin(program: &str, args: &[&str], payload: &str) -> io::Result<()>
     if status.success() {
         Ok(())
     } else {
-        Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!("{program} exited with {status}"),
-        ))
+        Err(io::Error::other(format!("{program} exited with {status}")))
     }
 }

@@ -1,8 +1,7 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::{AgentConfig, UpsDriverKind};
 use crate::events::{Event, EventKind, EventLogger};
@@ -10,6 +9,45 @@ use crate::notify::{Notifier, NotifyTarget};
 use crate::shutdown::{self, ShutdownOperation, ShutdownRequest};
 use crate::ups::{LineState, MicroLinkUpsDriver, MockUpsDriver, UpsDriver, UpsSnapshot};
 use crate::AppResult;
+
+#[derive(Debug, Clone)]
+pub struct LatestSnapshot {
+    pub driver_name: String,
+    pub timestamp_secs: u64,
+    pub snapshot: UpsSnapshot,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SharedAgentState {
+    latest_snapshot: Arc<RwLock<Option<LatestSnapshot>>>,
+}
+
+impl SharedAgentState {
+    pub fn set_snapshot(&self, driver_name: &str, snapshot: &UpsSnapshot) {
+        let latest = LatestSnapshot {
+            driver_name: driver_name.to_string(),
+            timestamp_secs: now_secs(),
+            snapshot: snapshot.clone(),
+        };
+        if let Ok(mut guard) = self.latest_snapshot.write() {
+            *guard = Some(latest);
+        }
+    }
+
+    pub fn latest_snapshot(&self) -> Option<LatestSnapshot> {
+        self.latest_snapshot
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
 
 #[derive(Debug, Clone)]
 pub struct AgentOptions {
@@ -49,8 +87,14 @@ impl AgentOptions {
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             match arg.as_str() {
-                "--config" => options.config_path = args.next().map(PathBuf::from),
-                "--mock-state" => options.mock_state_file = args.next().map(PathBuf::from),
+                "--config" => {
+                    options.config_path =
+                        Some(PathBuf::from(expect_string_value(&arg, args.next())?))
+                }
+                "--mock-state" => {
+                    options.mock_state_file =
+                        Some(PathBuf::from(expect_string_value(&arg, args.next())?))
+                }
                 "--driver" | "--ups-driver" => {
                     let value = expect_string_value(&arg, args.next())?;
                     options.ups_driver = Some(UpsDriverKind::parse(&value)?);
@@ -128,6 +172,7 @@ pub fn run_from_options(options: AgentOptions) -> AppResult<()> {
     if options.execute_shutdown {
         config.execute_shutdown = true;
     }
+    validate_runtime_options(&config, options.once)?;
 
     let mut driver = build_ups_driver(&config)?;
     if options.probe_only {
@@ -135,6 +180,16 @@ pub fn run_from_options(options: AgentOptions) -> AppResult<()> {
     }
 
     let logger = EventLogger::new(config.event_log.clone());
+    let shared_state = SharedAgentState::default();
+    if !options.once {
+        if let Some(addr) = crate::api::spawn_api_server(&config, shared_state.clone())? {
+            logger.log(&Event::new(
+                EventKind::Info,
+                format!("OpenAPC REST API listening on http://{addr}"),
+            ))?;
+        }
+    }
+
     let notifier = Notifier::default();
     let target = if config.notify_all {
         NotifyTarget::All
@@ -142,7 +197,27 @@ pub fn run_from_options(options: AgentOptions) -> AppResult<()> {
         NotifyTarget::Users(Vec::new())
     };
 
-    run_agent(config, driver, logger, notifier, target, options.once)
+    run_agent_with_state(
+        config,
+        driver,
+        logger,
+        notifier,
+        target,
+        options.once,
+        Some(shared_state),
+    )
+}
+
+fn validate_runtime_options(config: &AgentConfig, once: bool) -> AppResult<()> {
+    config.validate()?;
+
+    if once && config.execute_shutdown {
+        return Err(crate::app_error(
+            "--once cannot be used when real shutdown execution is enabled",
+        ));
+    }
+
+    Ok(())
 }
 
 fn build_ups_driver(config: &AgentConfig) -> AppResult<Box<dyn UpsDriver>> {
@@ -253,13 +328,38 @@ fn build_usb_ups_driver(_config: &AgentConfig) -> AppResult<Box<dyn UpsDriver>> 
 
 pub fn run_agent<D: UpsDriver>(
     config: AgentConfig,
-    mut driver: D,
+    driver: D,
     logger: EventLogger,
     notifier: Notifier,
     notify_target: NotifyTarget,
     once: bool,
 ) -> AppResult<()> {
-    let shutdown_scheduled = Arc::new(AtomicBool::new(false));
+    run_agent_with_state(config, driver, logger, notifier, notify_target, once, None)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingShutdown {
+    due_at: Instant,
+    total_delay_secs: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ShutdownState {
+    Idle,
+    Pending(PendingShutdown),
+    Started,
+}
+
+fn run_agent_with_state<D: UpsDriver>(
+    config: AgentConfig,
+    mut driver: D,
+    logger: EventLogger,
+    notifier: Notifier,
+    notify_target: NotifyTarget,
+    once: bool,
+    shared_state: Option<SharedAgentState>,
+) -> AppResult<()> {
+    let mut shutdown_state = ShutdownState::Idle;
     let mut previous: Option<UpsSnapshot> = None;
 
     logger.log(&Event::new(
@@ -283,6 +383,10 @@ pub fn run_agent<D: UpsDriver>(
             }
         };
 
+        if let Some(shared_state) = &shared_state {
+            shared_state.set_snapshot(driver.name(), &snapshot);
+        }
+
         emit_state_events(
             &config,
             &logger,
@@ -292,10 +396,13 @@ pub fn run_agent<D: UpsDriver>(
             &snapshot,
         )?;
 
-        if should_shutdown(&config, &snapshot) && !shutdown_scheduled.swap(true, Ordering::SeqCst) {
-            schedule_ups_power_off(&config, &logger, &mut driver)?;
-            schedule_shutdown(&config, &logger, shutdown_scheduled.clone())?;
-        }
+        update_shutdown_state(
+            &config,
+            &logger,
+            &mut driver,
+            &snapshot,
+            &mut shutdown_state,
+        )?;
 
         previous = Some(snapshot);
 
@@ -304,6 +411,57 @@ pub fn run_agent<D: UpsDriver>(
         }
 
         thread::sleep(Duration::from_secs(config.poll_interval_secs));
+    }
+
+    Ok(())
+}
+
+fn update_shutdown_state<D: UpsDriver>(
+    config: &AgentConfig,
+    logger: &EventLogger,
+    driver: &mut D,
+    snapshot: &UpsSnapshot,
+    state: &mut ShutdownState,
+) -> AppResult<()> {
+    match *state {
+        ShutdownState::Pending(_) if snapshot.line_state == LineState::Online => {
+            logger.log(&Event::new(
+                EventKind::Info,
+                "shutdown cancelled because UPS input power is online",
+            ))?;
+            *state = ShutdownState::Idle;
+        }
+        _ => {}
+    }
+
+    match *state {
+        ShutdownState::Idle if should_shutdown(config, snapshot) => {
+            *state = ShutdownState::Pending(schedule_shutdown(config, logger)?);
+        }
+        ShutdownState::Pending(plan) if Instant::now() >= plan.due_at => {
+            if should_shutdown(config, snapshot) {
+                match start_shutdown(config, logger, driver) {
+                    Ok(()) => *state = ShutdownState::Started,
+                    Err(err) => {
+                        logger.log(&Event::new(
+                            EventKind::Info,
+                            format!("shutdown execution failed; will retry if thresholds remain low: {err}"),
+                        ))?;
+                        *state = ShutdownState::Idle;
+                    }
+                }
+            } else {
+                logger.log(&Event::new(
+                    EventKind::Info,
+                    format!(
+                        "shutdown cancelled after {} second delay because thresholds recovered",
+                        plan.total_delay_secs
+                    ),
+                ))?;
+                *state = ShutdownState::Idle;
+            }
+        }
+        _ => {}
     }
 
     Ok(())
@@ -407,11 +565,7 @@ fn should_shutdown(config: &AgentConfig, snapshot: &UpsSnapshot) -> bool {
     battery_low || runtime_low
 }
 
-fn schedule_shutdown(
-    config: &AgentConfig,
-    logger: &EventLogger,
-    scheduled: Arc<AtomicBool>,
-) -> AppResult<()> {
+fn schedule_shutdown(config: &AgentConfig, logger: &EventLogger) -> AppResult<PendingShutdown> {
     let request = ShutdownRequest {
         delay_secs: config.shutdown_delay_secs,
         grace_secs: config.shutdown_grace_secs,
@@ -420,21 +574,54 @@ fn schedule_shutdown(
         operation: ShutdownOperation::Halt,
     };
 
+    let total_delay_secs = request.delay_secs.saturating_add(request.grace_secs);
     logger.log(&Event::new(
         EventKind::ShutdownScheduled,
         format!(
             "shutdown scheduled in {} seconds (execute={})",
-            request.delay_secs.saturating_add(request.grace_secs),
-            request.execute
+            total_delay_secs, request.execute
         ),
     ))?;
 
-    thread::spawn(move || {
-        let result = shutdown::run_after_delay(request);
-        if result.is_err() {
-            scheduled.store(false, Ordering::SeqCst);
-        }
-    });
+    Ok(PendingShutdown {
+        due_at: Instant::now() + Duration::from_secs(total_delay_secs),
+        total_delay_secs,
+    })
+}
+
+fn start_shutdown<D: UpsDriver>(
+    config: &AgentConfig,
+    logger: &EventLogger,
+    driver: &mut D,
+) -> AppResult<()> {
+    schedule_ups_power_off(config, logger, driver)?;
+
+    let request = ShutdownRequest {
+        delay_secs: 0,
+        grace_secs: 0,
+        message: "OpenAPC has initiated a system shutdown.".to_string(),
+        execute: config.execute_shutdown,
+        operation: ShutdownOperation::Halt,
+    };
+
+    logger.log(&Event::new(
+        EventKind::ShutdownStarted,
+        format!("shutdown command starting (execute={})", request.execute),
+    ))?;
+
+    let planned = shutdown::execute_now(&request)?;
+    logger.log(&Event::new(
+        EventKind::Info,
+        format!(
+            "shutdown command {}: {}",
+            if planned.execute {
+                "executed"
+            } else {
+                "dry-run"
+            },
+            planned.render()
+        ),
+    ))?;
 
     Ok(())
 }

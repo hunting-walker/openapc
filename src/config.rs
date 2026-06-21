@@ -1,4 +1,5 @@
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use crate::{app_error, AppResult};
@@ -48,6 +49,11 @@ pub struct AgentConfig {
     pub usb_report_size: usize,
     pub notify_all: bool,
     pub execute_shutdown: bool,
+    pub web_enabled: bool,
+    pub web_bind: String,
+    pub web_token_file: Option<PathBuf>,
+    pub web_allow_writes: bool,
+    pub web_allow_power_off: bool,
 }
 
 impl Default for AgentConfig {
@@ -70,6 +76,11 @@ impl Default for AgentConfig {
             usb_report_size: 64,
             notify_all: false,
             execute_shutdown: false,
+            web_enabled: false,
+            web_bind: "127.0.0.1:6547".to_string(),
+            web_token_file: None,
+            web_allow_writes: false,
+            web_allow_power_off: false,
         }
     }
 }
@@ -97,6 +108,7 @@ impl AgentConfig {
             .map_err(|err| app_error(format!("invalid TOML config: {err}")))?;
         let mut config = Self::default();
         apply_toml_value(&mut config, "", &value)?;
+        config.validate()?;
         Ok(config)
     }
 
@@ -132,7 +144,24 @@ impl AgentConfig {
             })?;
         }
 
+        config.validate()?;
         Ok(config)
+    }
+
+    pub fn validate(&self) -> AppResult<()> {
+        if self.poll_interval_secs == 0 {
+            return Err(app_error(
+                "agent.poll_interval_secs must be greater than zero",
+            ));
+        }
+
+        if self.web_enabled {
+            self.web_bind.parse::<SocketAddr>().map_err(|err| {
+                app_error(format!("invalid web.bind address {}: {err}", self.web_bind))
+            })?;
+        }
+
+        Ok(())
     }
 
     fn apply(&mut self, key: &str, value: &str) -> AppResult<()> {
@@ -211,6 +240,18 @@ impl AgentConfig {
                 self.usb_report_size = parse_usize(value)?
             }
             "notify.all" | "notify_all" => self.notify_all = parse_bool(value)?,
+            "web.enabled" | "web_enable" | "web_enabled" => self.web_enabled = parse_bool(value)?,
+            "web.bind" | "web_bind" => self.web_bind = parse_non_empty_string(value)?,
+            "web.auth.token_file" | "web.token_file" | "web_token_file" => {
+                self.web_token_file = non_empty_path(value)
+            }
+            "web.allow_writes" | "web.allow_write" | "web_allow_writes" | "web_allow_write" => {
+                self.web_allow_writes = parse_bool(value)?
+            }
+            "web.allow_power_off"
+            | "web.allow_shutdown"
+            | "web_allow_power_off"
+            | "web_allow_shutdown" => self.web_allow_power_off = parse_bool(value)?,
             _ => {}
         }
 
@@ -289,6 +330,15 @@ fn parse_usize(value: &str) -> AppResult<usize> {
     Ok(value.parse::<usize>()?)
 }
 
+fn parse_non_empty_string(value: &str) -> AppResult<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        Err(app_error("expected non-empty value"))
+    } else {
+        Ok(value.to_string())
+    }
+}
+
 fn non_empty_u32(value: &str) -> AppResult<Option<u32>> {
     if value.trim().is_empty() {
         Ok(None)
@@ -337,6 +387,15 @@ mod tests {
 
             [notify]
             all = true
+
+            [web]
+            enabled = true
+            bind = "127.0.0.1:6547"
+            allow_writes = true
+            allow_power_off = false
+
+            [web.auth]
+            token_file = "/etc/openapc/api.token"
             "#,
         )
         .unwrap();
@@ -354,6 +413,14 @@ mod tests {
         );
         assert!(config.execute_shutdown);
         assert!(config.notify_all);
+        assert!(config.web_enabled);
+        assert_eq!(config.web_bind, "127.0.0.1:6547");
+        assert_eq!(
+            config.web_token_file,
+            Some(PathBuf::from("/etc/openapc/api.token"))
+        );
+        assert!(config.web_allow_writes);
+        assert!(!config.web_allow_power_off);
     }
 
     #[test]
@@ -408,6 +475,15 @@ mod tests {
 
             [notify]
             all = true
+
+            [web]
+            enabled = true
+            bind = "127.0.0.1:6547"
+            allow_writes = true
+            allow_power_off = false
+
+            [web.auth]
+            token_file = "/etc/openapc/api.token"
             "#,
         )
         .unwrap();
@@ -431,5 +507,26 @@ mod tests {
         assert_eq!(config.shutdown_delay_secs, 30);
         assert!(config.execute_shutdown);
         assert!(config.notify_all);
+        assert!(config.web_enabled);
+        assert_eq!(config.web_bind, "127.0.0.1:6547");
+        assert_eq!(
+            config.web_token_file,
+            Some(PathBuf::from("/etc/openapc/api.token"))
+        );
+        assert!(config.web_allow_writes);
+        assert!(!config.web_allow_power_off);
+    }
+
+    #[test]
+    fn rejects_zero_poll_interval() {
+        let err = AgentConfig::from_toml_str(
+            r#"
+            [agent]
+            poll_interval_secs = 0
+            "#,
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("poll_interval_secs"));
     }
 }

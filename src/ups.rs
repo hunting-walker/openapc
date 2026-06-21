@@ -4,6 +4,8 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
 
+use serde::Serialize;
+
 use crate::microlink::{
     descriptor_bpi_value, descriptor_string_value, descriptor_unsigned_value,
     parse_device_descriptor_usages, Blob, DeviceTranslator, MicroLinkBlobReader,
@@ -12,7 +14,8 @@ use crate::microlink::{
 };
 use crate::{app_error, AppResult};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LineState {
     Online,
     OnBattery,
@@ -40,7 +43,7 @@ impl LineState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UpsSnapshot {
     pub line_state: LineState,
     pub battery_capacity_percent: Option<u8>,
