@@ -144,6 +144,34 @@ List HID usages and PowerChute names:
 sudo ./target/debug/openapc-upsctl list
 ```
 
+List known PowerChute HID settings and whether this UPS exposes them:
+
+```bash
+sudo ./target/debug/openapc-upsctl settings
+```
+
+Read a named setting:
+
+```bash
+sudo ./target/debug/openapc-upsctl read-setting battery
+sudo ./target/debug/openapc-upsctl read-setting low-transfer
+sudo ./target/debug/openapc-upsctl read-setting sensitivity
+```
+
+Write a named setting:
+
+```bash
+sudo ./target/debug/openapc-upsctl --allow-write write-setting sensitivity 2
+```
+
+Named writes use the raw integer values exposed by the UPS HID descriptor.
+Always read the current value and confirm the setting is available before
+writing. Supported names come from the PowerChute USB usage map and include
+status values such as `BATTERY_CAPACITY`, `RUNTIME_REMAINING`, `PERCENT_LOAD`,
+and configurable points when the device exposes them, such as
+`AUDIBLE_ALARM_CONTROL`, `INPUT_LOW_VOLTAGE_XFER`, `INPUT_HI_VOLTAGE_XFER`,
+and `APC_TRANSFER_SENSITIVITY`.
+
 Read the PowerChute shutdown target:
 
 ```bash
@@ -208,7 +236,7 @@ Packaging examples are provided under `packaging/`:
 
 ## Next Work
 
-- Document supported UPS control settings beyond shutdown, such as audible
-  alarm, sensitivity, self-test, and transfer voltage.
+- Map additional PowerChute controls that are not yet identified in the USB
+  usage table, especially self-test commands and their result fields.
 - Add install/uninstall scripts when the packaging flow settles.
 - Expand real hardware verification across more APC models.

@@ -29,8 +29,11 @@ struct Options {
 #[derive(Debug)]
 enum Command {
     List,
+    Settings,
     Read { target: HidTarget },
     Write { target: HidTarget, value: i32 },
+    ReadSetting { name: String },
+    WriteSetting { name: String, value: i32 },
     ShutdownTarget,
     ShutdownAfterDelay { seconds: i32 },
 }
@@ -82,6 +85,24 @@ fn run() -> AppResult<()> {
                 );
             }
         }
+        Command::Settings => {
+            println!("device={}", device.display());
+            for setting in POWERCHUTE_USB_USAGES {
+                let target = powerchute_usage_target(setting);
+                match read_target(&driver, target) {
+                    Ok(value) => println!(
+                        "name={} target={} available=true value={value}",
+                        setting.name,
+                        target_name(target)
+                    ),
+                    Err(err) => println!(
+                        "name={} target={} available=false error={err}",
+                        setting.name,
+                        target_name(target)
+                    ),
+                }
+            }
+        }
         Command::Read { target } => {
             let value = read_target(&driver, target)?;
             println!("target={} value={value}", target_name(target));
@@ -96,6 +117,32 @@ fn run() -> AppResult<()> {
             let current = read_target(&driver, target)?;
             println!(
                 "target={} written={value} current={current}",
+                target_name(target)
+            );
+        }
+        Command::ReadSetting { name } => {
+            let setting = find_powerchute_usage_by_name(&name)?;
+            let target = powerchute_usage_target(setting);
+            let value = read_target(&driver, target)?;
+            println!(
+                "name={} target={} value={value}",
+                setting.name,
+                target_name(target)
+            );
+        }
+        Command::WriteSetting { name, value } => {
+            if !options.allow_write {
+                return Err(app_error(
+                    "write-setting requires --allow-write; feature writes may change UPS behavior",
+                ));
+            }
+            let setting = find_powerchute_usage_by_name(&name)?;
+            let target = powerchute_usage_target(setting);
+            write_target(&driver, target, value)?;
+            let current = read_target(&driver, target)?;
+            println!(
+                "name={} target={} written={value} current={current}",
+                setting.name,
                 target_name(target)
             );
         }
@@ -165,6 +212,7 @@ impl Options {
 fn parse_command(args: &[String]) -> AppResult<Command> {
     match args {
         [command] if command == "list" => Ok(Command::List),
+        [command] if command == "settings" => Ok(Command::Settings),
         [command, target] if command == "read" => Ok(Command::Read {
             target: parse_target(target)?,
         }),
@@ -174,6 +222,17 @@ fn parse_command(args: &[String]) -> AppResult<Command> {
                 .parse::<i32>()
                 .map_err(|_| app_error(format!("invalid i32 value: {value}")))?,
         }),
+        [command, name] if command == "read-setting" || command == "get" => {
+            Ok(Command::ReadSetting { name: name.clone() })
+        }
+        [command, name, value] if command == "write-setting" || command == "set" => {
+            Ok(Command::WriteSetting {
+                name: name.clone(),
+                value: value
+                    .parse::<i32>()
+                    .map_err(|_| app_error(format!("invalid i32 value: {value}")))?,
+            })
+        }
         [command] if command == "shutdown-target" => Ok(Command::ShutdownTarget),
         [command, seconds] if command == "shutdown-after-delay" => {
             let seconds = seconds
@@ -184,9 +243,9 @@ fn parse_command(args: &[String]) -> AppResult<Command> {
             }
             Ok(Command::ShutdownAfterDelay { seconds })
         }
-        [] => Err(app_error("missing command; use list, read, or write")),
+        [] => Err(app_error("missing command; use list, settings, read, or write")),
         _ => Err(app_error(
-            "invalid command; use list, read TARGET, write TARGET VALUE, shutdown-target, or shutdown-after-delay SECONDS",
+            "invalid command; use list, settings, read TARGET, write TARGET VALUE, read-setting NAME, write-setting NAME VALUE, shutdown-target, or shutdown-after-delay SECONDS",
         )),
     }
 }
@@ -350,6 +409,40 @@ fn find_powerchute_usage(collection: u32, usage_code: u32) -> Option<&'static Po
 }
 
 #[cfg(target_os = "linux")]
+fn find_powerchute_usage_by_name(name: &str) -> AppResult<&'static PowerChuteUsage> {
+    let normalized = normalize_setting_name(name);
+    let canonical = SETTING_ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == normalized)
+        .map(|(_, target)| *target)
+        .unwrap_or(normalized.as_str());
+
+    POWERCHUTE_USB_USAGES
+        .iter()
+        .find(|entry| entry.name == canonical)
+        .ok_or_else(|| app_error(format!("unknown PowerChute HID setting: {name}")))
+}
+
+#[cfg(target_os = "linux")]
+fn normalize_setting_name(name: &str) -> String {
+    name.trim()
+        .chars()
+        .map(|ch| match ch {
+            '-' | '.' | ' ' => '_',
+            _ => ch.to_ascii_uppercase(),
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn powerchute_usage_target(entry: &PowerChuteUsage) -> HidTarget {
+    HidTarget::Path {
+        collection: entry.collection,
+        usage_code: entry.usage_code,
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn report_type_name(report_type: u32) -> &'static str {
     match report_type {
         1 => "input",
@@ -370,6 +463,24 @@ struct PowerChuteUsage {
     collection: u32,
     usage_code: u32,
 }
+
+#[cfg(target_os = "linux")]
+const SETTING_ALIASES: &[(&str, &str)] = &[
+    ("ALARM", "AUDIBLE_ALARM_CONTROL"),
+    ("AUDIBLE_ALARM", "AUDIBLE_ALARM_CONTROL"),
+    ("BEEP", "AUDIBLE_ALARM_CONTROL"),
+    ("BATTERY", "BATTERY_CAPACITY"),
+    ("BATTERY_CAPACITY_PERCENT", "BATTERY_CAPACITY"),
+    ("CAPACITY", "BATTERY_CAPACITY"),
+    ("HIGH_TRANSFER", "INPUT_HI_VOLTAGE_XFER"),
+    ("HIGH_TRANSFER_VOLTAGE", "INPUT_HI_VOLTAGE_XFER"),
+    ("LOW_TRANSFER", "INPUT_LOW_VOLTAGE_XFER"),
+    ("LOW_TRANSFER_VOLTAGE", "INPUT_LOW_VOLTAGE_XFER"),
+    ("LOAD", "PERCENT_LOAD"),
+    ("RUNTIME", "RUNTIME_REMAINING"),
+    ("SENSITIVITY", "APC_TRANSFER_SENSITIVITY"),
+    ("TRANSFER_SENSITIVITY", "APC_TRANSFER_SENSITIVITY"),
+];
 
 #[cfg(target_os = "linux")]
 const POWERCHUTE_USB_USAGES: &[PowerChuteUsage] = &[
@@ -445,12 +556,63 @@ fn print_usage() {
     println!(
         "Usage:
   openapc-upsctl [--device /dev/usb/hiddevN] list
+  openapc-upsctl [--device /dev/usb/hiddevN] settings
   openapc-upsctl [--device /dev/usb/hiddevN] read TARGET
   openapc-upsctl [--device /dev/usb/hiddevN] --allow-write write TARGET VALUE
+  openapc-upsctl [--device /dev/usb/hiddevN] read-setting NAME
+  openapc-upsctl [--device /dev/usb/hiddevN] --allow-write write-setting NAME VALUE
   openapc-upsctl [--device /dev/usb/hiddevN] shutdown-target
   openapc-upsctl [--device /dev/usb/hiddevN] --allow-power-off shutdown-after-delay SECONDS
 
 TARGET can be a HID usage code such as 0x00840057 or a PowerChute HID path
-such as 0x84:0x1c:0x84:0x57."
+such as 0x84:0x1c:0x84:0x57.
+
+NAME can be a PowerChute HID name from settings, such as BATTERY_CAPACITY,
+AUDIBLE_ALARM_CONTROL, INPUT_LOW_VOLTAGE_XFER, or APC_TRANSFER_SENSITIVITY.
+Common aliases such as battery, alarm, low-transfer, high-transfer, runtime,
+load, and sensitivity are also accepted."
     );
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_setting_commands() {
+        let command = parse_command(&["settings".to_string()]).unwrap();
+        assert!(matches!(command, Command::Settings));
+
+        let command = parse_command(&["read-setting".to_string(), "battery".to_string()]).unwrap();
+        assert!(matches!(command, Command::ReadSetting { name } if name == "battery"));
+
+        let command = parse_command(&[
+            "write-setting".to_string(),
+            "sensitivity".to_string(),
+            "2".to_string(),
+        ])
+        .unwrap();
+        assert!(matches!(
+            command,
+            Command::WriteSetting { name, value } if name == "sensitivity" && value == 2
+        ));
+    }
+
+    #[test]
+    fn resolves_setting_aliases() {
+        assert_eq!(
+            find_powerchute_usage_by_name("low-transfer").unwrap().name,
+            "INPUT_LOW_VOLTAGE_XFER"
+        );
+        assert_eq!(
+            find_powerchute_usage_by_name("sensitivity").unwrap().name,
+            "APC_TRANSFER_SENSITIVITY"
+        );
+        assert_eq!(
+            find_powerchute_usage_by_name("AUDIBLE_ALARM_CONTROL")
+                .unwrap()
+                .name,
+            "AUDIBLE_ALARM_CONTROL"
+        );
+    }
 }
