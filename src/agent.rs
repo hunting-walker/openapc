@@ -22,6 +22,7 @@ pub struct AgentOptions {
     pub usb_report_id: Option<u8>,
     pub usb_report_size: Option<usize>,
     pub once: bool,
+    pub probe_only: bool,
     pub execute_shutdown: bool,
     pub poll_interval_secs: Option<u64>,
     pub shutdown_delay_secs: Option<u64>,
@@ -39,6 +40,7 @@ impl AgentOptions {
             usb_report_id: None,
             usb_report_size: None,
             once: false,
+            probe_only: false,
             execute_shutdown: false,
             poll_interval_secs: None,
             shutdown_delay_secs: None,
@@ -72,6 +74,7 @@ impl AgentOptions {
                     options.usb_report_size = Some(expect_usize_value(&arg, args.next())?)
                 }
                 "--once" => options.once = true,
+                "--probe" | "--snapshot" | "--print-snapshot" => options.probe_only = true,
                 "--execute-shutdown" => options.execute_shutdown = true,
                 "--poll-seconds" => {
                     options.poll_interval_secs =
@@ -126,7 +129,11 @@ pub fn run_from_options(options: AgentOptions) -> AppResult<()> {
         config.execute_shutdown = true;
     }
 
-    let driver = build_ups_driver(&config)?;
+    let mut driver = build_ups_driver(&config)?;
+    if options.probe_only {
+        return print_ups_snapshot(&mut driver);
+    }
+
     let logger = EventLogger::new(config.event_log.clone());
     let notifier = Notifier::default();
     let target = if config.notify_all {
@@ -144,6 +151,31 @@ fn build_ups_driver(config: &AgentConfig) -> AppResult<Box<dyn UpsDriver>> {
         UpsDriverKind::Serial => build_serial_ups_driver(config),
         UpsDriverKind::Usb => build_usb_ups_driver(config),
     }
+}
+
+fn print_ups_snapshot(driver: &mut dyn UpsDriver) -> AppResult<()> {
+    let snapshot = driver.snapshot()?;
+    println!("driver={}", driver.name());
+    println!("line_state={}", snapshot.line_state);
+    if let Some(value) = snapshot.battery_capacity_percent {
+        println!("battery_capacity_percent={value}");
+    }
+    if let Some(value) = snapshot.runtime_remaining_secs {
+        println!("runtime_remaining_secs={value}");
+    }
+    if let Some(value) = snapshot.load_percent {
+        println!("load_percent={value}");
+    }
+    if let Some(value) = snapshot.model {
+        println!("model={value}");
+    }
+    if let Some(value) = snapshot.serial {
+        println!("serial={value}");
+    }
+    if let Some(value) = snapshot.raw_status {
+        println!("raw_status={value}");
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -411,7 +443,7 @@ fn expect_usize_value(name: &str, value: Option<String>) -> AppResult<usize> {
 
 pub fn print_agent_usage() {
     println!(
-        "Usage: openapc-agent [--config PATH] [--driver mock|serial|usb] [--serial-port PATH] [--serial-baud N] [--usb-device PATH] [--once] [--poll-seconds N] [--shutdown-delay N] [--execute-shutdown]"
+        "Usage: openapc-agent [--config PATH] [--driver mock|serial|usb] [--serial-port PATH] [--serial-baud N] [--usb-device PATH] [--probe] [--once] [--poll-seconds N] [--shutdown-delay N] [--execute-shutdown]"
     );
 }
 
