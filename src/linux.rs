@@ -62,6 +62,7 @@ const HIDIOCGREPORTINFO: c_ulong = 0xc00c_4809;
 const HIDIOCGFIELDINFO: c_ulong = 0xc038_480a;
 const HIDIOCGUSAGE: c_ulong = 0xc018_480b;
 const HIDIOCGUCODE: c_ulong = 0xc018_480d;
+const HIDIOCSUSAGE: c_ulong = 0x4018_480c;
 const HIDIOCSUSAGES: c_ulong = 0x501c_4814;
 const APC_VENDOR_ID: u16 = 0x051d;
 const APC_HIDDEV_MICROLINK_USAGE: u32 = 0xff86_00fd;
@@ -652,12 +653,54 @@ impl DeviceTranslator for HiddevMicroLinkTranslator {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct HiddevUsageLocation {
+pub struct HiddevUsageLocation {
     report_type: u32,
     report_id: u32,
+    report_fields: u32,
+    application: u32,
+    physical: u32,
+    logical: u32,
     field_index: u32,
     usage_index: u32,
     usage_code: u32,
+}
+
+impl HiddevUsageLocation {
+    pub fn report_type(&self) -> u32 {
+        self.report_type
+    }
+
+    pub fn report_id(&self) -> u32 {
+        self.report_id
+    }
+
+    pub fn report_fields(&self) -> u32 {
+        self.report_fields
+    }
+
+    pub fn application(&self) -> u32 {
+        self.application
+    }
+
+    pub fn physical(&self) -> u32 {
+        self.physical
+    }
+
+    pub fn logical(&self) -> u32 {
+        self.logical
+    }
+
+    pub fn field_index(&self) -> u32 {
+        self.field_index
+    }
+
+    pub fn usage_index(&self) -> u32 {
+        self.usage_index
+    }
+
+    pub fn usage_code(&self) -> u32 {
+        self.usage_code
+    }
 }
 
 #[derive(Debug)]
@@ -692,25 +735,98 @@ impl HiddevStandardUpsDriver {
             .usages
             .iter()
             .find(|usage| usage.usage_code == usage_code)?;
-        let mut usage = HiddevUsageRef {
-            report_type: location.report_type,
-            report_id: location.report_id,
-            field_index: location.field_index,
-            usage_index: location.usage_index,
-            usage_code: location.usage_code,
-            value: 0,
-        };
-        if unsafe {
+        self.read_location(location).ok()
+    }
+
+    pub fn usages(&self) -> &[HiddevUsageLocation] {
+        &self.usages
+    }
+
+    pub fn read_hid_usage(&self, usage_code: u32) -> AppResult<i32> {
+        let location = self.find_hid_usage(usage_code)?;
+        self.read_location(location)
+    }
+
+    pub fn read_hid_path(&self, collection: u32, usage_code: u32) -> AppResult<i32> {
+        let location = self.find_hid_path(collection, usage_code)?;
+        self.read_location(location)
+    }
+
+    pub fn read_hid_location(&self, location: &HiddevUsageLocation) -> AppResult<i32> {
+        self.read_location(location)
+    }
+
+    pub fn write_hid_usage(&self, usage_code: u32, value: i32) -> AppResult<()> {
+        let location = self.find_hid_usage(usage_code)?;
+        self.write_location(location, value)
+    }
+
+    pub fn write_hid_path(&self, collection: u32, usage_code: u32, value: i32) -> AppResult<()> {
+        let location = self.find_hid_path(collection, usage_code)?;
+        self.write_location(location, value)
+    }
+
+    fn find_hid_usage(&self, usage_code: u32) -> AppResult<&HiddevUsageLocation> {
+        self.usages
+            .iter()
+            .find(|usage| usage.usage_code == usage_code)
+            .ok_or_else(|| app_error(format!("hiddev usage 0x{usage_code:08x} is not available")))
+    }
+
+    fn find_hid_path(&self, collection: u32, usage_code: u32) -> AppResult<&HiddevUsageLocation> {
+        self.usages
+            .iter()
+            .find(|usage| {
+                usage.usage_code == usage_code
+                    && (usage.application == collection
+                        || usage.physical == collection
+                        || usage.logical == collection)
+            })
+            .ok_or_else(|| {
+                app_error(format!(
+                    "hiddev path {}:{} is not available",
+                    hid_usage_pair(collection),
+                    hid_usage_pair(usage_code)
+                ))
+            })
+    }
+
+    fn read_location(&self, location: &HiddevUsageLocation) -> AppResult<i32> {
+        let mut usage = usage_ref_for_location(location);
+        cvt(unsafe {
             ioctl(
                 self.file.as_raw_fd(),
                 HIDIOCGUSAGE,
                 &mut usage as *mut HiddevUsageRef,
             )
-        } < 0
-        {
-            return None;
-        }
-        Some(usage.value)
+        })?;
+        Ok(usage.value)
+    }
+
+    fn write_location(&self, location: &HiddevUsageLocation, value: i32) -> AppResult<()> {
+        let mut usage = usage_ref_for_location(location);
+        usage.value = value;
+        cvt(unsafe {
+            ioctl(
+                self.file.as_raw_fd(),
+                HIDIOCSUSAGE,
+                &mut usage as *mut HiddevUsageRef,
+            )
+        })?;
+
+        let mut report = HiddevReportInfo {
+            report_type: location.report_type,
+            report_id: location.report_id,
+            num_fields: location.report_fields,
+        };
+        cvt(unsafe {
+            ioctl(
+                self.file.as_raw_fd(),
+                HIDIOCSREPORT,
+                &mut report as *mut HiddevReportInfo,
+            )
+        })?;
+        Ok(())
     }
 }
 
@@ -994,6 +1110,10 @@ fn enumerate_hiddev_usages(fd: RawFd) -> AppResult<Vec<HiddevUsageLocation>> {
                         usages.push(HiddevUsageLocation {
                             report_type,
                             report_id: report.report_id,
+                            report_fields: report.num_fields,
+                            application: field.application,
+                            physical: field.physical,
+                            logical: field.logical,
                             field_index,
                             usage_index,
                             usage_code: usage.usage_code,
@@ -1009,6 +1129,21 @@ fn enumerate_hiddev_usages(fd: RawFd) -> AppResult<Vec<HiddevUsageLocation>> {
         Err(app_error("hiddev UPS device exposes no HID usages"))
     } else {
         Ok(usages)
+    }
+}
+
+fn hid_usage_pair(usage: u32) -> String {
+    format!("0x{:x}:0x{:x}", usage >> 16, usage & 0xffff)
+}
+
+fn usage_ref_for_location(location: &HiddevUsageLocation) -> HiddevUsageRef {
+    HiddevUsageRef {
+        report_type: location.report_type,
+        report_id: location.report_id,
+        field_index: location.field_index,
+        usage_index: location.usage_index,
+        usage_code: location.usage_code,
+        value: 0,
     }
 }
 
