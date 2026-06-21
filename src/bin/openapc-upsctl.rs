@@ -1,4 +1,6 @@
 use std::path::PathBuf;
+use std::thread;
+use std::time::Duration;
 
 use openapc::{app_error, AppResult};
 
@@ -34,6 +36,8 @@ enum Command {
     Write { target: HidTarget, value: i32 },
     ReadSetting { name: String },
     WriteSetting { name: String, value: i32 },
+    TestStatus,
+    SelfTest,
     ShutdownTarget,
     ShutdownAfterDelay { seconds: i32 },
 }
@@ -146,6 +150,31 @@ fn run() -> AppResult<()> {
                 target_name(target)
             );
         }
+        Command::TestStatus => {
+            let value = read_target(&driver, HID_TARGET_TEST)?;
+            println!(
+                "target={} value={value} status={}",
+                target_name(HID_TARGET_TEST),
+                describe_test_status(value)
+            );
+        }
+        Command::SelfTest => {
+            if !options.allow_write {
+                return Err(app_error(
+                    "self-test requires --allow-write; this starts a UPS battery self-test",
+                ));
+            }
+            write_target(&driver, HID_TARGET_TEST, 0)?;
+            thread::sleep(Duration::from_secs(2));
+            write_target(&driver, HID_TARGET_TEST, 1)?;
+            let current = read_target(&driver, HID_TARGET_TEST)?;
+            println!(
+                "target={} cleared=0 written=1 current={} status={}",
+                target_name(HID_TARGET_TEST),
+                current,
+                describe_test_status(current)
+            );
+        }
         Command::ShutdownTarget => {
             let target = choose_shutdown_target(&driver)?;
             let current = read_target(&driver, target)?;
@@ -233,6 +262,8 @@ fn parse_command(args: &[String]) -> AppResult<Command> {
                     .map_err(|_| app_error(format!("invalid i32 value: {value}")))?,
             })
         }
+        [command] if command == "test-status" => Ok(Command::TestStatus),
+        [command] if command == "self-test" => Ok(Command::SelfTest),
         [command] if command == "shutdown-target" => Ok(Command::ShutdownTarget),
         [command, seconds] if command == "shutdown-after-delay" => {
             let seconds = seconds
@@ -245,7 +276,7 @@ fn parse_command(args: &[String]) -> AppResult<Command> {
         }
         [] => Err(app_error("missing command; use list, settings, read, or write")),
         _ => Err(app_error(
-            "invalid command; use list, settings, read TARGET, write TARGET VALUE, read-setting NAME, write-setting NAME VALUE, shutdown-target, or shutdown-after-delay SECONDS",
+            "invalid command; use list, settings, read TARGET, write TARGET VALUE, read-setting NAME, write-setting NAME VALUE, test-status, self-test, shutdown-target, or shutdown-after-delay SECONDS",
         )),
     }
 }
@@ -357,6 +388,9 @@ const fn pc_path_target(
 }
 
 #[cfg(target_os = "linux")]
+const HID_TARGET_TEST: HidTarget = pc_path_target(0x84, 0x12, 0x84, 0x58);
+
+#[cfg(target_os = "linux")]
 fn target_name(target: HidTarget) -> String {
     match target {
         HidTarget::Usage(usage_code) => format!("0x{usage_code:08x}"),
@@ -443,6 +477,30 @@ fn powerchute_usage_target(entry: &PowerChuteUsage) -> HidTarget {
 }
 
 #[cfg(target_os = "linux")]
+fn describe_test_status(value: i32) -> String {
+    let mut parts = Vec::new();
+    if value == 0 {
+        parts.push("no-test".to_string());
+    }
+    for (bit, name) in [
+        (0x01, "self-test-command"),
+        (0x02, "in-progress-or-warning"),
+        (0x04, "battery-self-test"),
+        (0x08, "runtime-calibration-or-abort"),
+        (0x10, "aborted-or-refused"),
+        (0x20, "passed"),
+    ] {
+        if value & bit != 0 {
+            parts.push(name.to_string());
+        }
+    }
+    if value & !0x3f != 0 {
+        parts.push(format!("unknown-bits=0x{:x}", value & !0x3f));
+    }
+    parts.join(",")
+}
+
+#[cfg(target_os = "linux")]
 fn report_type_name(report_type: u32) -> &'static str {
     match report_type {
         1 => "input",
@@ -471,6 +529,8 @@ const SETTING_ALIASES: &[(&str, &str)] = &[
     ("BEEP", "AUDIBLE_ALARM_CONTROL"),
     ("BATTERY", "BATTERY_CAPACITY"),
     ("BATTERY_CAPACITY_PERCENT", "BATTERY_CAPACITY"),
+    ("BATTERY_TEST", "TEST"),
+    ("BATTERY_TEST_SCHEDULE", "APC_TEST_SCHEDULE"),
     ("CAPACITY", "BATTERY_CAPACITY"),
     ("HIGH_TRANSFER", "INPUT_HI_VOLTAGE_XFER"),
     ("HIGH_TRANSFER_VOLTAGE", "INPUT_HI_VOLTAGE_XFER"),
@@ -479,6 +539,8 @@ const SETTING_ALIASES: &[(&str, &str)] = &[
     ("LOAD", "PERCENT_LOAD"),
     ("RUNTIME", "RUNTIME_REMAINING"),
     ("SENSITIVITY", "APC_TRANSFER_SENSITIVITY"),
+    ("SELF_TEST", "TEST"),
+    ("TEST_SCHEDULE", "APC_TEST_SCHEDULE"),
     ("TRANSFER_SENSITIVITY", "APC_TRANSFER_SENSITIVITY"),
 ];
 
@@ -498,7 +560,18 @@ const POWERCHUTE_USB_USAGES: &[PowerChuteUsage] = &[
     pc_usage("RUNTIME_REMAINING", 0x84, 0x12, 0x85, 0x68),
     pc_usage("BATTERY_TEMPERATURE", 0x84, 0x12, 0x84, 0x36),
     pc_usage("VOLTAGE_DC", 0x84, 0x12, 0x84, 0x30),
+    pc_usage(
+        "APC_REMAINING_CAPACITY_BEFORE_TURN_ON",
+        0x84,
+        0x12,
+        0xff86,
+        0x19,
+    ),
+    pc_usage("INSTALL_DATE", 0x84, 0x12, 0x85, 0x85),
+    pc_usage("APC_TEST_SCHEDULE", 0x84, 0x12, 0xff86, 0x1a),
+    pc_usage("TEST", 0x84, 0x12, 0x84, 0x58),
     pc_usage("BATTERY_CAPACITY", 0x84, 0x12, 0x85, 0x66),
+    pc_usage("BATTERY_PACKS", 0x84, 0x12, 0xff86, 0x1b),
     pc_usage("INPUT_FREQUENCY", 0x84, 0x1a, 0x84, 0x32),
     pc_usage("INPUT_VOLTAGE_AC", 0x84, 0x1a, 0x84, 0x30),
     pc_usage("INPUT_HI_VOLTAGE_XFER", 0x84, 0x1a, 0x84, 0x54),
@@ -561,6 +634,8 @@ fn print_usage() {
   openapc-upsctl [--device /dev/usb/hiddevN] --allow-write write TARGET VALUE
   openapc-upsctl [--device /dev/usb/hiddevN] read-setting NAME
   openapc-upsctl [--device /dev/usb/hiddevN] --allow-write write-setting NAME VALUE
+  openapc-upsctl [--device /dev/usb/hiddevN] test-status
+  openapc-upsctl [--device /dev/usb/hiddevN] --allow-write self-test
   openapc-upsctl [--device /dev/usb/hiddevN] shutdown-target
   openapc-upsctl [--device /dev/usb/hiddevN] --allow-power-off shutdown-after-delay SECONDS
 
@@ -570,7 +645,7 @@ such as 0x84:0x1c:0x84:0x57.
 NAME can be a PowerChute HID name from settings, such as BATTERY_CAPACITY,
 AUDIBLE_ALARM_CONTROL, INPUT_LOW_VOLTAGE_XFER, or APC_TRANSFER_SENSITIVITY.
 Common aliases such as battery, alarm, low-transfer, high-transfer, runtime,
-load, and sensitivity are also accepted."
+load, sensitivity, self-test, and test-schedule are also accepted."
     );
 }
 
@@ -596,6 +671,12 @@ mod tests {
             command,
             Command::WriteSetting { name, value } if name == "sensitivity" && value == 2
         ));
+
+        let command = parse_command(&["test-status".to_string()]).unwrap();
+        assert!(matches!(command, Command::TestStatus));
+
+        let command = parse_command(&["self-test".to_string()]).unwrap();
+        assert!(matches!(command, Command::SelfTest));
     }
 
     #[test]
@@ -613,6 +694,24 @@ mod tests {
                 .unwrap()
                 .name,
             "AUDIBLE_ALARM_CONTROL"
+        );
+        assert_eq!(
+            find_powerchute_usage_by_name("self-test").unwrap().name,
+            "TEST"
+        );
+        assert_eq!(
+            find_powerchute_usage_by_name("test-schedule").unwrap().name,
+            "APC_TEST_SCHEDULE"
+        );
+    }
+
+    #[test]
+    fn describes_test_status_bits() {
+        assert_eq!(describe_test_status(0), "no-test");
+        assert_eq!(describe_test_status(0x21), "self-test-command,passed");
+        assert_eq!(
+            describe_test_status(0x42),
+            "in-progress-or-warning,unknown-bits=0x40"
         );
     }
 }

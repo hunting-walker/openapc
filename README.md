@@ -154,6 +154,7 @@ Read a named setting:
 
 ```bash
 sudo ./target/debug/openapc-upsctl read-setting battery
+sudo ./target/debug/openapc-upsctl read-setting test-schedule
 sudo ./target/debug/openapc-upsctl read-setting low-transfer
 sudo ./target/debug/openapc-upsctl read-setting sensitivity
 ```
@@ -170,7 +171,24 @@ writing. Supported names come from the PowerChute USB usage map and include
 status values such as `BATTERY_CAPACITY`, `RUNTIME_REMAINING`, `PERCENT_LOAD`,
 and configurable points when the device exposes them, such as
 `AUDIBLE_ALARM_CONTROL`, `INPUT_LOW_VOLTAGE_XFER`, `INPUT_HI_VOLTAGE_XFER`,
-and `APC_TRANSFER_SENSITIVITY`.
+`APC_TRANSFER_SENSITIVITY`, and `APC_TEST_SCHEDULE`.
+
+PowerChute-compatible battery self-test control is mapped to HID
+`0x84:0x12:0x84:0x58`. Read the raw status:
+
+```bash
+sudo ./target/debug/openapc-upsctl test-status
+```
+
+Start a battery self-test:
+
+```bash
+sudo ./target/debug/openapc-upsctl --allow-write self-test
+```
+
+This follows PowerChute's USB sequence: write `0` to clear the test field, wait
+two seconds, then write `1` to start the battery self-test. It does not request
+host shutdown or UPS output shutdown.
 
 Read the PowerChute shutdown target:
 
@@ -236,7 +254,7 @@ Packaging examples are provided under `packaging/`:
 
 ## Next Work
 
-- Map additional PowerChute controls that are not yet identified in the USB
-  usage table, especially self-test commands and their result fields.
+- Expand decoded meanings for model-specific raw HID settings and test result
+  bit fields.
 - Add install/uninstall scripts when the packaging flow settles.
 - Expand real hardware verification across more APC models.
