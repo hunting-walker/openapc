@@ -68,6 +68,13 @@ impl Default for UpsSnapshot {
 pub trait UpsDriver {
     fn name(&self) -> &str;
     fn snapshot(&mut self) -> AppResult<UpsSnapshot>;
+
+    fn schedule_power_off(&mut self, _delay_secs: u64) -> AppResult<()> {
+        Err(app_error(format!(
+            "{} UPS driver does not support UPS output control",
+            self.name()
+        )))
+    }
 }
 
 impl<T: UpsDriver + ?Sized> UpsDriver for Box<T> {
@@ -77,6 +84,10 @@ impl<T: UpsDriver + ?Sized> UpsDriver for Box<T> {
 
     fn snapshot(&mut self) -> AppResult<UpsSnapshot> {
         (**self).snapshot()
+    }
+
+    fn schedule_power_off(&mut self, delay_secs: u64) -> AppResult<()> {
+        (**self).schedule_power_off(delay_secs)
     }
 }
 

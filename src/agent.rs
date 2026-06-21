@@ -293,6 +293,7 @@ pub fn run_agent<D: UpsDriver>(
         )?;
 
         if should_shutdown(&config, &snapshot) && !shutdown_scheduled.swap(true, Ordering::SeqCst) {
+            schedule_ups_power_off(&config, &logger, &mut driver)?;
             schedule_shutdown(&config, &logger, shutdown_scheduled.clone())?;
         }
 
@@ -434,6 +435,40 @@ fn schedule_shutdown(
             scheduled.store(false, Ordering::SeqCst);
         }
     });
+
+    Ok(())
+}
+
+fn schedule_ups_power_off<D: UpsDriver>(
+    config: &AgentConfig,
+    logger: &EventLogger,
+    driver: &mut D,
+) -> AppResult<()> {
+    if !config.ups_turn_off_on_shutdown {
+        return Ok(());
+    }
+
+    if !config.execute_shutdown {
+        logger.log(&Event::new(
+            EventKind::Info,
+            "UPS output power-off skipped because shutdown execution is disabled",
+        ))?;
+        return Ok(());
+    }
+
+    match driver.schedule_power_off(config.ups_turn_off_delay_secs) {
+        Ok(()) => logger.log(&Event::new(
+            EventKind::Info,
+            format!(
+                "UPS output power-off scheduled in {} seconds",
+                config.ups_turn_off_delay_secs
+            ),
+        ))?,
+        Err(err) => logger.log(&Event::new(
+            EventKind::Info,
+            format!("UPS output power-off request failed: {err}"),
+        ))?,
+    };
 
     Ok(())
 }

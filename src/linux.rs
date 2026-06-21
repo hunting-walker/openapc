@@ -75,6 +75,12 @@ const HID_USAGE_BATTERY_RUNTIME_TO_EMPTY: u32 = 0x0085_0068;
 const HID_USAGE_BATTERY_DISCHARGING: u32 = 0x0085_0045;
 const HID_USAGE_BATTERY_AC_PRESENT: u32 = 0x0085_00d0;
 const HID_USAGE_POWER_PERCENT_LOAD: u32 = 0x0084_0035;
+const PC_PATH_APC_DELAY_BEFORE_SHUTDOWN: (u32, u32) = (0xff86_0005, 0xff86_007d);
+const PC_PATH_APC_SHUTDOWN_AFTER_DELAY: (u32, u32) = (0xff86_0005, 0xff86_007c);
+const PC_PATH_OUTPUT_APC_DELAY_BEFORE_SHUTDOWN: (u32, u32) = (0x0084_001c, 0xff86_007d);
+const PC_PATH_APCGENERAL_DELAY_BEFORE_SHUTDOWN: (u32, u32) = (0xff86_0005, 0x0084_0057);
+const PC_PATH_OUTPUT_DELAY_BEFORE_SHUTDOWN: (u32, u32) = (0x0084_001c, 0x0084_0057);
+const PC_PATH_POWERSUMMARY_DELAY_BEFORE_SHUTDOWN: (u32, u32) = (0x0084_0024, 0x0084_0057);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -766,6 +772,50 @@ impl HiddevStandardUpsDriver {
         self.write_location(location, value)
     }
 
+    pub fn powerchute_shutdown_target(&self) -> AppResult<(u32, u32)> {
+        if self
+            .read_hid_path(
+                PC_PATH_APC_SHUTDOWN_AFTER_DELAY.0,
+                PC_PATH_APC_SHUTDOWN_AFTER_DELAY.1,
+            )
+            .is_ok()
+            && self
+                .read_hid_path(
+                    PC_PATH_POWERSUMMARY_DELAY_BEFORE_SHUTDOWN.0,
+                    PC_PATH_POWERSUMMARY_DELAY_BEFORE_SHUTDOWN.1,
+                )
+                .is_ok()
+        {
+            return Ok(PC_PATH_POWERSUMMARY_DELAY_BEFORE_SHUTDOWN);
+        }
+
+        for target in [
+            PC_PATH_APC_DELAY_BEFORE_SHUTDOWN,
+            PC_PATH_APC_SHUTDOWN_AFTER_DELAY,
+            PC_PATH_OUTPUT_APC_DELAY_BEFORE_SHUTDOWN,
+            PC_PATH_APCGENERAL_DELAY_BEFORE_SHUTDOWN,
+            PC_PATH_OUTPUT_DELAY_BEFORE_SHUTDOWN,
+        ] {
+            if self.read_hid_path(target.0, target.1).is_ok() {
+                return Ok(target);
+            }
+        }
+
+        Err(app_error(
+            "no PowerChute-compatible UPS shutdown HID path is available",
+        ))
+    }
+
+    pub fn schedule_power_off_after_delay(&self, delay_secs: u64) -> AppResult<()> {
+        let target = self.powerchute_shutdown_target()?;
+        let value = if target == PC_PATH_APC_SHUTDOWN_AFTER_DELAY {
+            1
+        } else {
+            i32::try_from(delay_secs).map_err(|_| app_error("UPS power-off delay is too large"))?
+        };
+        self.write_hid_path(target.0, target.1, value)
+    }
+
     fn find_hid_usage(&self, usage_code: u32) -> AppResult<&HiddevUsageLocation> {
         self.usages
             .iter()
@@ -833,6 +883,10 @@ impl HiddevStandardUpsDriver {
 impl UpsDriver for HiddevStandardUpsDriver {
     fn name(&self) -> &str {
         "hiddev-usb"
+    }
+
+    fn schedule_power_off(&mut self, delay_secs: u64) -> AppResult<()> {
+        self.schedule_power_off_after_delay(delay_secs)
     }
 
     fn snapshot(&mut self) -> AppResult<UpsSnapshot> {

@@ -37,6 +37,8 @@ pub struct AgentConfig {
     pub shutdown_grace_secs: u64,
     pub low_runtime_secs: u64,
     pub low_battery_percent: u8,
+    pub ups_turn_off_on_shutdown: bool,
+    pub ups_turn_off_delay_secs: u64,
     pub event_log: Option<PathBuf>,
     pub mock_state_file: Option<PathBuf>,
     pub serial_port: Option<PathBuf>,
@@ -57,6 +59,8 @@ impl Default for AgentConfig {
             shutdown_grace_secs: 10,
             low_runtime_secs: 300,
             low_battery_percent: 15,
+            ups_turn_off_on_shutdown: false,
+            ups_turn_off_delay_secs: 120,
             event_log: None,
             mock_state_file: None,
             serial_port: None,
@@ -144,6 +148,18 @@ impl AgentConfig {
             "ups.low_battery_percent" | "low_battery_percent" | "low_battery" => {
                 self.low_battery_percent = parse_percent(value)?
             }
+            "ups.turn_off_on_shutdown"
+            | "ups.power_off_on_shutdown"
+            | "shutdown.turn_off_ups"
+            | "shutdown.power_off_ups"
+            | "turn_off_ups_on_shutdown"
+            | "power_off_ups_on_shutdown" => self.ups_turn_off_on_shutdown = parse_bool(value)?,
+            "ups.turn_off_delay_secs"
+            | "ups.power_off_delay_secs"
+            | "shutdown.ups_turn_off_delay_secs"
+            | "shutdown.ups_power_off_delay_secs"
+            | "ups_turn_off_delay_secs"
+            | "ups_power_off_delay_secs" => self.ups_turn_off_delay_secs = parse_u64(value)?,
             "events.event_log" | "event_log" | "log_file" => self.event_log = non_empty_path(value),
             "ups.mock_state_file" | "mock_state_file" | "mock_state" => {
                 self.mock_state_file = non_empty_path(value)
@@ -278,6 +294,8 @@ mod tests {
             [shutdown]
             delay_secs = 30
             execute = yes
+            turn_off_ups = yes
+            ups_turn_off_delay_secs = 180
 
             [notify]
             all = true
@@ -290,6 +308,8 @@ mod tests {
         assert_eq!(config.low_runtime_secs, 120);
         assert_eq!(config.low_battery_percent, 20);
         assert_eq!(config.shutdown_delay_secs, 30);
+        assert!(config.ups_turn_off_on_shutdown);
+        assert_eq!(config.ups_turn_off_delay_secs, 180);
         assert_eq!(
             config.mock_state_file,
             Some(PathBuf::from("/tmp/openapc-state.ini"))

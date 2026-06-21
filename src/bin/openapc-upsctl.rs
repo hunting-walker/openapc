@@ -268,29 +268,11 @@ fn write_target(
 fn choose_shutdown_target(
     driver: &openapc::linux::HiddevStandardUpsDriver,
 ) -> AppResult<HidTarget> {
-    let fixed_command = pc_path_target(0xff86, 0x05, 0xff86, 0x7c);
-    let power_summary_delay = pc_path_target(0x84, 0x24, 0x84, 0x57);
-    if read_target(driver, fixed_command).is_ok()
-        && read_target(driver, power_summary_delay).is_ok()
-    {
-        return Ok(power_summary_delay);
-    }
-
-    for target in [
-        pc_path_target(0xff86, 0x05, 0xff86, 0x7d),
-        fixed_command,
-        pc_path_target(0x84, 0x1c, 0xff86, 0x7d),
-        pc_path_target(0xff86, 0x05, 0x84, 0x57),
-        pc_path_target(0x84, 0x1c, 0x84, 0x57),
-    ] {
-        if read_target(driver, target).is_ok() {
-            return Ok(target);
-        }
-    }
-
-    Err(app_error(
-        "no PowerChute-compatible UPS shutdown HID path is available",
-    ))
+    let (collection, usage_code) = driver.powerchute_shutdown_target()?;
+    Ok(HidTarget::Path {
+        collection,
+        usage_code,
+    })
 }
 
 #[cfg(target_os = "linux")]
