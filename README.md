@@ -1,0 +1,201 @@
+# OpenAPC
+
+OpenAPC is a Rust replacement effort for APC PowerChute Serial Shutdown agent
+workflows. The current focus is local UPS monitoring and shutdown control
+without Java.
+
+## Current Status
+
+Implemented and verified:
+
+- Serial MicroLink probing at 9600/57600 baud.
+- Serial UPSLink / Smart-UPS fallback at 2400 baud.
+- USB APC standard HID UPS support through `hiddev`.
+- USB auto-detection for APC devices.
+- Safe probe mode that reads one snapshot and exits.
+- Host shutdown scheduling, dry-run by default.
+- Optional UPS output power-off scheduling for standard HID APC UPS devices.
+- PowerChute-compatible HID shutdown target selection.
+
+Verified hardware:
+
+- `051d:0002` APC Back-UPS `BK650M2_CH`
+- Device path: `/dev/usb/hiddev0`
+- Model: `Back-UPS BK650M2_CH`
+- On-battery detection works.
+- Power restored detection works.
+- UPS output shutdown works while the UPS is on battery.
+- After UPS output shutdown, AC restore brings the UPS output back automatically.
+
+## Build
+
+```bash
+cargo build --bin openapc-agent --bin openapc-upsctl
+```
+
+Run tests:
+
+```bash
+cargo test
+```
+
+## Safe Probe
+
+USB auto-detection:
+
+```bash
+sudo ./target/debug/openapc-agent --driver usb --probe
+```
+
+Fixed device:
+
+```bash
+sudo ./target/debug/openapc-agent --driver usb --usb-device /dev/usb/hiddev0 --probe
+```
+
+Example output:
+
+```text
+driver=hiddev-usb
+line_state=online
+battery_capacity_percent=99
+runtime_remaining_secs=1313
+load_percent=18
+model=Back-UPS BK650M2_CH
+serial=8B2637C58194
+raw_status=hiddev ac_present=1 discharging=0
+```
+
+`--probe` is read-only. It does not start the event loop, shut down the host,
+or write UPS settings.
+
+## Shutdown Safety
+
+Host shutdown is dry-run by default.
+
+The agent only executes a real OS shutdown when one of these is set:
+
+```bash
+--execute-shutdown
+```
+
+or:
+
+```ini
+[shutdown]
+execute = yes
+```
+
+UPS output power-off is also opt-in. It is only attempted when both are true:
+
+```ini
+[shutdown]
+execute = yes
+
+[ups]
+turn_off_on_shutdown = yes
+```
+
+If `execute = no`, UPS output power-off is skipped even when
+`turn_off_on_shutdown = yes`.
+
+## Example Config
+
+```ini
+[ups]
+driver = usb
+# Optional. If omitted, the agent auto-detects the APC USB UPS.
+# usb_hiddev = /dev/usb/hiddev0
+
+low_runtime_secs = 300
+low_battery_percent = 15
+
+# Optional: request UPS output shutdown after host shutdown is scheduled.
+turn_off_on_shutdown = yes
+turn_off_delay_secs = 120
+
+[shutdown]
+# Default is no. Keep this off while testing.
+execute = yes
+delay_secs = 60
+grace_secs = 10
+
+[agent]
+poll_interval_secs = 5
+```
+
+Run with a config file:
+
+```bash
+sudo ./target/debug/openapc-agent --config openapc.ini
+```
+
+## UPS Control Tool
+
+List HID usages and PowerChute names:
+
+```bash
+sudo ./target/debug/openapc-upsctl list
+```
+
+Read the PowerChute shutdown target:
+
+```bash
+sudo ./target/debug/openapc-upsctl shutdown-target
+```
+
+For the verified Back-UPS, this selects:
+
+```text
+target=0x84:0x24:0x84:0x57
+```
+
+Schedule UPS output shutdown after 10 seconds:
+
+```bash
+sudo ./target/debug/openapc-upsctl --allow-power-off shutdown-after-delay 10
+```
+
+Important: on the verified Back-UPS, this command only takes effect while the
+UPS is already on battery. While AC input is online it can be accepted by HID
+but not shut the UPS output off.
+
+## Power Restore Behavior
+
+For the verified `Back-UPS BK650M2_CH`:
+
+1. AC input is removed.
+2. UPS enters `on_battery`.
+3. OpenAPC sends `shutdown-after-delay`.
+4. UPS output turns off.
+5. AC input is restored.
+6. UPS output starts again automatically.
+
+Computer auto-boot after UPS output returns is not controlled by OpenAPC. That
+depends on the host firmware setting, usually named `AC Restore`, `Restore on
+AC Power Loss`, or similar.
+
+## Serial Notes
+
+MicroLink serial is auto-probed at the Java-compatible baud candidates.
+UPSLink / Smart-UPS serial is available at 2400 baud.
+
+Example:
+
+```bash
+sudo ./target/debug/openapc-agent --driver serial --serial-port /dev/ttyUSB0 --probe
+```
+
+Force UPSLink:
+
+```bash
+sudo ./target/debug/openapc-agent --driver serial --serial-port /dev/ttyUSB0 --serial-baud 2400 --probe
+```
+
+## Next Work
+
+- Add systemd service and install/uninstall scripts.
+- Add packaged default config.
+- Document supported UPS control settings beyond shutdown, such as audible
+  alarm, sensitivity, self-test, and transfer voltage.
+- Expand real hardware verification across more APC models.
