@@ -174,14 +174,17 @@ sudo ./target/debug/openapc-upsctl read-setting sensitivity
 Write a named setting:
 
 ```bash
-sudo ./target/debug/openapc-upsctl --allow-write write-setting sensitivity 2
+sudo ./target/debug/openapc-upsctl --allow-write write-setting sensitivity low
+sudo ./target/debug/openapc-upsctl --allow-write write-setting test-schedule biweekly
+sudo ./target/debug/openapc-upsctl --allow-write write-setting alarm enabled
 ```
 
-Named writes still use the raw integer values exposed by the UPS HID descriptor.
-Always read the current value and confirm the setting is available before
-writing. `settings` and `coverage` print decoded labels for mapped values such
-as `APC_TRANSFER_SENSITIVITY` (`0:high,1:medium,2:low`),
-`APC_TEST_SCHEDULE` (`0:never,1:at-startup,2:weekly,3:biweekly`), and
+Named writes accept decoded labels for mapped values and still accept raw
+integers when needed. Always read the current value and confirm the setting is
+available before writing. `settings` and `coverage` print decoded labels for
+mapped values such as `APC_TRANSFER_SENSITIVITY`
+(`0:high,1:medium,2:low`), `APC_TEST_SCHEDULE`
+(`0:never,1:at-startup,2:weekly,3:biweekly`), and
 `AUDIBLE_ALARM_CONTROL` (`1:disabled,2:enabled`).
 
 PowerChute-compatible battery self-test control is mapped to HID
@@ -200,6 +203,17 @@ sudo ./target/debug/openapc-upsctl --allow-write self-test
 This follows PowerChute's USB sequence: write `0` to clear the test field, wait
 two seconds, then write `1` to start the battery self-test. It does not request
 host shutdown or UPS output shutdown.
+
+Start or abort a runtime calibration:
+
+```bash
+sudo ./target/debug/openapc-upsctl --allow-write runtime-calibration
+sudo ./target/debug/openapc-upsctl --allow-write abort-runtime-calibration
+```
+
+Runtime calibration uses the same PowerChute TEST HID point. It clears the field
+with `0`, then writes `2` to start calibration or `3` to abort it. This can drain
+the UPS battery during calibration, so it is protected by `--allow-write`.
 
 Read the PowerChute shutdown target:
 
@@ -265,7 +279,6 @@ Packaging examples are provided under `packaging/`:
 
 ## Next Work
 
-- Add typed write helpers for common settings so users do not need raw HID
-  integers.
+- Add a local web API and UI over the typed PowerChute capability model.
 - Add install/uninstall scripts when the packaging flow settles.
 - Expand real hardware verification across more APC models.

@@ -37,9 +37,11 @@ enum Command {
     Read { target: HidTarget },
     Write { target: HidTarget, value: i32 },
     ReadSetting { name: String },
-    WriteSetting { name: String, value: i32 },
+    WriteSetting { name: String, value: String },
     TestStatus,
     SelfTest,
+    RuntimeCalibration,
+    AbortRuntimeCalibration,
     ShutdownTarget,
     ShutdownAfterDelay { seconds: i32 },
 }
@@ -183,13 +185,15 @@ fn run() -> AppResult<()> {
                 ));
             }
             let setting = find_powerchute_usage_by_name(&name)?;
+            let parsed_value = powerchute::parse_value(setting, &value).map_err(app_error)?;
             let target = powerchute_usage_target(setting);
-            write_target(&driver, target, value)?;
+            write_target(&driver, target, parsed_value)?;
             let current = read_target(&driver, target)?;
             println!(
-                "name={} target={} written={value} current={current} decoded={}",
+                "name={} target={} written={parsed_value} input={} current={current} decoded={}",
                 setting.name,
                 target_name(target),
+                value,
                 powerchute::describe_value(setting, current)
             );
         }
@@ -213,6 +217,39 @@ fn run() -> AppResult<()> {
             let current = read_target(&driver, HID_TARGET_TEST)?;
             println!(
                 "target={} cleared=0 written=1 current={} status={}",
+                target_name(HID_TARGET_TEST),
+                current,
+                powerchute::describe_test_status(current)
+            );
+        }
+        Command::RuntimeCalibration => {
+            if !options.allow_write {
+                return Err(app_error(
+                    "runtime-calibration requires --allow-write; this starts a UPS runtime calibration",
+                ));
+            }
+            write_target(&driver, HID_TARGET_TEST, 0)?;
+            thread::sleep(Duration::from_secs(2));
+            write_target(&driver, HID_TARGET_TEST, 2)?;
+            let current = read_target(&driver, HID_TARGET_TEST)?;
+            println!(
+                "target={} cleared=0 written=2 current={} status={}",
+                target_name(HID_TARGET_TEST),
+                current,
+                powerchute::describe_test_status(current)
+            );
+        }
+        Command::AbortRuntimeCalibration => {
+            if !options.allow_write {
+                return Err(app_error(
+                    "abort-runtime-calibration requires --allow-write; this aborts a UPS runtime calibration",
+                ));
+            }
+            write_target(&driver, HID_TARGET_TEST, 0)?;
+            write_target(&driver, HID_TARGET_TEST, 3)?;
+            let current = read_target(&driver, HID_TARGET_TEST)?;
+            println!(
+                "target={} cleared=0 written=3 current={} status={}",
                 target_name(HID_TARGET_TEST),
                 current,
                 powerchute::describe_test_status(current)
@@ -301,13 +338,13 @@ fn parse_command(args: &[String]) -> AppResult<Command> {
         [command, name, value] if command == "write-setting" || command == "set" => {
             Ok(Command::WriteSetting {
                 name: name.clone(),
-                value: value
-                    .parse::<i32>()
-                    .map_err(|_| app_error(format!("invalid i32 value: {value}")))?,
+                value: value.clone(),
             })
         }
         [command] if command == "test-status" => Ok(Command::TestStatus),
         [command] if command == "self-test" => Ok(Command::SelfTest),
+        [command] if command == "runtime-calibration" => Ok(Command::RuntimeCalibration),
+        [command] if command == "abort-runtime-calibration" => Ok(Command::AbortRuntimeCalibration),
         [command] if command == "shutdown-target" => Ok(Command::ShutdownTarget),
         [command, seconds] if command == "shutdown-after-delay" => {
             let seconds = seconds
@@ -322,7 +359,7 @@ fn parse_command(args: &[String]) -> AppResult<Command> {
             "missing command; use list, settings, coverage, read, or write",
         )),
         _ => Err(app_error(
-            "invalid command; use list, settings, coverage, read TARGET, write TARGET VALUE, read-setting NAME, write-setting NAME VALUE, test-status, self-test, shutdown-target, or shutdown-after-delay SECONDS",
+            "invalid command; use list, settings, coverage, read TARGET, write TARGET VALUE, read-setting NAME, write-setting NAME VALUE, test-status, self-test, runtime-calibration, abort-runtime-calibration, shutdown-target, or shutdown-after-delay SECONDS",
         )),
     }
 }
@@ -534,6 +571,8 @@ fn print_usage() {
   openapc-upsctl [--device /dev/usb/hiddevN] --allow-write write-setting NAME VALUE
   openapc-upsctl [--device /dev/usb/hiddevN] test-status
   openapc-upsctl [--device /dev/usb/hiddevN] --allow-write self-test
+  openapc-upsctl [--device /dev/usb/hiddevN] --allow-write runtime-calibration
+  openapc-upsctl [--device /dev/usb/hiddevN] --allow-write abort-runtime-calibration
   openapc-upsctl [--device /dev/usb/hiddevN] shutdown-target
   openapc-upsctl [--device /dev/usb/hiddevN] --allow-power-off shutdown-after-delay SECONDS
 
@@ -543,7 +582,11 @@ such as 0x84:0x1c:0x84:0x57.
 NAME can be a PowerChute HID name from settings, such as BATTERY_CAPACITY,
 AUDIBLE_ALARM_CONTROL, INPUT_LOW_VOLTAGE_XFER, or APC_TRANSFER_SENSITIVITY.
 Common aliases such as battery, alarm, low-transfer, high-transfer, runtime,
-load, sensitivity, self-test, and test-schedule are also accepted."
+load, sensitivity, self-test, and test-schedule are also accepted.
+
+VALUE can be a raw integer. For mapped enum settings, labels such as high,
+medium, low, enabled, disabled, never, at-startup, weekly, and biweekly are
+also accepted."
     );
 }
 
@@ -573,7 +616,18 @@ mod tests {
         .unwrap();
         assert!(matches!(
             command,
-            Command::WriteSetting { name, value } if name == "sensitivity" && value == 2
+            Command::WriteSetting { name, value } if name == "sensitivity" && value == "2"
+        ));
+
+        let command = parse_command(&[
+            "write-setting".to_string(),
+            "sensitivity".to_string(),
+            "high".to_string(),
+        ])
+        .unwrap();
+        assert!(matches!(
+            command,
+            Command::WriteSetting { name, value } if name == "sensitivity" && value == "high"
         ));
 
         let command = parse_command(&["test-status".to_string()]).unwrap();
@@ -581,5 +635,11 @@ mod tests {
 
         let command = parse_command(&["self-test".to_string()]).unwrap();
         assert!(matches!(command, Command::SelfTest));
+
+        let command = parse_command(&["runtime-calibration".to_string()]).unwrap();
+        assert!(matches!(command, Command::RuntimeCalibration));
+
+        let command = parse_command(&["abort-runtime-calibration".to_string()]).unwrap();
+        assert!(matches!(command, Command::AbortRuntimeCalibration));
     }
 }

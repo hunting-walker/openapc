@@ -281,7 +281,9 @@ pub fn usage_coverage(entry: &PowerChuteUsage) -> PowerChuteCoverage {
     let openapc = match entry.name {
         "BATTERY_CAPACITY" | "RUNTIME_REMAINING" | "PERCENT_LOAD" | "AC_PRESENT"
         | "DISCHARGING" => "agent-snapshot",
-        "TEST" => "test-status,self-test,read-setting,write-setting",
+        "TEST" => {
+            "test-status,self-test,runtime-calibration,abort-runtime-calibration,read-setting,write-setting"
+        }
         "POWERSUMMARY_DELAY_BEFORE_SHUTDOWN"
         | "APCGENERAL_APC_SHUTDOWN_AFTER_DELAY"
         | "APCGENERAL_APC_DELAY_BEFORE_SHUTDOWN"
@@ -366,6 +368,50 @@ pub fn describe_allowed_values(entry: &PowerChuteUsage) -> Option<String> {
     )
 }
 
+pub fn parse_value(entry: &PowerChuteUsage, value: &str) -> Result<i32, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err("value is empty".to_string());
+    }
+
+    if let Ok(parsed) = trimmed.parse::<i32>() {
+        return Ok(parsed);
+    }
+
+    let info = value_info(entry);
+    if let Some(unit) = info.unit {
+        if let Some(number) = strip_ascii_suffix_ignore_case(trimmed, unit) {
+            return number
+                .trim()
+                .parse::<i32>()
+                .map_err(|_| format!("invalid {unit} value: {value}"));
+        }
+    }
+
+    let normalized = normalize_value_label(trimmed);
+    if let Some(label) = info
+        .labels
+        .iter()
+        .find(|label| normalize_value_label(label.label) == normalized)
+    {
+        return Ok(label.value);
+    }
+
+    if let Some(allowed) = describe_allowed_values(entry) {
+        Err(format!(
+            "invalid value for {}; use raw integer or one of {allowed}",
+            entry.name
+        ))
+    } else if let Some(unit) = info.unit {
+        Err(format!(
+            "invalid value for {}; use a raw integer or integer with {unit} suffix",
+            entry.name
+        ))
+    } else {
+        Err(format!("invalid integer value for {}: {value}", entry.name))
+    }
+}
+
 pub fn describe_test_status(value: i32) -> String {
     let mut parts = Vec::new();
     if value == 0 {
@@ -404,6 +450,28 @@ fn normalize_setting_name(name: &str) -> String {
             '-' | '.' | ' ' => '_',
             _ => ch.to_ascii_uppercase(),
         })
+        .collect()
+}
+
+fn strip_ascii_suffix_ignore_case<'a>(value: &'a str, suffix: &str) -> Option<&'a str> {
+    if value.len() < suffix.len() {
+        return None;
+    }
+    let split_at = value.len() - suffix.len();
+    let (prefix, actual_suffix) = value.split_at(split_at);
+    if actual_suffix.eq_ignore_ascii_case(suffix) {
+        Some(prefix)
+    } else {
+        None
+    }
+}
+
+fn normalize_value_label(value: &str) -> String {
+    value
+        .trim()
+        .chars()
+        .filter(|ch| !matches!(ch, '-' | '_' | '.' | ' '))
+        .map(|ch| ch.to_ascii_uppercase())
         .collect()
 }
 
@@ -476,7 +544,7 @@ mod tests {
         assert_eq!(coverage.risk, "test");
         assert_eq!(
             coverage.openapc,
-            "test-status,self-test,read-setting,write-setting"
+            "test-status,self-test,runtime-calibration,abort-runtime-calibration,read-setting,write-setting"
         );
 
         let shutdown = find_usage_by_name("POWERSUMMARY_DELAY_BEFORE_SHUTDOWN").unwrap();
@@ -509,5 +577,25 @@ mod tests {
         let alarm = find_usage_by_name("alarm").unwrap();
         assert_eq!(describe_value(alarm, 1), "disabled");
         assert_eq!(describe_value(alarm, 2), "enabled");
+    }
+
+    #[test]
+    fn parses_typed_values() {
+        let sensitivity = find_usage_by_name("sensitivity").unwrap();
+        assert_eq!(parse_value(sensitivity, "high").unwrap(), 0);
+        assert_eq!(parse_value(sensitivity, "medium").unwrap(), 1);
+        assert_eq!(parse_value(sensitivity, "low").unwrap(), 2);
+        assert_eq!(parse_value(sensitivity, "2").unwrap(), 2);
+
+        let schedule = find_usage_by_name("test-schedule").unwrap();
+        assert_eq!(parse_value(schedule, "at startup").unwrap(), 1);
+        assert_eq!(parse_value(schedule, "bi-weekly").unwrap(), 3);
+
+        let alarm = find_usage_by_name("alarm").unwrap();
+        assert_eq!(parse_value(alarm, "enabled").unwrap(), 2);
+
+        let low_transfer = find_usage_by_name("low-transfer").unwrap();
+        assert_eq!(parse_value(low_transfer, "180V").unwrap(), 180);
+        assert!(parse_value(low_transfer, "bad").is_err());
     }
 }
