@@ -165,10 +165,10 @@ const tooltipFor = (seriesList: SeriesMeta[]) => {
         :class="chartClass(index)"
         :width="normalizedPanelCount === 1 ? width : undefined"
       >
-        <template v-for="(series, index) in seriesList" :key="series.key">
+        <template v-for="series in seriesList" :key="series.key">
           <VisLine :x="x" :y="valueAccessor(series)" :color="series.color" />
           <VisArea
-            v-if="index === 0"
+            v-if="seriesList.length === 1"
             :x="x"
             :y="valueAccessor(series)"
             :color="series.color"
