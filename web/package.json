@@ -1,0 +1,25 @@
+{
+  "name": "openapc-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "vite build",
+    "preview": "vite preview --host 127.0.0.1",
+    "typecheck": "vue-tsc -p ./tsconfig.app.json"
+  },
+  "dependencies": {
+    "@nuxt/ui": "^4.8.2",
+    "chart.js": "^4.5.0",
+    "tailwindcss": "^4.3.1",
+    "vue": "^3.5.38",
+    "vue-chartjs": "^5.3.2",
+    "vue-router": "^5.1.0"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^6.0.7",
+    "typescript": "^6.0.3",
+    "vite": "^7.3.5",
+    "vue-tsc": "^3.3.5"
+  }
+}

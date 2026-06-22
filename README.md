@@ -348,5 +348,24 @@ scripts/build-deb.sh
 
 ## Next Work
 
-- Add a local web UI over the typed PowerChute capability model.
 - Expand real hardware verification across more APC models.
+
+## Web UI
+
+A modern Vue 3 web dashboard is available in the `web/` directory.
+
+Build and run:
+
+```bash
+cd web
+npm install
+npm run dev
+```
+
+Production build:
+
+```bash
+npm run build
+```
+
+See `web/README.md` for deployment details.

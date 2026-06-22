@@ -83,6 +83,7 @@ fn api_router(state: Arc<ApiState>) -> Router {
         .route("/api/v1/health", get(health))
         .route("/api/v1/config", get(config))
         .route("/api/v1/ups/snapshot", get(snapshot))
+        .route("/api/v1/ups/history", get(history))
         .route("/api/v1/powerchute/settings", get(list_settings))
         .route(
             "/api/v1/powerchute/settings/{name}",
@@ -155,6 +156,22 @@ async fn snapshot(State(state): State<Arc<ApiState>>) -> Result<Json<SnapshotRes
         timestamp_secs: latest.timestamp_secs,
         snapshot: latest.snapshot,
     }))
+}
+
+async fn history(State(state): State<Arc<ApiState>>) -> Json<HistoryResponse> {
+    let history = state.shared_state.history();
+    Json(HistoryResponse {
+        points: history
+            .iter()
+            .map(|h| HistoryPoint {
+                timestamp_secs: h.timestamp_secs,
+                battery_capacity_percent: h.battery_capacity_percent,
+                runtime_remaining_secs: h.runtime_remaining_secs,
+                load_percent: h.load_percent,
+                line_state: h.line_state,
+            })
+            .collect(),
+    })
 }
 
 async fn list_settings(
@@ -573,6 +590,20 @@ struct SnapshotResponse {
     driver: String,
     timestamp_secs: u64,
     snapshot: crate::ups::UpsSnapshot,
+}
+
+#[derive(Debug, Serialize)]
+struct HistoryResponse {
+    points: Vec<HistoryPoint>,
+}
+
+#[derive(Debug, Serialize)]
+struct HistoryPoint {
+    timestamp_secs: u64,
+    battery_capacity_percent: Option<u8>,
+    runtime_remaining_secs: Option<u64>,
+    load_percent: Option<u8>,
+    line_state: crate::ups::LineState,
 }
 
 #[derive(Debug, Serialize)]

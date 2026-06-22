@@ -17,20 +17,48 @@ pub struct LatestSnapshot {
     pub snapshot: UpsSnapshot,
 }
 
+#[derive(Debug, Clone)]
+pub struct HistorySnapshot {
+    pub timestamp_secs: u64,
+    pub battery_capacity_percent: Option<u8>,
+    pub runtime_remaining_secs: Option<u64>,
+    pub load_percent: Option<u8>,
+    pub line_state: LineState,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SharedAgentState {
     latest_snapshot: Arc<RwLock<Option<LatestSnapshot>>>,
+    history: Arc<RwLock<Vec<HistorySnapshot>>>,
 }
 
 impl SharedAgentState {
     pub fn set_snapshot(&self, driver_name: &str, snapshot: &UpsSnapshot) {
+        let timestamp = now_secs();
         let latest = LatestSnapshot {
             driver_name: driver_name.to_string(),
-            timestamp_secs: now_secs(),
+            timestamp_secs: timestamp,
             snapshot: snapshot.clone(),
         };
         if let Ok(mut guard) = self.latest_snapshot.write() {
             *guard = Some(latest);
+        }
+
+        // Store history (keep last 360 points = 30 minutes at 5s intervals)
+        let history_point = HistorySnapshot {
+            timestamp_secs: timestamp,
+            battery_capacity_percent: snapshot.battery_capacity_percent,
+            runtime_remaining_secs: snapshot.runtime_remaining_secs,
+            load_percent: snapshot.load_percent,
+            line_state: snapshot.line_state,
+        };
+        if let Ok(mut guard) = self.history.write() {
+            guard.push(history_point);
+            // Keep only the last 360 points (30 minutes at 5s poll)
+            let len = guard.len();
+            if len > 360 {
+                guard.drain(0..(len - 360));
+            }
         }
     }
 
@@ -39,6 +67,14 @@ impl SharedAgentState {
             .read()
             .ok()
             .and_then(|guard| guard.clone())
+    }
+
+    pub fn history(&self) -> Vec<HistorySnapshot> {
+        self.history
+            .read()
+            .ok()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -141,7 +177,19 @@ impl AgentOptions {
 }
 
 pub fn run_from_options(options: AgentOptions) -> AppResult<()> {
-    let mut config = AgentConfig::from_optional_file(options.config_path.as_deref())?;
+    // Try to auto-detect config file if not specified
+    let config_path = options.config_path.or_else(|| {
+        let candidates = [
+            "/etc/openapc/openapc.toml",
+            "/usr/local/etc/openapc/openapc.toml",
+        ];
+        candidates
+            .iter()
+            .find(|path| std::path::Path::new(path).exists())
+            .map(|s| std::path::PathBuf::from(s))
+    });
+
+    let mut config = AgentConfig::from_optional_file(config_path.as_deref())?;
     if let Some(path) = options.mock_state_file {
         config.mock_state_file = Some(path);
     }
@@ -221,11 +269,28 @@ fn validate_runtime_options(config: &AgentConfig, once: bool) -> AppResult<()> {
 }
 
 fn build_ups_driver(config: &AgentConfig) -> AppResult<Box<dyn UpsDriver>> {
-    match config.ups_driver {
-        UpsDriverKind::Mock => Ok(Box::new(MockUpsDriver::new(config.mock_state_file.clone()))),
+    let result = match config.ups_driver {
+        UpsDriverKind::Mock => {
+            Ok(Box::new(MockUpsDriver::new(config.mock_state_file.clone())) as Box<dyn UpsDriver>)
+        }
         UpsDriverKind::Serial => build_serial_ups_driver(config),
         UpsDriverKind::Usb => build_usb_ups_driver(config),
+    };
+
+    // If USB or Serial driver fails with permission error, provide helpful message
+    if let Err(ref err) = result {
+        let err_str = err.to_string();
+        if err_str.contains("Permission denied") || err_str.contains("permission denied") {
+            return Err(crate::app_error(format!(
+                "{}\n\nHint: USB and serial UPS devices require root permissions.\n\
+                 Run with sudo, or add your user to the appropriate group (dialout, plugdev).\n\
+                 Example: sudo openapc-agent --config /etc/openapc/openapc.toml",
+                err_str
+            )));
+        }
     }
+
+    result
 }
 
 fn print_ups_snapshot(driver: &mut dyn UpsDriver) -> AppResult<()> {

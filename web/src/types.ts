@@ -1,0 +1,121 @@
+export type LineState = 'online' | 'on_battery' | 'unknown'
+
+export interface UpsSnapshot {
+  line_state: LineState
+  battery_capacity_percent: number | null
+  runtime_remaining_secs: number | null
+  load_percent: number | null
+  model: string | null
+  serial: string | null
+  raw_status: string | null
+}
+
+export interface HistoryPoint {
+  timestamp_secs: number
+  battery_capacity_percent: number | null
+  runtime_remaining_secs: number | null
+  load_percent: number | null
+  line_state: LineState
+}
+
+export interface HistoryResponse {
+  points: HistoryPoint[]
+}
+
+export interface HealthResponse {
+  service: string
+  version: string
+  api_version: string
+  status: string
+  driver: string | null
+  latest_snapshot_timestamp_secs: number | null
+}
+
+export interface SnapshotResponse {
+  driver: string
+  timestamp_secs: number
+  snapshot: UpsSnapshot
+}
+
+export interface ConfigResponse {
+  agent: {
+    poll_interval_secs: number
+  }
+  ups: {
+    driver: string
+    low_runtime_secs: number
+    low_battery_percent: number
+    turn_off_on_shutdown: boolean
+    turn_off_delay_secs: number
+    mock_state_file: string | null
+    serial_port: string | null
+    serial_baud_rate: number | null
+    usb_device: string | null
+    usb_report_id: number
+    usb_report_size: number
+  }
+  shutdown: {
+    execute: boolean
+    delay_secs: number
+    grace_secs: number
+  }
+  notify: {
+    all: boolean
+  }
+  web: {
+    enabled: boolean
+    bind: string
+    token_configured: boolean
+    allow_writes: boolean
+    allow_power_off: boolean
+  }
+}
+
+export interface SettingResponse {
+  name: string
+  target: string
+  domain: string
+  access: string
+  risk: string
+  openapc: string
+  value_kind: string
+  unit: string | null
+  allowed_values: string | null
+  available: boolean
+  value: number | null
+  decoded: string | null
+  error: string | null
+}
+
+export interface SettingsListResponse {
+  settings: SettingResponse[]
+}
+
+export interface SettingWriteResponse {
+  name: string
+  target: string
+  input: string
+  written: number
+  current: number
+  decoded: string
+}
+
+export interface ShutdownTargetResponse {
+  target: string
+  current: number
+}
+
+export interface OutputShutdownResponse {
+  target: string
+  delay_secs: number
+  written: number
+  current: number
+}
+
+export interface TestCommandResponse {
+  command: string
+  target: string
+  written: number
+  current: number
+  status: string
+}
