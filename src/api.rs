@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use axum::extract::{Path, Request, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -82,6 +82,7 @@ fn api_router(state: Arc<ApiState>) -> Router {
     Router::new()
         .route("/api/v1/health", get(health))
         .route("/api/v1/config", get(config))
+        .route("/api/v1/events", get(list_events))
         .route("/api/v1/ups/snapshot", get(snapshot))
         .route("/api/v1/ups/history", get(history))
         .route("/api/v1/powerchute/settings", get(list_settings))
@@ -141,6 +142,58 @@ async fn health(State(state): State<Arc<ApiState>>) -> Json<HealthResponse> {
 
 async fn config(State(state): State<Arc<ApiState>>) -> Json<ConfigResponse> {
     Json(ConfigResponse::from_config(&state.config))
+}
+
+async fn list_events(
+    State(state): State<Arc<ApiState>>,
+    Query(query): Query<EventsQuery>,
+) -> Json<EventsResponse> {
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    let events = state
+        .shared_state
+        .event_history()
+        .recent(500)
+        .into_iter()
+        .filter(|event| event_matches_query(event, &query))
+        .collect::<Vec<_>>();
+    let start = events.len().saturating_sub(limit);
+    Json(EventsResponse {
+        events: events[start..]
+            .iter()
+            .cloned()
+            .into_iter()
+            .map(|event| EventResponse {
+                timestamp_secs: event.timestamp_secs,
+                kind: event.kind.to_string(),
+                severity: event.kind.severity().to_string(),
+                message: event.message,
+            })
+            .collect(),
+    })
+}
+
+fn event_matches_query(event: &crate::events::Event, query: &EventsQuery) -> bool {
+    if let Some(since_secs) = query.since_secs {
+        if event.timestamp_secs < since_secs {
+            return false;
+        }
+    }
+    if let Some(until_secs) = query.until_secs {
+        if event.timestamp_secs > until_secs {
+            return false;
+        }
+    }
+    if let Some(kind) = query.kind.as_deref() {
+        if event.kind.to_string() != kind {
+            return false;
+        }
+    }
+    if let Some(severity) = query.severity.as_deref() {
+        if event.kind.severity() != severity {
+            return false;
+        }
+    }
+    true
 }
 
 async fn snapshot(State(state): State<Arc<ApiState>>) -> Result<Json<SnapshotResponse>, ApiError> {
@@ -590,6 +643,28 @@ struct SnapshotResponse {
     driver: String,
     timestamp_secs: u64,
     snapshot: crate::ups::UpsSnapshot,
+}
+
+#[derive(Debug, Deserialize)]
+struct EventsQuery {
+    limit: Option<usize>,
+    since_secs: Option<u64>,
+    until_secs: Option<u64>,
+    kind: Option<String>,
+    severity: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct EventsResponse {
+    events: Vec<EventResponse>,
+}
+
+#[derive(Debug, Serialize)]
+struct EventResponse {
+    timestamp_secs: u64,
+    kind: String,
+    severity: String,
+    message: String,
 }
 
 #[derive(Debug, Serialize)]

@@ -61,6 +61,15 @@ Modern single-page application (SPA) for monitoring and controlling APC UPS devi
 - [x] Write permission status
 - [x] Power-off permission status
 
+### Events View
+
+#### Event Monitoring
+- [x] Recent agent event timeline
+- [x] Severity summary cards
+- [x] Filtering by time window, severity, event type, and message text
+- [x] Global refresh and filter-driven event reloads
+- [x] Color-coded event rows and icons
+
 ### Settings View
 
 #### Browser
@@ -189,7 +198,9 @@ Modern single-page application (SPA) for monitoring and controlling APC UPS devi
 
 ### Endpoints
 - [x] GET `/api/v1/health` - Service health
+- [x] GET `/api/v1/events` - Recent agent events with time, kind, and severity filters
 - [x] GET `/api/v1/ups/snapshot` - UPS telemetry
+- [x] GET `/api/v1/ups/history` - UPS telemetry history
 - [x] GET `/api/v1/config` - Agent configuration
 - [x] GET `/api/v1/powerchute/settings` - Settings list
 - [x] GET `/api/v1/powerchute/settings/:name` - Individual setting

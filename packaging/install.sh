@@ -12,6 +12,7 @@ CONFIG_DIR="$SYSCONFDIR/openapc"
 CONFIG_FILE="$CONFIG_DIR/openapc.toml"
 TOKEN_FILE="$CONFIG_DIR/api.token"
 SERVICE_FILE="$SYSTEMD_DIR/openapc-agent.service"
+LOG_DIR="${LOG_DIR:-/var/log/openapc}"
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "install.sh must be run as root" >&2
@@ -50,6 +51,7 @@ if [ -x "$BUILD_DIR/openapc-shutdown" ]; then
 fi
 
 install -d -m755 "$CONFIG_DIR"
+install -d -m755 "$LOG_DIR"
 
 if [ ! -f "$CONFIG_FILE" ]; then
     install -m644 packaging/openapc.toml.example "$CONFIG_FILE"

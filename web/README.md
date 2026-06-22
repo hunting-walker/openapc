@@ -89,7 +89,9 @@ The bearer token is stored in `sessionStorage` and must be obtained from the ser
 The UI consumes the OpenAPC REST API v1:
 
 - `GET /api/v1/health` - Service health
+- `GET /api/v1/events` - Recent agent events; supports `limit`, `since_secs`, `until_secs`, `kind`, and `severity`
 - `GET /api/v1/ups/snapshot` - Current UPS telemetry
+- `GET /api/v1/ups/history` - Recent UPS telemetry history
 - `GET /api/v1/config` - Agent configuration
 - `GET /api/v1/powerchute/settings` - PowerChute settings list
 - `GET /api/v1/powerchute/settings/:name` - Individual setting

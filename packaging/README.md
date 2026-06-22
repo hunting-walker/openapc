@@ -26,8 +26,9 @@ sudo packaging/install.sh
 
 The installer places binaries under `/usr/local/bin`, installs the systemd unit
 under `/etc/systemd/system`, creates `/etc/openapc/openapc.toml` if missing, and
-generates `/etc/openapc/api.token` if missing. Existing config and token files
-are preserved.
+generates `/etc/openapc/api.token` if missing. It also creates
+`/var/log/openapc` for the default persistent event log. Existing config and
+token files are preserved.
 
 The local REST API is enabled in the packaged example config on PowerChute's
 familiar local port:
@@ -51,6 +52,9 @@ handling are verified:
 [shutdown]
 execute = false
 ```
+
+The packaged config writes agent events to `/var/log/openapc/events.log`; the
+REST API restores recent events from that file after an agent restart.
 
 Probe the detected USB UPS:
 
@@ -95,7 +99,9 @@ Example read-only API calls:
 ```bash
 TOKEN="$(sudo cat /etc/openapc/api.token)"
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:6547/api/v1/health
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:6547/api/v1/events
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:6547/api/v1/ups/snapshot
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:6547/api/v1/ups/history
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:6547/api/v1/powerchute/settings
 ```
 

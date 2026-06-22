@@ -131,6 +131,11 @@ grace_secs = 10
 [agent]
 poll_interval_secs = 5
 
+[events]
+# Persistent event log. The web API restores recent events from this file on
+# startup.
+event_log = "/var/log/openapc/events.log"
+
 [web]
 enabled = true
 bind = "127.0.0.1:6547"
@@ -159,7 +164,10 @@ Read-only endpoints:
 ```bash
 TOKEN="$(sudo cat /etc/openapc/api.token)"
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:6547/api/v1/health
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:6547/api/v1/events
+curl -H "Authorization: Bearer $TOKEN" 'http://127.0.0.1:6547/api/v1/events?since_secs=1760000000&severity=error'
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:6547/api/v1/ups/snapshot
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:6547/api/v1/ups/history
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:6547/api/v1/config
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:6547/api/v1/powerchute/settings
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:6547/api/v1/powerchute/settings/battery

@@ -5,6 +5,8 @@ import { ApiError, OpenApcApi } from './api'
 import HistoryChart from './components/HistoryChart.vue'
 import type {
   ConfigResponse,
+  EventResponse,
+  EventsResponse,
   HealthResponse,
   HistoryResponse,
   OutputShutdownResponse,
@@ -17,8 +19,11 @@ import type {
   UpsSnapshot
 } from './types'
 
-type View = 'dashboard' | 'settings' | 'controls'
+type View = 'dashboard' | 'events' | 'settings' | 'controls'
 type SettingFilter = 'all' | 'available' | 'writable' | 'power'
+type EventFilter = 'all' | 'attention' | 'error' | 'warning' | 'success' | 'neutral'
+type EventWindow = 'all' | '1h' | '6h' | '24h' | '7d'
+type EventKindFilter = 'all' | 'power' | 'battery' | 'runtime' | 'shutdown' | 'communication' | 'info'
 
 const token = ref(sessionStorage.getItem('openapc.token') ?? '')
 const tokenDraft = ref(token.value)
@@ -27,6 +32,7 @@ const apiBaseDraft = ref(apiBase.value)
 const activeView = ref<View>('dashboard')
 const loading = ref(false)
 const error = ref('')
+const eventsError = ref('')
 const settingsError = ref('')
 const targetError = ref('')
 const actionResult = ref('')
@@ -40,9 +46,14 @@ const settings = ref<SettingResponse[]>([])
 const selectedSetting = ref<SettingResponse | null>(null)
 const shutdownTarget = ref<ShutdownTargetResponse | null>(null)
 const history = ref<HistoryResponse | null>(null)
+const events = ref<EventResponse[]>([])
 
 const settingsQuery = ref('')
 const settingsFilter = ref<SettingFilter>('all')
+const eventFilter = ref<EventFilter>('all')
+const eventWindow = ref<EventWindow>('24h')
+const eventKindFilter = ref<EventKindFilter>('all')
+const eventQuery = ref('')
 const writeValue = ref('')
 const shutdownSeconds = ref(120)
 const confirmPowerOff = ref(false)
@@ -57,6 +68,8 @@ let refreshTimer: ReturnType<typeof window.setInterval> | null = null
 
 const activeTitle = computed(() => {
   switch (activeView.value) {
+    case 'events':
+      return 'Events'
     case 'settings':
       return 'PowerChute settings'
     case 'controls':
@@ -68,6 +81,7 @@ const activeTitle = computed(() => {
 
 const navItems = computed(() => [
   { id: 'dashboard' as const, label: 'Dashboard', icon: 'i-lucide-layout-dashboard' },
+  { id: 'events' as const, label: 'Events', icon: 'i-lucide-bell-ring' },
   { id: 'settings' as const, label: 'Settings', icon: 'i-lucide-sliders-horizontal' },
   { id: 'controls' as const, label: 'Controls', icon: 'i-lucide-power' }
 ])
@@ -247,6 +261,66 @@ const filteredSettings = computed(() => {
   })
 })
 
+const filteredEvents = computed(() => {
+  const query = eventQuery.value.trim().toLowerCase()
+  return events.value.filter((event) => {
+    const matchesSeverity = eventFilter.value === 'all'
+      || (eventFilter.value === 'attention' && (event.severity === 'error' || event.severity === 'warning'))
+      || event.severity === eventFilter.value
+    const matchesKind = eventKindMatchesFilter(event, eventKindFilter.value)
+    const matchesQuery = !query
+      || event.kind.toLowerCase().includes(query)
+      || event.message.toLowerCase().includes(query)
+    return matchesSeverity && matchesKind && matchesQuery
+  })
+})
+
+const eventSinceSecs = computed(() => {
+  const now = Math.floor(Date.now() / 1000)
+  switch (eventWindow.value) {
+    case '1h':
+      return now - 3600
+    case '6h':
+      return now - 6 * 3600
+    case '24h':
+      return now - 24 * 3600
+    case '7d':
+      return now - 7 * 24 * 3600
+    default:
+      return null
+  }
+})
+
+const eventWindowLabel = computed(() => {
+  switch (eventWindow.value) {
+    case '1h':
+      return 'Last hour'
+    case '6h':
+      return 'Last 6 hours'
+    case '24h':
+      return 'Last 24 hours'
+    case '7d':
+      return 'Last 7 days'
+    default:
+      return 'All retained'
+    }
+})
+
+const eventStats = computed(() => {
+  const total = events.value.length
+  const errors = events.value.filter((event) => event.severity === 'error').length
+  const warnings = events.value.filter((event) => event.severity === 'warning').length
+  const last = events.value.at(-1)
+  return {
+    total,
+    attention: errors + warnings,
+    errors,
+    last: last ? formatTime(last.timestamp_secs) : '-'
+  }
+})
+
+const displayedEvents = computed(() => [...filteredEvents.value].reverse())
+
 const selectedSettingCanWrite = computed(() => {
   return Boolean(selectedSetting.value && canWrite.value && selectedSetting.value.access !== 'read')
 })
@@ -265,6 +339,12 @@ onBeforeUnmount(() => {
 watch([connected, autoRefresh, refreshIntervalMs], () => {
   sessionStorage.setItem('openapc.autoRefresh', autoRefresh.value ? 'true' : 'false')
   startAutoRefresh()
+})
+
+watch([eventFilter, eventWindow], () => {
+  if (connected.value && activeView.value === 'events') {
+    void refreshEvents()
+  }
 })
 
 async function connect() {
@@ -289,6 +369,7 @@ function disconnect() {
   health.value = null
   snapshotResponse.value = null
   history.value = null
+  events.value = []
   config.value = null
   settings.value = []
   selectedSetting.value = null
@@ -301,6 +382,7 @@ function disconnect() {
 async function refreshAll() {
   loading.value = true
   error.value = ''
+  eventsError.value = ''
   settingsError.value = ''
   targetError.value = ''
 
@@ -324,7 +406,7 @@ async function refreshAll() {
   }
 
   if (connected.value) {
-    await Promise.all([refreshSettings(), refreshShutdownTarget()])
+    await Promise.all([refreshSettings(), refreshShutdownTarget(), refreshEvents()])
   }
   loading.value = false
 }
@@ -370,6 +452,24 @@ async function refreshShutdownTarget() {
   } catch (err) {
     targetError.value = errorMessage(err)
     shutdownTarget.value = null
+  }
+}
+
+async function refreshEvents() {
+  eventsError.value = ''
+  try {
+    const params = new URLSearchParams({ limit: '500' })
+    if (eventSinceSecs.value != null) {
+      params.set('since_secs', String(eventSinceSecs.value))
+    }
+    if (eventFilter.value !== 'all' && eventFilter.value !== 'attention') {
+      params.set('severity', eventFilter.value)
+    }
+    const response = await client.value.get<EventsResponse>(`/api/v1/events?${params}`)
+    events.value = response.events
+  } catch (err) {
+    eventsError.value = errorMessage(err)
+    events.value = []
   }
 }
 
@@ -471,6 +571,66 @@ function batteryTone(value: number | null | undefined): string {
     return 'warning'
   }
   return 'success'
+}
+
+function eventKindLabel(value: string): string {
+  return value
+    .split('_')
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ')
+}
+
+function eventIcon(event: EventResponse): string {
+  switch (event.kind) {
+    case 'online':
+      return 'i-lucide-plug'
+    case 'on_battery':
+      return 'i-lucide-battery-warning'
+    case 'low_battery':
+      return 'i-lucide-battery-low'
+    case 'runtime_low':
+      return 'i-lucide-clock-alert'
+    case 'communication_lost':
+      return 'i-lucide-wifi-off'
+    case 'shutdown_scheduled':
+      return 'i-lucide-calendar-clock'
+    case 'shutdown_started':
+      return 'i-lucide-power'
+    default:
+      return 'i-lucide-info'
+  }
+}
+
+function eventKindMatchesFilter(event: EventResponse, filter: EventKindFilter): boolean {
+  switch (filter) {
+    case 'power':
+      return event.kind === 'online' || event.kind === 'on_battery'
+    case 'battery':
+      return event.kind === 'low_battery'
+    case 'runtime':
+      return event.kind === 'runtime_low'
+    case 'shutdown':
+      return event.kind === 'shutdown_scheduled' || event.kind === 'shutdown_started'
+    case 'communication':
+      return event.kind === 'communication_lost'
+    case 'info':
+      return event.kind === 'info'
+    default:
+      return true
+  }
+}
+
+function eventBorderClass(event: EventResponse): string {
+  switch (event.severity) {
+    case 'error':
+      return 'border-error bg-error/5'
+    case 'warning':
+      return 'border-warning bg-warning/5'
+    case 'success':
+      return 'border-success bg-success/5'
+    default:
+      return 'border-transparent hover:border-primary hover:bg-primary/5'
+  }
 }
 
 function formatPercent(value: number | null | undefined): string {
@@ -823,6 +983,102 @@ function formatTime(value: number | null | undefined): string {
                       <dd>{{ canPowerOff ? 'enabled' : 'disabled' }}</dd>
                     </dl>
                   </UCard>
+                </div>
+              </div>
+            </section>
+
+            <section v-else-if="activeView === 'events'" class="space-y-4">
+              <div class="grid gap-4 md:grid-cols-4">
+                <UCard>
+                  <div class="event-stat">
+                    <UIcon name="i-lucide-list" class="size-5 text-muted" />
+                    <span>Total</span>
+                    <strong>{{ eventStats.total }}</strong>
+                  </div>
+                </UCard>
+                <UCard>
+                  <div class="event-stat">
+                    <UIcon name="i-lucide-triangle-alert" class="size-5 text-warning" />
+                    <span>Attention</span>
+                    <strong>{{ eventStats.attention }}</strong>
+                  </div>
+                </UCard>
+                <UCard>
+                  <div class="event-stat">
+                    <UIcon name="i-lucide-circle-alert" class="size-5 text-error" />
+                    <span>Errors</span>
+                    <strong>{{ eventStats.errors }}</strong>
+                  </div>
+                </UCard>
+                <UCard>
+                  <div class="event-stat">
+                    <UIcon name="i-lucide-clock" class="size-5 text-muted" />
+                    <span>Latest</span>
+                    <strong>{{ eventStats.last }}</strong>
+                  </div>
+                </UCard>
+              </div>
+
+              <div class="grid gap-2 sm:grid-cols-2 lg:grid-cols-[minmax(12rem,1.1fr)_10rem_10rem_10rem_auto] lg:items-center">
+                <UInput v-model="eventQuery" icon="i-lucide-search" placeholder="Search events" />
+                <select v-model="eventWindow" class="event-select">
+                  <option value="1h">Last hour</option>
+                  <option value="6h">Last 6 hours</option>
+                  <option value="24h">Last 24 hours</option>
+                  <option value="7d">Last 7 days</option>
+                  <option value="all">All retained</option>
+                </select>
+                <select v-model="eventFilter" class="event-select">
+                  <option value="all">All events</option>
+                  <option value="attention">Needs attention</option>
+                  <option value="error">Errors</option>
+                  <option value="warning">Warnings</option>
+                  <option value="success">Recovered</option>
+                  <option value="neutral">Info</option>
+                </select>
+                <select v-model="eventKindFilter" class="event-select">
+                  <option value="all">All types</option>
+                  <option value="power">Power state</option>
+                  <option value="battery">Battery</option>
+                  <option value="runtime">Runtime</option>
+                  <option value="shutdown">Shutdown</option>
+                  <option value="communication">Communication</option>
+                  <option value="info">Info</option>
+                </select>
+                <UBadge color="neutral" variant="subtle" class="justify-center whitespace-nowrap">
+                  {{ displayedEvents.length }} shown · {{ eventWindowLabel }}
+                </UBadge>
+              </div>
+
+              <UAlert v-if="eventsError" color="warning" variant="soft" icon="i-lucide-triangle-alert" :title="eventsError" />
+
+              <div class="overflow-hidden rounded-lg border border-default bg-default">
+                <div v-if="displayedEvents.length === 0" class="grid min-h-52 place-items-center p-8 text-center">
+                  <div class="space-y-2">
+                    <UIcon name="i-lucide-bell" class="mx-auto size-10 text-dimmed" />
+                    <div class="font-medium text-highlighted">No events</div>
+                    <div class="text-sm text-muted">Events appear after the agent records power, runtime, shutdown, or communication changes.</div>
+                  </div>
+                </div>
+                <div v-else class="divide-y divide-default">
+                  <article
+                    v-for="event in displayedEvents"
+                    :key="`${event.timestamp_secs}-${event.kind}-${event.message}`"
+                    class="event-row"
+                    :class="eventBorderClass(event)"
+                  >
+                    <UBadge :color="event.severity" variant="soft" size="lg" square>
+                      <UIcon :name="eventIcon(event)" class="size-5" />
+                    </UBadge>
+                    <div class="min-w-0">
+                      <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+                        <h3 class="font-semibold text-highlighted">{{ eventKindLabel(event.kind) }}</h3>
+                        <UBadge :color="event.severity" variant="subtle">{{ event.severity }}</UBadge>
+                        <time class="text-xs text-muted">{{ formatTime(event.timestamp_secs) }}</time>
+                      </div>
+                      <p class="mt-1 text-sm text-toned break-words">{{ event.message }}</p>
+                    </div>
+                  </article>
                 </div>
               </div>
             </section>

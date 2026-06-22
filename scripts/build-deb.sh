@@ -52,6 +52,7 @@ fi
 install -Dm644 packaging/openapc.toml.example "$PKG_ROOT/etc/openapc/openapc.toml"
 install -Dm644 README.md "$PKG_ROOT/usr/share/doc/openapc/README.md"
 install -Dm644 packaging/README.md "$PKG_ROOT/usr/share/doc/openapc/deployment.md"
+install -d -m755 "$PKG_ROOT/var/log/openapc"
 
 cat >"$PKG_ROOT/usr/share/doc/openapc/copyright" <<'EOF'
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
@@ -151,6 +152,9 @@ Default agent configuration.
 .I /etc/openapc/api.token
 Bearer token file for the local REST API. The systemd unit loads it via systemd
 credentials.
+.TP
+.I /var/log/openapc/events.log
+Persistent agent event log used to restore recent REST API event history.
 .SH SEE ALSO
 .BR openapc-upsctl (1),
 .BR openapc-shutdown (1)
@@ -308,6 +312,7 @@ set -e
 case "$1" in
     configure)
         install -d -m 0755 /etc/openapc
+        install -d -m 0755 /var/log/openapc
         if [ ! -f /etc/openapc/api.token ]; then
             umask 077
             if command -v openssl >/dev/null 2>&1; then
@@ -353,6 +358,7 @@ case "$1" in
         fi
         rm -f /etc/openapc/api.token
         rmdir /etc/openapc 2>/dev/null || true
+        rmdir /var/log/openapc 2>/dev/null || true
         ;;
 esac
 

@@ -4,7 +4,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::{AgentConfig, UpsDriverKind};
-use crate::events::{Event, EventKind, EventLogger};
+use crate::events::{Event, EventHistory, EventKind, EventLogger};
 use crate::notify::{Notifier, NotifyTarget};
 use crate::shutdown::{self, ShutdownOperation, ShutdownRequest};
 use crate::ups::{LineState, MicroLinkUpsDriver, MockUpsDriver, UpsDriver, UpsSnapshot};
@@ -30,6 +30,7 @@ pub struct HistorySnapshot {
 pub struct SharedAgentState {
     latest_snapshot: Arc<RwLock<Option<LatestSnapshot>>>,
     history: Arc<RwLock<Vec<HistorySnapshot>>>,
+    event_history: EventHistory,
 }
 
 impl SharedAgentState {
@@ -75,6 +76,10 @@ impl SharedAgentState {
             .ok()
             .map(|guard| guard.clone())
             .unwrap_or_default()
+    }
+
+    pub fn event_history(&self) -> EventHistory {
+        self.event_history.clone()
     }
 }
 
@@ -227,8 +232,17 @@ pub fn run_from_options(options: AgentOptions) -> AppResult<()> {
         return print_ups_snapshot(&mut driver);
     }
 
-    let logger = EventLogger::new(config.event_log.clone());
     let shared_state = SharedAgentState::default();
+    let event_history = shared_state.event_history();
+    if let Some(path) = &config.event_log {
+        if let Err(err) = event_history.load_from_file(path) {
+            eprintln!(
+                "openapc-agent: failed to load event history from {}: {err}",
+                path.display()
+            );
+        }
+    }
+    let logger = EventLogger::new(config.event_log.clone()).with_history(event_history);
     if !options.once {
         if let Some(addr) = crate::api::spawn_api_server(&config, shared_state.clone())? {
             logger.log(&Event::new(

@@ -22,6 +22,19 @@ export interface HistoryResponse {
   points: HistoryPoint[]
 }
 
+export type EventSeverity = 'success' | 'warning' | 'error' | 'neutral'
+
+export interface EventResponse {
+  timestamp_secs: number
+  kind: string
+  severity: EventSeverity
+  message: string
+}
+
+export interface EventsResponse {
+  events: EventResponse[]
+}
+
 export interface HealthResponse {
   service: string
   version: string

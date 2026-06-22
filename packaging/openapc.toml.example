@@ -22,6 +22,11 @@ grace_secs = 10
 [agent]
 poll_interval_secs = 5
 
+[events]
+# Persistent event log. The web API restores recent events from this file on
+# startup.
+event_log = "/var/log/openapc/events.log"
+
 [notify]
 all = false
 
