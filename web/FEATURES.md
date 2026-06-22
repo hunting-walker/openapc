@@ -72,26 +72,28 @@ Modern single-page application (SPA) for monitoring and controlling APC UPS devi
 
 ### Settings View
 
-#### Browser
-- [x] Full PowerChute settings list
-- [x] Search by name, target, domain, or decoded value
-- [x] Filter by availability, writability, or domain
-- [x] Sortable table view
-- [x] Color-coded access badges (read/read-write/command)
-- [x] Risk level indicators
+#### Semantic Browser
+- [x] PowerChute capability summary for availability, writes, commands, and power-impacting settings
+- [x] Domain navigation for power control, diagnostics, input, output, battery, state, alarm, identity, and other settings
+- [x] Operational control cards for key UPS telemetry, transfer policy, tests, alarms, and shutdown timing
+- [x] Search by friendly label, raw name, target, domain, OpenAPC coverage, or decoded value
+- [x] Filter by availability, writability, command fields, or unavailable settings
+- [x] Secondary Settings tabs for General, Controls, and Browser
+- [x] Sortable browser list by setting, domain, access, or current value
+- [x] Color-coded access and risk badges
 
 #### Setting Details
-- [x] Side panel with selected setting details
-- [x] Target HID path display
-- [x] Risk level
+- [x] Inline setting rows with friendly label, raw PowerChute name, domain, and OpenAPC coverage
+- [x] Target HID path display in raw metadata
+- [x] Risk level display
 - [x] Value kind (integer, enum, etc.)
 - [x] Allowed values or unit
 - [x] Current value (raw and decoded)
 - [x] Availability status
 
 #### Setting Editor
-- [x] Inline value editor
-- [x] Write button (respects `allow_writes`)
+- [x] Direct inline value editor with enum option picker where metadata is available
+- [x] Per-setting write button (respects `allow_writes`)
 - [x] Success/error feedback
 - [x] Auto-refresh after write
 - [x] Input validation

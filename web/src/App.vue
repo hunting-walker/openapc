@@ -20,10 +20,28 @@ import type {
 } from './types'
 
 type View = 'dashboard' | 'events' | 'settings' | 'controls'
-type SettingFilter = 'all' | 'available' | 'writable' | 'power'
+type SettingsTab = 'general' | 'controls' | 'browser'
+type SettingFilter = 'all' | 'available' | 'writable' | 'command' | 'unavailable'
+type SettingSort = 'name' | 'domain' | 'access' | 'value'
 type EventFilter = 'all' | 'attention' | 'error' | 'warning' | 'success' | 'neutral'
 type EventWindow = 'all' | '1h' | '6h' | '24h' | '7d'
 type EventKindFilter = 'all' | 'power' | 'battery' | 'runtime' | 'shutdown' | 'communication' | 'info'
+
+interface SettingDomainMeta {
+  label: string
+  icon: string
+  description: string
+}
+
+interface SettingNameMeta {
+  label: string
+  description: string
+}
+
+interface AllowedSettingValue {
+  value: string
+  label: string
+}
 
 const token = ref(sessionStorage.getItem('openapc.token') ?? '')
 const tokenDraft = ref(token.value)
@@ -43,6 +61,7 @@ const health = ref<HealthResponse | null>(null)
 const snapshotResponse = ref<SnapshotResponse | null>(null)
 const config = ref<ConfigResponse | null>(null)
 const settings = ref<SettingResponse[]>([])
+const settingDrafts = ref<Record<string, string>>({})
 const selectedSetting = ref<SettingResponse | null>(null)
 const shutdownTarget = ref<ShutdownTargetResponse | null>(null)
 const history = ref<HistoryResponse | null>(null)
@@ -50,11 +69,14 @@ const events = ref<EventResponse[]>([])
 
 const settingsQuery = ref('')
 const settingsFilter = ref<SettingFilter>('all')
+const settingsTab = ref<SettingsTab>('general')
+const selectedSettingDomain = ref('all')
+const settingsSort = ref<SettingSort>('domain')
+const settingsSortDesc = ref(false)
 const eventFilter = ref<EventFilter>('all')
 const eventWindow = ref<EventWindow>('24h')
 const eventKindFilter = ref<EventKindFilter>('all')
 const eventQuery = ref('')
-const writeValue = ref('')
 const shutdownSeconds = ref(120)
 const confirmPowerOff = ref(false)
 
@@ -85,6 +107,172 @@ const navItems = computed(() => [
   { id: 'settings' as const, label: 'Settings', icon: 'i-lucide-sliders-horizontal' },
   { id: 'controls' as const, label: 'Controls', icon: 'i-lucide-power' }
 ])
+
+const settingsNavigationItems = computed(() => [[{
+  label: 'General',
+  icon: 'i-lucide-sliders-horizontal',
+  value: 'general',
+  onSelect: (event: Event) => selectSettingsTab(event, 'general')
+}, {
+  label: 'Controls',
+  icon: 'i-lucide-square-activity',
+  value: 'controls',
+  onSelect: (event: Event) => selectSettingsTab(event, 'controls')
+}, {
+  label: 'Browser',
+  icon: 'i-lucide-list-filter',
+  value: 'browser',
+  onSelect: (event: Event) => selectSettingsTab(event, 'browser')
+}]])
+
+const settingDomainOrder = [
+  'power-control',
+  'diagnostic',
+  'input',
+  'output',
+  'battery',
+  'state',
+  'ui',
+  'identity',
+  'other'
+]
+
+const settingDomainMeta: Record<string, SettingDomainMeta> = {
+  'power-control': {
+    label: 'Power control',
+    icon: 'i-lucide-power',
+    description: 'Shutdown, reboot, startup, and output transfer commands.'
+  },
+  diagnostic: {
+    label: 'Diagnostics',
+    icon: 'i-lucide-stethoscope',
+    description: 'Self-test command state and automatic test scheduling.'
+  },
+  input: {
+    label: 'Input quality',
+    icon: 'i-lucide-plug-zap',
+    description: 'Transfer thresholds, input voltage, frequency, and sensitivity.'
+  },
+  output: {
+    label: 'Output load',
+    icon: 'i-lucide-gauge',
+    description: 'Output voltage, current, frequency, load, and delay settings.'
+  },
+  battery: {
+    label: 'Battery health',
+    icon: 'i-lucide-battery-medium',
+    description: 'Capacity, runtime, battery packs, temperature, and replacement signals.'
+  },
+  state: {
+    label: 'UPS state',
+    icon: 'i-lucide-activity',
+    description: 'AC presence, discharge, overload, and vendor status flags.'
+  },
+  ui: {
+    label: 'Audible alarm',
+    icon: 'i-lucide-volume-2',
+    description: 'UPS alarm behavior exposed by the PowerChute model.'
+  },
+  identity: {
+    label: 'Identity',
+    icon: 'i-lucide-id-card',
+    description: 'Manufacturer, product, serial number, and UPS name.'
+  },
+  other: {
+    label: 'Other',
+    icon: 'i-lucide-ellipsis',
+    description: 'Known PowerChute HID points without a narrower category.'
+  }
+}
+
+const settingNameMeta: Record<string, SettingNameMeta> = {
+  BATTERY_CAPACITY: {
+    label: 'Battery capacity',
+    description: 'Current battery charge reported by the UPS.'
+  },
+  RUNTIME_REMAINING: {
+    label: 'Runtime remaining',
+    description: 'Estimated battery runtime at the current output load.'
+  },
+  PERCENT_LOAD: {
+    label: 'Output load',
+    description: 'Current output load as a percentage of UPS capacity.'
+  },
+  INPUT_HI_VOLTAGE_XFER: {
+    label: 'High transfer voltage',
+    description: 'Upper input voltage threshold that triggers battery transfer.'
+  },
+  INPUT_LOW_VOLTAGE_XFER: {
+    label: 'Low transfer voltage',
+    description: 'Lower input voltage threshold that triggers battery transfer.'
+  },
+  APC_TRANSFER_SENSITIVITY: {
+    label: 'Transfer sensitivity',
+    description: 'How aggressively the UPS transfers to battery on input disturbances.'
+  },
+  AUDIBLE_ALARM_CONTROL: {
+    label: 'Audible alarm',
+    description: 'Controls whether the UPS audible alarm is enabled.'
+  },
+  APC_TEST_SCHEDULE: {
+    label: 'Self-test schedule',
+    description: 'Automatic battery self-test schedule.'
+  },
+  TEST: {
+    label: 'Test command',
+    description: 'Battery self-test and runtime calibration command/status field.'
+  },
+  APC_SHUTDOWN_DELAY: {
+    label: 'Shutdown delay',
+    description: 'PowerChute shutdown delay held by the UPS.'
+  },
+  APCGENERAL_APC_SHUTDOWN_AFTER_DELAY: {
+    label: 'Shutdown after delay',
+    description: 'Vendor command used to schedule delayed UPS output shutdown.'
+  },
+  OUTPUT_DELAY_BEFORE_SHUTDOWN: {
+    label: 'Output shutdown delay',
+    description: 'Delay before UPS output turns off.'
+  },
+  APC_DELAY_BEFORE_TURN_ON: {
+    label: 'Turn-on delay',
+    description: 'Delay before UPS output is restored after a shutdown.'
+  },
+  OUTPUT_DELAY_BEFORE_STARTUP: {
+    label: 'Output startup delay',
+    description: 'Standard HID startup delay for output restoration.'
+  },
+  NEEDS_REPLACEMENT: {
+    label: 'Battery replacement',
+    description: 'UPS flag indicating whether the battery should be replaced.'
+  },
+  AC_PRESENT: {
+    label: 'AC present',
+    description: 'Input utility power presence.'
+  },
+  DISCHARGING: {
+    label: 'Discharging',
+    description: 'UPS is currently drawing energy from the battery.'
+  },
+  OVERLOAD: {
+    label: 'Overload',
+    description: 'UPS output overload state.'
+  }
+}
+
+const highlightedSettingNames = [
+  'BATTERY_CAPACITY',
+  'RUNTIME_REMAINING',
+  'PERCENT_LOAD',
+  'INPUT_HI_VOLTAGE_XFER',
+  'INPUT_LOW_VOLTAGE_XFER',
+  'APC_TRANSFER_SENSITIVITY',
+  'APC_TEST_SCHEDULE',
+  'AUDIBLE_ALARM_CONTROL',
+  'TEST',
+  'APC_SHUTDOWN_DELAY',
+  'APCGENERAL_APC_SHUTDOWN_AFTER_DELAY'
+]
 
 const metricCards = computed(() => [{
   label: 'Line state',
@@ -176,13 +364,85 @@ const settingsStats = computed(() => {
   const available = settings.value.filter((setting) => setting.available).length
   const writable = settings.value.filter((setting) => setting.access !== 'read').length
   const powerControl = settings.value.filter((setting) => setting.domain === 'power-control').length
+  const commands = settings.value.filter((setting) => setting.access === 'command').length
   return {
     total: settings.value.length,
     available,
     writable,
+    commands,
     powerControl,
     unavailable: Math.max(0, settings.value.length - available)
   }
+})
+
+const settingsCoveragePercent = computed(() => {
+  if (settingsStats.value.total === 0) {
+    return 0
+  }
+  return Math.round((settingsStats.value.available / settingsStats.value.total) * 100)
+})
+
+const settingsCapabilityRows = computed(() => [{
+  name: 'available',
+  label: 'Available settings',
+  description: `${settingsCoveragePercent.value}% of known PowerChute points are exposed by this UPS.`,
+  value: `${settingsStats.value.available}/${settingsStats.value.total}`,
+  color: settingsStats.value.unavailable > 0 ? 'warning' : 'success'
+}, {
+  name: 'writes',
+  label: 'Write policy',
+  description: `${settingsStats.value.writable} PowerChute points are writable or command fields.`,
+  value: canWrite.value ? 'enabled' : 'locked',
+  color: canWrite.value ? 'primary' : 'neutral'
+}, {
+  name: 'commands',
+  label: 'Command fields',
+  description: 'Self-test, calibration, shutdown, and output command paths.',
+  value: settingsStats.value.commands.toString(),
+  color: settingsStats.value.commands > 0 ? 'warning' : 'neutral'
+}, {
+  name: 'power',
+  label: 'Power impact',
+  description: `${settingsStats.value.powerControl} settings can affect UPS output or timing.`,
+  value: canPowerOff.value ? 'armed' : 'guarded',
+  color: canPowerOff.value ? 'warning' : 'neutral'
+}])
+
+const settingDomainCards = computed(() => {
+  const domains = new Set(settings.value.map((setting) => setting.domain))
+  const orderedDomains = [
+    ...settingDomainOrder.filter((domain) => domains.has(domain) || settings.value.length === 0),
+    ...[...domains].filter((domain) => !settingDomainOrder.includes(domain))
+  ]
+
+  return [{
+    id: 'all',
+    ...domainMeta('all'),
+    total: settings.value.length,
+    available: settingsStats.value.available,
+    writable: settingsStats.value.writable,
+    unavailable: settingsStats.value.unavailable
+  }, ...orderedDomains.map((domain) => {
+    const items = settings.value.filter((setting) => setting.domain === domain)
+    return {
+      id: domain,
+      ...domainMeta(domain),
+      total: items.length,
+      available: items.filter((setting) => setting.available).length,
+      writable: items.filter((setting) => setting.access !== 'read').length,
+      unavailable: items.filter((setting) => !setting.available).length
+    }
+  })]
+})
+
+const visibleSettingDomainCards = computed(() => {
+  return settingDomainCards.value.filter((card) => card.id !== 'all')
+})
+
+const highlightedSettings = computed(() => {
+  return highlightedSettingNames
+    .map((name) => settings.value.find((setting) => setting.name === name))
+    .filter((setting): setting is SettingResponse => Boolean(setting))
 })
 
 const powerSettings = computed(() => {
@@ -251,14 +511,25 @@ const apiBaseLabel = computed(() => apiBase.value || 'same origin')
 const filteredSettings = computed(() => {
   const query = settingsQuery.value.trim().toLowerCase()
   return settings.value.filter((setting) => {
-    const matchesQuery = !query || [setting.name, setting.target, setting.domain, setting.decoded ?? '']
+    const matchesQuery = !query || [
+      setting.name,
+      settingLabel(setting),
+      settingDescription(setting),
+      setting.target,
+      setting.domain,
+      domainMeta(setting.domain).label,
+      setting.openapc,
+      setting.decoded ?? ''
+    ]
       .some((value) => value.toLowerCase().includes(query))
+    const matchesDomain = selectedSettingDomain.value === 'all' || setting.domain === selectedSettingDomain.value
     const matchesFilter = settingsFilter.value === 'all'
       || (settingsFilter.value === 'available' && setting.available)
       || (settingsFilter.value === 'writable' && setting.access !== 'read')
-      || (settingsFilter.value === 'power' && setting.domain === 'power-control')
-    return matchesQuery && matchesFilter
-  })
+      || (settingsFilter.value === 'command' && setting.access === 'command')
+      || (settingsFilter.value === 'unavailable' && !setting.available)
+    return matchesQuery && matchesDomain && matchesFilter
+  }).sort(compareSettings)
 })
 
 const filteredEvents = computed(() => {
@@ -320,10 +591,6 @@ const eventStats = computed(() => {
 })
 
 const displayedEvents = computed(() => [...filteredEvents.value].reverse())
-
-const selectedSettingCanWrite = computed(() => {
-  return Boolean(selectedSetting.value && canWrite.value && selectedSetting.value.access !== 'read')
-})
 
 onMounted(() => {
   if (connected.value) {
@@ -437,6 +704,7 @@ async function refreshSettings() {
   try {
     const response = await client.value.get<SettingsListResponse>('/api/v1/powerchute/settings')
     settings.value = response.settings
+    syncSettingDrafts()
     if (selectedSetting.value) {
       selectedSetting.value = settings.value.find((item) => item.name === selectedSetting.value?.name) ?? null
     }
@@ -475,23 +743,66 @@ async function refreshEvents() {
 
 function selectSetting(setting: SettingResponse) {
   selectedSetting.value = setting
-  writeValue.value = setting.decoded ?? setting.value?.toString() ?? ''
+  selectedSettingDomain.value = setting.domain
+  settingsTab.value = highlightedSettingNames.includes(setting.name) ? 'controls' : 'browser'
+  ensureSettingDraft(setting)
   activeView.value = 'settings'
 }
 
-async function writeSelectedSetting() {
-  if (!selectedSetting.value) {
-    return
-  }
+function selectSettingsTab(event: Event, tab: SettingsTab) {
+  event.preventDefault()
+  settingsTab.value = tab
+}
 
+function openSettingsDomain(domain: string) {
+  selectedSettingDomain.value = domain
+  settingsTab.value = 'browser'
+}
+
+function syncSettingDrafts() {
+  const previous = settingDrafts.value
+  const next: Record<string, string> = {}
+  for (const setting of settings.value) {
+    next[setting.name] = previous[setting.name] ?? defaultSettingDraft(setting)
+  }
+  settingDrafts.value = next
+}
+
+function ensureSettingDraft(setting: SettingResponse) {
+  if (settingDrafts.value[setting.name] == null) {
+    settingDrafts.value = {
+      ...settingDrafts.value,
+      [setting.name]: defaultSettingDraft(setting)
+    }
+  }
+}
+
+function defaultSettingDraft(setting: SettingResponse): string {
+  return setting.value?.toString() ?? setting.decoded ?? ''
+}
+
+function settingOptions(setting: SettingResponse): AllowedSettingValue[] {
+  return parseAllowedValues(setting.allowed_values)
+}
+
+function canWriteSetting(setting: SettingResponse): boolean {
+  return canWrite.value && setting.access !== 'read'
+}
+
+function settingOpenApcItems(setting: SettingResponse): string[] {
+  return setting.openapc.split(',').map((item) => item.trim()).filter(Boolean)
+}
+
+async function writeSetting(setting: SettingResponse) {
   actionResult.value = ''
   loading.value = true
   try {
     const response = await client.value.put<SettingWriteResponse>(
-      `/api/v1/powerchute/settings/${encodeURIComponent(selectedSetting.value.name)}`,
-      { value: writeValue.value }
+      `/api/v1/powerchute/settings/${encodeURIComponent(setting.name)}`,
+      { value: settingDrafts.value[setting.name] ?? defaultSettingDraft(setting) }
     )
     actionResult.value = `${response.name} set to ${response.decoded}`
+    settingDrafts.value[response.name] = response.current.toString()
     await refreshSettings()
   } catch (err) {
     error.value = errorMessage(err)
@@ -535,6 +846,148 @@ async function scheduleOutputShutdown() {
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
+}
+
+function domainMeta(domain: string): SettingDomainMeta {
+  if (domain === 'all') {
+    return {
+      label: 'All settings',
+      icon: 'i-lucide-layout-list',
+      description: 'Complete PowerChute HID capability model.'
+    }
+  }
+
+  return settingDomainMeta[domain] ?? {
+    label: humanizeSettingName(domain),
+    icon: 'i-lucide-box',
+    description: 'PowerChute HID points grouped by reported domain.'
+  }
+}
+
+function settingLabel(setting: SettingResponse): string {
+  return settingNameMeta[setting.name]?.label ?? humanizeSettingName(setting.name)
+}
+
+function settingDescription(setting: SettingResponse): string {
+  return settingNameMeta[setting.name]?.description ?? domainMeta(setting.domain).description
+}
+
+function settingValue(setting: SettingResponse): string {
+  if (!setting.available) {
+    return 'Unavailable'
+  }
+  if (setting.decoded != null) {
+    return setting.decoded
+  }
+  if (setting.value != null) {
+    return setting.unit ? `${setting.value}${setting.unit}` : setting.value.toString()
+  }
+  return '-'
+}
+
+function settingAccessLabel(setting: SettingResponse): string {
+  switch (setting.access) {
+    case 'command':
+      return 'Command'
+    case 'read-write':
+      return 'Writable'
+    default:
+      return 'Read only'
+  }
+}
+
+function settingRiskLabel(setting: SettingResponse): string {
+  switch (setting.risk) {
+    case 'power':
+      return 'Power impact'
+    case 'test':
+      return 'Diagnostic'
+    case 'config':
+      return 'Configuration'
+    default:
+      return 'Read only'
+  }
+}
+
+function settingAccessColor(setting: SettingResponse): string {
+  if (setting.access === 'command') {
+    return 'warning'
+  }
+  if (setting.access === 'read-write') {
+    return 'primary'
+  }
+  return 'neutral'
+}
+
+function settingRiskColor(setting: SettingResponse): string {
+  if (setting.risk === 'power') {
+    return 'warning'
+  }
+  if (setting.risk === 'test') {
+    return 'primary'
+  }
+  if (setting.risk === 'config') {
+    return 'secondary'
+  }
+  return 'neutral'
+}
+
+function settingAvailabilityColor(setting: SettingResponse): string {
+  return setting.available ? 'success' : 'neutral'
+}
+
+function compareSettings(left: SettingResponse, right: SettingResponse): number {
+  const direction = settingsSortDesc.value ? -1 : 1
+  let result = 0
+
+  switch (settingsSort.value) {
+    case 'domain':
+      result = domainMeta(left.domain).label.localeCompare(domainMeta(right.domain).label)
+        || settingLabel(left).localeCompare(settingLabel(right))
+      break
+    case 'access':
+      result = left.access.localeCompare(right.access)
+        || settingLabel(left).localeCompare(settingLabel(right))
+      break
+    case 'value':
+      result = settingValue(left).localeCompare(settingValue(right))
+        || settingLabel(left).localeCompare(settingLabel(right))
+      break
+    default:
+      result = settingLabel(left).localeCompare(settingLabel(right))
+  }
+
+  return result * direction
+}
+
+function parseAllowedValues(value: string | null): AllowedSettingValue[] {
+  if (!value) {
+    return []
+  }
+
+  return value.split(',').map((item) => {
+    const [raw, ...labelParts] = item.split(':')
+    const optionValue = raw.trim()
+    const label = labelParts.join(':').trim()
+    return {
+      value: optionValue,
+      label: label ? `${optionValue} - ${label}` : optionValue
+    }
+  }).filter((item) => item.value.length > 0)
+}
+
+function formatOpenApcCapability(value: string): string {
+  return humanizeSettingName(value)
+}
+
+function humanizeSettingName(value: string): string {
+  return value
+    .replace(/^APCGENERAL_/, '')
+    .replace(/^APC_/, '')
+    .replace(/_/g, ' ')
+    .replace(/-/g, ' ')
+    .toLowerCase()
+    .replace(/\b\w/g, (match) => match.toUpperCase())
 }
 
 function lineStateLabel(value: UpsSnapshot['line_state'] | undefined): string {
@@ -745,7 +1198,10 @@ function formatTime(value: number | null | undefined): string {
               </UTooltip>
             </template>
           </UDashboardNavbar>
-          <UDashboardToolbar>
+          <UDashboardToolbar v-if="activeView === 'settings'">
+            <UNavigationMenu v-model="settingsTab" :items="settingsNavigationItems" highlight class="-mx-1 flex-1" />
+          </UDashboardToolbar>
+          <UDashboardToolbar v-else>
             <template #left>
               <div class="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm text-muted">
                 <div class="flex items-center gap-2">
@@ -1083,93 +1539,236 @@ function formatTime(value: number | null | undefined): string {
               </div>
             </section>
 
-            <section v-else-if="activeView === 'settings'" class="grid gap-4 xl:grid-cols-[minmax(0,1fr)_24rem]">
-              <div class="space-y-4 min-w-0">
-                <div class="flex flex-col gap-3 sm:flex-row sm:items-center">
-                  <UInput v-model="settingsQuery" icon="i-lucide-search" placeholder="Search settings" class="sm:max-w-sm" />
-                  <select v-model="settingsFilter" class="h-9 rounded-md border border-default bg-default px-3 text-sm text-highlighted">
-                    <option value="all">All</option>
-                    <option value="available">Available</option>
-                    <option value="writable">Writable</option>
-                    <option value="power">Power control</option>
-                  </select>
-                  <UButton icon="i-lucide-refresh-cw" color="neutral" variant="soft" :loading="loading" @click="refreshSettings">Refresh</UButton>
-                </div>
+            <section v-else-if="activeView === 'settings'" class="settings-shell">
+              <UAlert v-if="settingsError" color="warning" variant="soft" icon="i-lucide-triangle-alert" :title="settingsError" />
 
-                <UAlert v-if="settingsError" color="warning" variant="soft" icon="i-lucide-triangle-alert" :title="settingsError" />
+              <div v-if="settingsTab === 'general'">
+                <UPageCard
+                  title="PowerChute model"
+                  description="UPS HID capabilities mapped to OpenAPC behavior."
+                  variant="naked"
+                  orientation="horizontal"
+                  class="mb-4"
+                >
+                  <UButton
+                    icon="i-lucide-refresh-cw"
+                    label="Refresh"
+                    color="neutral"
+                    variant="soft"
+                    :loading="loading"
+                    class="w-fit lg:ms-auto"
+                    @click="refreshSettings"
+                  />
+                </UPageCard>
 
-                <div class="overflow-hidden rounded-lg border border-default bg-default">
-                  <div class="overflow-x-auto">
-                    <table class="settings-table">
-                      <thead>
-                        <tr>
-                          <th class="w-[16rem]">Name</th>
-                          <th class="w-[10rem]">Domain</th>
-                          <th class="w-[8rem]">Access</th>
-                          <th>Value</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        <tr v-for="setting in filteredSettings" :key="setting.name">
-                          <td>
-                            <button class="font-medium text-highlighted hover:text-primary truncate max-w-full" @click="selectSetting(setting)">
-                              {{ setting.name }}
-                            </button>
-                          </td>
-                          <td>{{ setting.domain }}</td>
-                          <td>
-                            <UBadge :color="setting.access === 'read' ? 'neutral' : setting.risk === 'power' ? 'warning' : 'primary'" variant="soft">
-                              {{ setting.access }}
-                            </UBadge>
-                          </td>
-                          <td class="truncate">
-                            <span v-if="setting.available">{{ setting.decoded ?? setting.value }}</span>
-                            <span v-else class="text-muted">Unavailable</span>
-                          </td>
-                        </tr>
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
+                <UPageCard variant="subtle" :ui="{ container: 'divide-y divide-default' }">
+                  <UFormField
+                    v-for="row in settingsCapabilityRows"
+                    :key="row.name"
+                    :name="row.name"
+                    :label="row.label"
+                    :description="row.description"
+                    class="settings-form-row"
+                  >
+                    <UBadge :color="row.color" variant="soft">{{ row.value }}</UBadge>
+                  </UFormField>
+                </UPageCard>
+
+                <UPageCard
+                  title="Domains"
+                  description="PowerChute points grouped by the UPS capability they affect."
+                  variant="naked"
+                  class="mb-4 mt-8"
+                />
+
+                <UPageCard variant="subtle" :ui="{ container: 'divide-y divide-default' }">
+                  <UFormField
+                    v-for="domain in visibleSettingDomainCards"
+                    :key="domain.id"
+                    :name="domain.id"
+                    :label="domain.label"
+                    :description="domain.description"
+                    class="settings-form-row"
+                  >
+                    <div class="settings-row-actions">
+                      <UBadge color="neutral" variant="subtle">{{ domain.total }}</UBadge>
+                      <UBadge v-if="domain.writable" color="primary" variant="soft">{{ domain.writable }} writable</UBadge>
+                      <UBadge v-if="domain.unavailable" color="warning" variant="soft">{{ domain.unavailable }} missing</UBadge>
+                      <UButton icon="i-lucide-arrow-right" color="neutral" variant="ghost" square @click="openSettingsDomain(domain.id)" />
+                    </div>
+                  </UFormField>
+                </UPageCard>
               </div>
 
-              <UCard>
-                <template #header>
-                  <div class="flex items-center justify-between gap-3">
-                    <h2 class="font-semibold text-highlighted truncate">{{ selectedSetting?.name ?? 'Selection' }}</h2>
-                    <UBadge v-if="selectedSetting" :color="selectedSetting.available ? 'success' : 'neutral'" variant="soft">
-                      {{ selectedSetting.available ? 'available' : 'missing' }}
-                    </UBadge>
+              <div v-else-if="settingsTab === 'controls'">
+                <UPageCard
+                  title="Operational controls"
+                  description="Settings operators usually check or change while tuning UPS behavior."
+                  variant="naked"
+                  orientation="horizontal"
+                  class="mb-4"
+                >
+                  <UButton
+                    icon="i-lucide-list-filter"
+                    label="Browse all"
+                    color="neutral"
+                    variant="soft"
+                    class="w-fit lg:ms-auto"
+                    @click="settingsTab = 'browser'"
+                  />
+                </UPageCard>
+
+                <UPageCard variant="subtle" :ui="{ container: 'divide-y divide-default' }">
+                  <UFormField
+                    v-for="setting in highlightedSettings"
+                    :key="setting.name"
+                    :name="setting.name"
+                    :label="settingLabel(setting)"
+                    :description="settingDescription(setting)"
+                    class="settings-form-row"
+                  >
+                    <div class="settings-row-actions">
+                      <template v-if="setting.access !== 'read'">
+                        <select
+                          v-if="settingOptions(setting).length"
+                          v-model="settingDrafts[setting.name]"
+                          class="event-select settings-inline-input"
+                          :disabled="!canWriteSetting(setting)"
+                        >
+                          <option v-for="option in settingOptions(setting)" :key="option.value" :value="option.value">
+                            {{ option.label }}
+                          </option>
+                        </select>
+                        <UInput
+                          v-else
+                          v-model="settingDrafts[setting.name]"
+                          class="settings-inline-input"
+                          :disabled="!canWriteSetting(setting)"
+                        />
+                        <UButton
+                          icon="i-lucide-save"
+                          color="neutral"
+                          variant="soft"
+                          :disabled="!canWriteSetting(setting)"
+                          :loading="loading"
+                          @click="writeSetting(setting)"
+                        >
+                          Write
+                        </UButton>
+                      </template>
+                      <UBadge v-else :color="settingAvailabilityColor(setting)" variant="soft">{{ settingValue(setting) }}</UBadge>
+                      <UBadge :color="settingRiskColor(setting)" variant="subtle">{{ settingRiskLabel(setting) }}</UBadge>
+                    </div>
+                  </UFormField>
+                  <div v-if="highlightedSettings.length === 0" class="settings-empty-state">
+                    <UIcon name="i-lucide-sliders-horizontal" class="size-6 text-muted" />
+                    <span>No PowerChute controls loaded.</span>
                   </div>
-                </template>
+                </UPageCard>
+              </div>
 
-                <div v-if="selectedSetting" class="space-y-4">
-                  <dl class="grid grid-cols-[6rem_1fr] gap-x-4 gap-y-3 text-sm">
-                    <dt class="text-muted">Target</dt>
-                    <dd class="text-highlighted break-all">{{ selectedSetting.target }}</dd>
-                    <dt class="text-muted">Risk</dt>
-                    <dd class="text-highlighted">{{ selectedSetting.risk }}</dd>
-                    <dt class="text-muted">Kind</dt>
-                    <dd class="text-highlighted">{{ selectedSetting.value_kind }}</dd>
-                    <dt class="text-muted">Values</dt>
-                    <dd class="text-highlighted break-words">{{ selectedSetting.allowed_values ?? selectedSetting.unit ?? '-' }}</dd>
-                    <dt class="text-muted">Current</dt>
-                    <dd class="text-highlighted">{{ selectedSetting.decoded ?? selectedSetting.value ?? '-' }}</dd>
-                  </dl>
+              <div v-else-if="settingsTab === 'browser'">
+                <UPageCard
+                  title="PowerChute browser"
+                  description="Search the raw HID map without leaving the Settings workflow."
+                  variant="naked"
+                  orientation="horizontal"
+                  class="mb-4"
+                >
+                  <UBadge color="neutral" variant="subtle" class="w-fit lg:ms-auto">
+                    {{ filteredSettings.length }} of {{ settingsStats.total }}
+                  </UBadge>
+                </UPageCard>
 
-                  <div v-if="selectedSetting.access !== 'read'" class="space-y-3 border-t border-default pt-4">
-                    <UFormField label="Value">
-                      <UInput v-model="writeValue" :disabled="!selectedSettingCanWrite" />
-                    </UFormField>
-                    <UButton icon="i-lucide-save" :disabled="!selectedSettingCanWrite" :loading="loading" @click="writeSelectedSetting">
-                      Write setting
-                    </UButton>
-                    <UAlert v-if="!canWrite" color="neutral" variant="soft" icon="i-lucide-lock" title="API writes disabled" />
+                <UPageCard
+                  variant="subtle"
+                  :ui="{ container: 'p-0 sm:p-0 gap-y-0', wrapper: 'items-stretch', header: 'p-4 mb-0 border-b border-default' }"
+                >
+                  <template #header>
+                    <div class="settings-browser-toolbar">
+                      <UInput v-model="settingsQuery" icon="i-lucide-search" placeholder="Search settings" class="min-w-0" />
+                      <select v-model="selectedSettingDomain" class="event-select">
+                        <option value="all">All domains</option>
+                        <option v-for="domain in visibleSettingDomainCards" :key="domain.id" :value="domain.id">
+                          {{ domain.label }}
+                        </option>
+                      </select>
+                      <select v-model="settingsFilter" class="event-select">
+                        <option value="all">All status</option>
+                        <option value="available">Available</option>
+                        <option value="writable">Writable</option>
+                        <option value="command">Commands</option>
+                        <option value="unavailable">Unavailable</option>
+                      </select>
+                      <select v-model="settingsSort" class="event-select">
+                        <option value="domain">Sort by domain</option>
+                        <option value="name">Sort by name</option>
+                        <option value="access">Sort by access</option>
+                        <option value="value">Sort by value</option>
+                      </select>
+                      <UButton
+                        :icon="settingsSortDesc ? 'i-lucide-arrow-down' : 'i-lucide-arrow-up'"
+                        color="neutral"
+                        variant="soft"
+                        square
+                        @click="settingsSortDesc = !settingsSortDesc"
+                      />
+                    </div>
+                  </template>
+
+                  <ul role="list" class="divide-y divide-default">
+                    <li
+                      v-for="setting in filteredSettings"
+                      :key="setting.name"
+                      :class="['settings-list-row', { 'is-selected': selectedSetting?.name === setting.name }]"
+                    >
+                        <span class="settings-list-main">
+                          <span class="settings-list-title">{{ settingLabel(setting) }}</span>
+                          <span class="settings-list-description">{{ settingDescription(setting) }}</span>
+                          <span class="settings-list-raw">
+                            {{ setting.name }} · {{ domainMeta(setting.domain).label }} · {{ settingOpenApcItems(setting).map(formatOpenApcCapability).join(', ') }}
+                          </span>
+                        </span>
+                        <span class="settings-list-side">
+                          <template v-if="setting.access !== 'read'">
+                            <select
+                              v-if="settingOptions(setting).length"
+                              v-model="settingDrafts[setting.name]"
+                              class="event-select settings-compact-input"
+                              :disabled="!canWriteSetting(setting)"
+                            >
+                              <option v-for="option in settingOptions(setting)" :key="option.value" :value="option.value">
+                                {{ option.label }}
+                              </option>
+                            </select>
+                            <UInput
+                              v-else
+                              v-model="settingDrafts[setting.name]"
+                              class="settings-compact-input"
+                              :disabled="!canWriteSetting(setting)"
+                            />
+                            <UButton
+                              icon="i-lucide-save"
+                              color="neutral"
+                              variant="ghost"
+                              square
+                              :disabled="!canWriteSetting(setting)"
+                              :loading="loading"
+                              @click="writeSetting(setting)"
+                            />
+                          </template>
+                          <UBadge v-else :color="settingAvailabilityColor(setting)" variant="soft">{{ settingValue(setting) }}</UBadge>
+                          <UBadge :color="settingAccessColor(setting)" variant="soft">{{ settingAccessLabel(setting) }}</UBadge>
+                        </span>
+                    </li>
+                  </ul>
+                  <div v-if="filteredSettings.length === 0" class="settings-empty-state">
+                    <UIcon name="i-lucide-search-x" class="size-6 text-muted" />
+                    <span>No settings match the current filters.</span>
                   </div>
-                </div>
+                </UPageCard>
+              </div>
 
-                <UAlert v-else color="neutral" variant="soft" icon="i-lucide-mouse-pointer-click" title="No setting selected" />
-              </UCard>
             </section>
 
             <section v-else class="space-y-6">

@@ -74,9 +74,12 @@ The bearer token is stored in `sessionStorage` and must be obtained from the ser
 
 ### Settings
 
-- PowerChute settings browser
-- Filter by availability, writability, or domain
-- Inline setting editor (requires `allow_writes`)
+- Semantic PowerChute settings browser
+- Secondary Settings tabs for General, Controls, and Browser
+- Domain navigation for power control, diagnostics, input, output, battery, state, alarm, identity, and other groups
+- Template-style setting sections for transfer policy, tests, alarms, runtime, and shutdown timing
+- Search, status filtering, and sortable browser list
+- Direct inline setting editor with enum option picker where metadata is available (requires `allow_writes`)
 
 ### Controls
 
