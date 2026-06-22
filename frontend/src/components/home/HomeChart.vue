@@ -5,11 +5,16 @@ import { VisXYContainer, VisLine, VisAxis, VisArea, VisCrosshair, VisTooltip } f
 import { useElementSize } from '@vueuse/core'
 import type { HistoryPoint } from '../../types/openapc'
 
-const cardRef = useTemplateRef<HTMLElement | null>('cardRef')
+type ChartSeriesKey = 'battery' | 'load' | 'runtime'
+type ChartSplitTwoMode = 'single-combined' | 'single-single'
+type ChartSplitThreeLayout = 'large-small' | 'stacked'
 
-const props = defineProps<{
-  history: HistoryPoint[]
-}>()
+interface SeriesMeta {
+  key: ChartSeriesKey
+  label: string
+  unit: string
+  color: string
+}
 
 type DataRecord = {
   date: Date
@@ -18,7 +23,43 @@ type DataRecord = {
   runtime: number | null
 }
 
+const cardRef = useTemplateRef<HTMLElement | null>('cardRef')
+
+const props = withDefaults(defineProps<{
+  history: HistoryPoint[]
+  panelCount?: number
+  splitTwoMode?: ChartSplitTwoMode
+  splitThreeLayout?: ChartSplitThreeLayout
+  seriesOrder?: ChartSeriesKey[]
+}>(), {
+  panelCount: 1,
+  splitTwoMode: 'single-combined',
+  splitThreeLayout: 'large-small',
+  seriesOrder: () => ['battery', 'load', 'runtime']
+})
+
 const { width } = useElementSize(cardRef)
+
+const seriesMeta: Record<ChartSeriesKey, SeriesMeta> = {
+  battery: {
+    key: 'battery',
+    label: 'Battery',
+    unit: '%',
+    color: 'var(--ui-success)'
+  },
+  load: {
+    key: 'load',
+    label: 'Load',
+    unit: '%',
+    color: 'var(--ui-warning)'
+  },
+  runtime: {
+    key: 'runtime',
+    label: 'Runtime',
+    unit: 'm',
+    color: 'var(--ui-info)'
+  }
+}
 
 const data = computed<DataRecord[]>(() => props.history.map(point => ({
   date: new Date(point.timestamp_secs * 1000),
@@ -27,12 +68,49 @@ const data = computed<DataRecord[]>(() => props.history.map(point => ({
   runtime: point.runtime_remaining_secs == null ? null : Math.round(point.runtime_remaining_secs / 60)
 })))
 
-const x = (_: DataRecord, i: number) => i
-const battery = (d: DataRecord) => d.battery ?? undefined
-const load = (d: DataRecord) => d.load ?? undefined
-const runtime = (d: DataRecord) => d.runtime ?? undefined
+const visibleSeries = computed(() => {
+  return props.seriesOrder.map(key => seriesMeta[key])
+})
+
+const normalizedPanelCount = computed(() => {
+  return Math.min(Math.max(Number(props.panelCount) || 1, 1), 3)
+})
+
+const chartGroups = computed(() => {
+  const series = visibleSeries.value
+  const count = normalizedPanelCount.value
+  if (count === 1) {
+    return [series]
+  }
+  if (count === 2) {
+    return props.splitTwoMode === 'single-single'
+      ? [[series[0]], [series[1]]]
+      : [[series[0]], series.slice(1)]
+  }
+  return series.map(item => [item])
+})
+
+const gridClass = computed(() => {
+  const count = normalizedPanelCount.value
+  if (count === 1 || (count === 3 && props.splitThreeLayout === 'stacked')) {
+    return 'grid-cols-1'
+  }
+  if (count === 2) {
+    return 'lg:grid-cols-2'
+  }
+  return 'lg:grid-cols-2'
+})
+
+const chartClass = (index: number) => {
+  if (normalizedPanelCount.value === 3 && props.splitThreeLayout === 'large-small' && index === 0) {
+    return 'h-96 lg:col-span-2'
+  }
+  return 'h-96'
+}
 
 const latest = computed(() => data.value[data.value.length - 1])
+
+const x = (_: DataRecord, i: number) => i
 
 const xTicks = (i: number) => {
   if (i === 0 || i === data.value.length - 1 || !data.value[i]) {
@@ -42,45 +120,70 @@ const xTicks = (i: number) => {
   return format(data.value[i].date, 'HH:mm')
 }
 
-const template = (d: DataRecord) => [
-  format(d.date, 'HH:mm:ss'),
-  `Battery: ${d.battery ?? '-'}%`,
-  `Load: ${d.load ?? '-'}%`,
-  `Runtime: ${d.runtime ?? '-'}m`
-].join(' · ')
+const valueAccessor = (series: SeriesMeta) => {
+  return (d: DataRecord) => d[series.key] ?? undefined
+}
+
+const latestValue = (series: SeriesMeta) => {
+  const value = latest.value?.[series.key]
+  return value == null ? '-' : `${value}${series.unit}`
+}
+
+const tooltipFor = (seriesList: SeriesMeta[]) => {
+  return (d: DataRecord) => [
+    format(d.date, 'HH:mm:ss'),
+    ...seriesList.map(series => {
+      const value = d[series.key]
+      return `${series.label}: ${value == null ? '-' : `${value}${series.unit}`}`
+    })
+  ].join(' · ')
+}
 </script>
 
 <template>
   <div ref="cardRef">
     <div class="px-6 pb-4 flex flex-wrap gap-2">
-      <UBadge color="success" variant="subtle">
-        Battery {{ latest?.battery ?? '-' }}%
-      </UBadge>
-      <UBadge color="primary" variant="subtle">
-        Load {{ latest?.load ?? '-' }}%
-      </UBadge>
-      <UBadge color="neutral" variant="subtle">
-        Runtime {{ latest?.runtime ?? '-' }}m
+      <UBadge
+        v-for="series in visibleSeries"
+        :key="series.key"
+        color="neutral"
+        variant="subtle"
+      >
+        {{ series.label }} {{ latestValue(series) }}
       </UBadge>
     </div>
 
-    <VisXYContainer
-      :data="data"
-      :padding="{ top: 40 }"
-      class="h-96"
-      :width="width"
+    <div
+      class="grid gap-3 px-2"
+      :class="gridClass"
     >
-      <VisLine :x="x" :y="battery" color="var(--ui-success)" />
-      <VisArea :x="x" :y="battery" color="var(--ui-success)" :opacity="0.08" />
-      <VisLine :x="x" :y="load" color="var(--ui-primary)" />
-      <VisLine :x="x" :y="runtime" color="var(--ui-text-muted)" />
+      <VisXYContainer
+        v-for="(seriesList, index) in chartGroups"
+        :key="seriesList.map(series => series.key).join('-')"
+        :data="data"
+        :padding="{ top: 32, left: 44, right: 20, bottom: 28 }"
+        :class="chartClass(index)"
+        :width="normalizedPanelCount === 1 ? width : undefined"
+      >
+        <template v-for="(series, index) in seriesList" :key="series.key">
+          <VisLine :x="x" :y="valueAccessor(series)" :color="series.color" />
+          <VisArea
+            v-if="index === 0"
+            :x="x"
+            :y="valueAccessor(series)"
+            :color="series.color"
+            :opacity="0.08"
+          />
+        </template>
 
-      <VisAxis type="x" :x="x" :tick-format="xTicks" />
+        <VisAxis type="x" :x="x" :tick-format="xTicks" />
+        <VisAxis type="y" />
 
-      <VisCrosshair color="var(--ui-primary)" :template="template" />
+        <VisCrosshair color="var(--ui-primary)" :template="tooltipFor(seriesList)" />
 
-      <VisTooltip />
-    </VisXYContainer>
+        <VisTooltip />
+      </VisXYContainer>
+    </div>
   </div>
 </template>
 

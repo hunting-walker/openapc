@@ -1,6 +1,13 @@
 <script setup lang="ts">
+import { computed, ref } from 'vue'
 import { useDashboard } from '../composables/useDashboard'
 import { useOpenApc } from '../composables/useOpenApc'
+import type { HistoryPoint } from '../types/openapc'
+
+type ChartWindow = '15m' | '1h' | '6h' | '24h' | 'all'
+type ChartSeriesKey = 'battery' | 'load' | 'runtime'
+type ChartSplitTwoMode = 'single-combined' | 'single-single'
+type ChartSplitThreeLayout = 'large-small' | 'stacked'
 
 const { isNotificationsSlideoverOpen } = useDashboard()
 const {
@@ -26,6 +33,117 @@ const {
   settingValue,
   formatTime
 } = useOpenApc()
+
+const chartWindow = ref<ChartWindow>('1h')
+const chartPanelCount = ref(1)
+const chartSplitTwoMode = ref<ChartSplitTwoMode>('single-combined')
+const chartSplitThreeLayout = ref<ChartSplitThreeLayout>('large-small')
+const chartSeriesOrder = ref<ChartSeriesKey[]>(['battery', 'load', 'runtime'])
+
+const chartWindowItems = [{
+  label: 'Last 15 minutes',
+  value: '15m'
+}, {
+  label: 'Last hour',
+  value: '1h'
+}, {
+  label: 'Last 6 hours',
+  value: '6h'
+}, {
+  label: 'Last 24 hours',
+  value: '24h'
+}, {
+  label: 'All retained',
+  value: 'all'
+}]
+
+const chartPanelItems = [{
+  label: 'Combined',
+  value: 1
+}, {
+  label: 'Split 2',
+  value: 2
+}, {
+  label: 'Split 3',
+  value: 3
+}]
+
+const chartSplitTwoItems = [{
+  label: 'Single + pair',
+  value: 'single-combined'
+}, {
+  label: 'Two singles',
+  value: 'single-single'
+}]
+
+const chartSplitThreeItems = [{
+  label: '1 large + 2 small',
+  value: 'large-small'
+}, {
+  label: '3 large',
+  value: 'stacked'
+}]
+
+const chartSeriesItems = [{
+  label: 'Battery',
+  value: 'battery'
+}, {
+  label: 'Load',
+  value: 'load'
+}, {
+  label: 'Runtime',
+  value: 'runtime'
+}]
+
+const chartWindowSeconds: Record<Exclude<ChartWindow, 'all'>, number> = {
+  '15m': 15 * 60,
+  '1h': 60 * 60,
+  '6h': 6 * 60 * 60,
+  '24h': 24 * 60 * 60
+}
+
+const filteredHistory = computed<HistoryPoint[]>(() => {
+  const points = history.value?.points ?? []
+  if (chartWindow.value === 'all' || points.length === 0) {
+    return points
+  }
+
+  const latestTimestamp = points[points.length - 1]?.timestamp_secs ?? Math.floor(Date.now() / 1000)
+  const cutoff = latestTimestamp - chartWindowSeconds[chartWindow.value]
+  return points.filter(point => point.timestamp_secs >= cutoff)
+})
+
+const chartWindowLabel = computed(() => {
+  return chartWindowItems.find(item => item.value === chartWindow.value)?.label ?? 'Selected range'
+})
+
+const normalizedChartPanelCount = computed(() => Number(chartPanelCount.value) || 1)
+
+const chartSeriesControlCount = computed(() => {
+  if (normalizedChartPanelCount.value === 2 && chartSplitTwoMode.value === 'single-single') {
+    return 2
+  }
+
+  return 3
+})
+
+function setChartSeries(index: number, value: unknown) {
+  if (!isChartSeriesKey(value)) {
+    return
+  }
+
+  const next = [...chartSeriesOrder.value]
+  const duplicate = next.indexOf(value)
+  if (duplicate !== -1 && duplicate !== index) {
+    next[duplicate] = next[index]
+  }
+  next[index] = value
+  chartSeriesOrder.value = next
+}
+
+function isChartSeriesKey(value: unknown): value is ChartSeriesKey {
+  return value === 'battery' || value === 'load' || value === 'runtime'
+}
 </script>
 
 <template>
@@ -105,7 +223,7 @@ const {
         />
 
         <UCard>
-          <div class="flex flex-col gap-6 lg:flex-row lg:items-start lg:justify-between">
+          <div class="grid gap-6 lg:grid-cols-[minmax(0,1fr)_18rem]">
             <div class="min-w-0">
               <div class="flex items-center gap-3">
                 <UBadge :color="dashboardStatus.tone" variant="soft" size="lg" square>
@@ -125,10 +243,10 @@ const {
               </p>
             </div>
 
-            <dl class="grid min-w-0 gap-4 sm:grid-cols-3 lg:w-xl">
-              <div>
+            <dl class="grid min-w-0 gap-x-5 gap-y-4 self-start sm:grid-cols-2">
+              <div class="sm:col-span-2">
                 <dt class="text-sm text-muted">Model</dt>
-                <dd class="mt-1 truncate font-medium text-highlighted">
+                <dd class="mt-1 break-words font-medium text-highlighted">
                   {{ snapshot?.model ?? '-' }}
                 </dd>
               </div>
@@ -178,17 +296,56 @@ const {
           <div class="space-y-6 min-w-0">
             <UCard :ui="{ body: 'px-0! pt-0! pb-3!' }">
               <template #header>
-                <div>
-                  <p class="text-xs text-muted uppercase mb-1.5">
-                    Telemetry history
-                  </p>
-                  <p class="text-3xl text-highlighted font-semibold">
-                    {{ history?.points.length ?? 0 }} samples
-                  </p>
+                <div class="flex flex-wrap items-start justify-between gap-4">
+                  <div>
+                    <p class="font-semibold text-highlighted">Telemetry history</p>
+                    <p class="mt-1 text-sm text-muted">
+                      {{ filteredHistory.length }} shown · {{ chartWindowLabel }}
+                    </p>
+                  </div>
+                  <div class="flex flex-wrap items-center gap-2">
+                    <USelect
+                      v-model="chartWindow"
+                      :items="chartWindowItems"
+                      class="w-40"
+                    />
+                    <USelect
+                      v-model="chartPanelCount"
+                      :items="chartPanelItems"
+                      class="w-32"
+                    />
+                    <USelect
+                      v-if="normalizedChartPanelCount === 2"
+                      v-model="chartSplitTwoMode"
+                      :items="chartSplitTwoItems"
+                      class="w-40"
+                    />
+                    <USelect
+                      v-if="normalizedChartPanelCount === 3"
+                      v-model="chartSplitThreeLayout"
+                      :items="chartSplitThreeItems"
+                      class="w-44"
+                    />
+                    <template v-for="index in chartSeriesControlCount" :key="index">
+                      <USelect
+                        :model-value="chartSeriesOrder[index - 1]"
+                        :items="chartSeriesItems"
+                        class="w-32"
+                        @update:model-value="setChartSeries(index - 1, $event)"
+                      />
+                    </template>
+                  </div>
                 </div>
               </template>
 
-              <HomeChart v-if="history && history.points.length > 1" :history="history.points" />
+              <HomeChart
+                v-if="filteredHistory.length > 1"
+                :history="filteredHistory"
+                :panel-count="normalizedChartPanelCount"
+                :split-two-mode="chartSplitTwoMode"
+                :split-three-layout="chartSplitThreeLayout"
+                :series-order="chartSeriesOrder"
+              />
               <div v-else class="h-96 grid place-items-center text-sm text-muted">
                 Waiting for history samples.
               </div>
