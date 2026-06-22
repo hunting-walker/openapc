@@ -225,14 +225,6 @@ access type, risk level, OpenAPC command coverage, value kind, unit, known enum
 values, and whether the connected UPS exposes it. This is the current low-level
 source of truth for future web settings and monitoring pages.
 
-## Known Issues
-
-- After a USB UPS is unplugged and reconnected, the long-running agent can keep
-  reporting an `unknown` snapshot line state from its existing hiddev handle
-  until the service is restarted. A fresh `openapc-agent --probe` or
-  PowerChute settings read can succeed because those paths reopen the hiddev
-  device.
-
 Read a named setting:
 
 ```bash

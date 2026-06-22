@@ -715,10 +715,25 @@ pub struct HiddevStandardUpsDriver {
     usages: Vec<HiddevUsageLocation>,
     model: Option<String>,
     serial: Option<String>,
+    reopen_source: HiddevReopenSource,
+}
+
+#[derive(Debug, Clone)]
+enum HiddevReopenSource {
+    Path(PathBuf),
+    FirstApc,
 }
 
 impl HiddevStandardUpsDriver {
     pub fn open(path: impl AsRef<Path>) -> AppResult<Self> {
+        let path = path.as_ref();
+        Self::open_with_source(path, HiddevReopenSource::Path(path.to_path_buf()))
+    }
+
+    fn open_with_source(
+        path: impl AsRef<Path>,
+        reopen_source: HiddevReopenSource,
+    ) -> AppResult<Self> {
         let path = path.as_ref();
         let file = OpenOptions::new()
             .read(true)
@@ -733,15 +748,72 @@ impl HiddevStandardUpsDriver {
             usages,
             model: hiddev_usb_sysfs_value(path, "product"),
             serial: hiddev_usb_sysfs_value(path, "serial"),
+            reopen_source,
         })
     }
 
-    fn read_usage(&self, usage_code: u32) -> Option<i32> {
-        let location = self
+    fn reopen(&mut self) -> AppResult<()> {
+        let reopen_source = self.reopen_source.clone();
+        let replacement = match &reopen_source {
+            HiddevReopenSource::Path(path) => Self::open_with_source(path, reopen_source.clone())?,
+            HiddevReopenSource::FirstApc => {
+                let device = first_apc_hiddev_device()?.ok_or_else(|| {
+                    app_error("no APC hiddev device found while reconnecting UPS")
+                })?;
+                Self::open_with_source(device.path, reopen_source.clone())?
+            }
+        };
+        *self = replacement;
+        Ok(())
+    }
+
+    fn read_usage(&self, usage_code: u32) -> AppResult<Option<i32>> {
+        let Some(location) = self
             .usages
             .iter()
-            .find(|usage| usage.usage_code == usage_code)?;
-        self.read_location(location).ok()
+            .find(|usage| usage.usage_code == usage_code)
+        else {
+            return Ok(None);
+        };
+        self.read_location(location).map(Some)
+    }
+
+    fn read_usage_lossy(&self, usage_code: u32) -> Option<i32> {
+        self.read_usage(usage_code).ok().flatten()
+    }
+
+    fn snapshot_from_state_reads(
+        &self,
+        ac_present: AppResult<Option<i32>>,
+        discharging: AppResult<Option<i32>>,
+    ) -> AppResult<UpsSnapshot> {
+        let ac_present = ac_present?;
+        let discharging = discharging?;
+        let line_state = line_state_from_hid_state(ac_present, discharging);
+
+        Ok(UpsSnapshot {
+            line_state,
+            battery_capacity_percent: self
+                .read_usage_lossy(HID_USAGE_BATTERY_REMAINING_CAPACITY)
+                .and_then(i32_to_percent),
+            runtime_remaining_secs: self
+                .read_usage_lossy(HID_USAGE_BATTERY_RUNTIME_TO_EMPTY)
+                .and_then(i32_to_u64),
+            load_percent: self
+                .read_usage_lossy(HID_USAGE_POWER_PERCENT_LOAD)
+                .and_then(i32_to_percent),
+            model: self.model.clone(),
+            serial: self.serial.clone(),
+            raw_status: Some(format!(
+                "hiddev ac_present={} discharging={}",
+                ac_present
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "unknown".to_string()),
+                discharging
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "unknown".to_string())
+            )),
+        })
     }
 
     pub fn usages(&self) -> &[HiddevUsageLocation] {
@@ -892,37 +964,20 @@ impl UpsDriver for HiddevStandardUpsDriver {
     fn snapshot(&mut self) -> AppResult<UpsSnapshot> {
         let ac_present = self.read_usage(HID_USAGE_BATTERY_AC_PRESENT);
         let discharging = self.read_usage(HID_USAGE_BATTERY_DISCHARGING);
-        let line_state = if discharging == Some(1) || ac_present == Some(0) {
-            LineState::OnBattery
-        } else if ac_present == Some(1) {
-            LineState::Online
-        } else {
-            LineState::Unknown
-        };
+        if hiddev_state_read_should_reopen(&ac_present, &discharging) {
+            let first_error = first_hiddev_state_read_error(&ac_present, &discharging);
+            self.reopen().map_err(|err| {
+                app_error(format!(
+                    "hiddev UPS state read failed ({first_error}); reconnect failed: {err}"
+                ))
+            })?;
+            return self.snapshot_from_state_reads(
+                self.read_usage(HID_USAGE_BATTERY_AC_PRESENT),
+                self.read_usage(HID_USAGE_BATTERY_DISCHARGING),
+            );
+        }
 
-        Ok(UpsSnapshot {
-            line_state,
-            battery_capacity_percent: self
-                .read_usage(HID_USAGE_BATTERY_REMAINING_CAPACITY)
-                .and_then(i32_to_percent),
-            runtime_remaining_secs: self
-                .read_usage(HID_USAGE_BATTERY_RUNTIME_TO_EMPTY)
-                .and_then(i32_to_u64),
-            load_percent: self
-                .read_usage(HID_USAGE_POWER_PERCENT_LOAD)
-                .and_then(i32_to_percent),
-            model: self.model.clone(),
-            serial: self.serial.clone(),
-            raw_status: Some(format!(
-                "hiddev ac_present={} discharging={}",
-                ac_present
-                    .map(|value| value.to_string())
-                    .unwrap_or_else(|| "unknown".to_string()),
-                discharging
-                    .map(|value| value.to_string())
-                    .unwrap_or_else(|| "unknown".to_string())
-            )),
-        })
+        self.snapshot_from_state_reads(ac_present, discharging)
     }
 }
 
@@ -979,7 +1034,9 @@ pub fn open_hiddev_standard_ups(path: impl AsRef<Path>) -> AppResult<HiddevStand
 
 pub fn open_first_hiddev_standard_ups() -> AppResult<Option<HiddevStandardUpsDriver>> {
     first_apc_hiddev_device()?
-        .map(|device| open_hiddev_standard_ups(device.path))
+        .map(|device| {
+            HiddevStandardUpsDriver::open_with_source(device.path, HiddevReopenSource::FirstApc)
+        })
         .transpose()
 }
 
@@ -1231,6 +1288,35 @@ fn i32_to_u64(value: i32) -> Option<u64> {
     u64::try_from(value).ok()
 }
 
+fn line_state_from_hid_state(ac_present: Option<i32>, discharging: Option<i32>) -> LineState {
+    if discharging == Some(1) || ac_present == Some(0) {
+        LineState::OnBattery
+    } else if ac_present == Some(1) {
+        LineState::Online
+    } else {
+        LineState::Unknown
+    }
+}
+
+fn hiddev_state_read_should_reopen(
+    ac_present: &AppResult<Option<i32>>,
+    discharging: &AppResult<Option<i32>>,
+) -> bool {
+    ac_present.is_err() || discharging.is_err()
+}
+
+fn first_hiddev_state_read_error<'a>(
+    ac_present: &'a AppResult<Option<i32>>,
+    discharging: &'a AppResult<Option<i32>>,
+) -> &'a dyn std::error::Error {
+    ac_present
+        .as_ref()
+        .err()
+        .or_else(|| discharging.as_ref().err())
+        .map(|err| err.as_ref())
+        .expect("state read error")
+}
+
 fn is_hiddev_path(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
@@ -1417,5 +1503,37 @@ mod tests {
         assert!(is_apc_hid_id("0003:0000051D:00000003"));
         assert!(is_apc_hid_id("0003:051d:0002"));
         assert!(!is_apc_hid_id("0003:046D:0001"));
+    }
+
+    #[test]
+    fn maps_hiddev_state_bits_to_line_state() {
+        assert_eq!(
+            line_state_from_hid_state(Some(1), Some(0)),
+            LineState::Online
+        );
+        assert_eq!(
+            line_state_from_hid_state(Some(0), Some(0)),
+            LineState::OnBattery
+        );
+        assert_eq!(
+            line_state_from_hid_state(Some(1), Some(1)),
+            LineState::OnBattery
+        );
+        assert_eq!(line_state_from_hid_state(None, None), LineState::Unknown);
+    }
+
+    #[test]
+    fn hiddev_state_read_errors_request_reopen() {
+        let ok = Ok(Some(1));
+        let missing = Ok(None);
+        let err = Err(app_error("stale hiddev fd"));
+
+        assert!(!hiddev_state_read_should_reopen(&ok, &missing));
+        assert!(hiddev_state_read_should_reopen(&err, &ok));
+        assert!(hiddev_state_read_should_reopen(&ok, &err));
+        assert_eq!(
+            first_hiddev_state_read_error(&err, &ok).to_string(),
+            "stale hiddev fd"
+        );
     }
 }
