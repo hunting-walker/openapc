@@ -12,6 +12,7 @@ Environment=OPENAPC_API_TOKEN_FILE=%d/openapc-api-token
 NoNewPrivileges=true
 ProtectHome=true
 ProtectSystem=full
+ReadWritePaths=/etc/openapc /var/log/openapc
 
 [Install]
 WantedBy=multi-user.target

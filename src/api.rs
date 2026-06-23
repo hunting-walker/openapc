@@ -1670,6 +1670,24 @@ mod tests {
         assert_eq!(response.name, "ups.output_load_threshold_percent");
         assert_eq!(response.value, "95");
         assert_eq!(shared_state.config().output_load_threshold_percent, 95);
+
+        let Json(response) = write_general_config_setting(
+            State(Arc::new(ApiState {
+                config_path: None,
+                shared_state: shared_state.clone(),
+                token: Arc::from("test"),
+            })),
+            Path("shutdown.delay_secs".to_string()),
+            Json(WriteSettingRequest {
+                value: "1000".to_string(),
+            }),
+        )
+        .await
+        .expect("write shutdown delay");
+
+        assert_eq!(response.name, "shutdown.delay_secs");
+        assert_eq!(response.value, "1000");
+        assert_eq!(shared_state.config().shutdown_delay_secs, 1000);
     }
 
     #[tokio::test]

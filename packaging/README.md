@@ -2,6 +2,11 @@
 
 These files provide a minimal deployment for the Rust OpenAPC agent.
 
+OpenAPC is an unofficial learning and research project. APC and PowerChute are
+trademarks of Schneider Electric SE or its affiliates. OpenAPC is not affiliated
+with, endorsed by, or sponsored by Schneider Electric. Please delete within 24
+hours after download.
+
 ## Build
 
 ```bash
@@ -80,6 +85,43 @@ View logs:
 journalctl -u openapc-agent -f
 ```
 
+## Frontend With nginx
+
+The frontend is `frontend/`. The recommended setup keeps `openapc-agent`
+installed from the deb package and uses host nginx to serve the static frontend
+and proxy `/api/` to the local agent API.
+
+Build and install the frontend static files:
+
+```bash
+(cd frontend && ./deploy.sh)
+```
+
+Install the nginx example and reload nginx:
+
+```bash
+sudo install -Dm644 packaging/nginx/openapc-frontend.conf.example \
+  /etc/nginx/sites-available/openapc
+sudo ln -sf /etc/nginx/sites-available/openapc /etc/nginx/sites-enabled/openapc
+sudo nginx -t
+sudo systemctl reload nginx
+```
+
+For cloudflared running in Docker bridge mode, keep the agent bound to
+`127.0.0.1:6547`. Make nginx listen on the Docker network gateway used by the
+cloudflared container, for example `172.18.0.1:8080`, and set the Cloudflare
+Tunnel origin service to:
+
+```text
+http://172.18.0.1:8080
+```
+
+Find the gateway address with:
+
+```bash
+docker inspect cloudflared --format '{{range $name, $net := .NetworkSettings.Networks}}{{println $name $net.Gateway}}{{end}}'
+```
+
 ## REST API Bearer Token
 
 The installer creates a random bearer token for the local REST API:
@@ -119,9 +161,6 @@ curl -X DELETE -H "Authorization: Bearer $TOKEN" http://127.0.0.1:6547/api/v1/ev
 
 `openapc-upsctl events [PATH]` reads the configured event log or a supplied log
 path without opening the UPS device.
-
-Known issue: read/unread state is process-local and resets after agent restart.
-Deleted events are persisted by rewriting the configured event log.
 
 ## Uninstall
 

@@ -1,0 +1,43 @@
+# OpenAPC frontend for a host nginx instance.
+#
+# This assumes:
+# - openapc-agent is installed from the deb package and listens on 127.0.0.1:6547
+# - frontend/deploy.sh installed the active frontend to /var/www/openapc
+# - cloudflared stays in Docker bridge mode and connects to this nginx listener
+#
+# Replace 172.18.0.1 with the Docker network gateway used by the cloudflared
+# container. Find it with:
+#
+#   docker inspect cloudflared --format '{{range $name, $net := .NetworkSettings.Networks}}{{println $name $net.Gateway}}{{end}}'
+
+server {
+    listen 172.18.0.1:8080;
+    server_name _;
+
+    root /var/www/openapc;
+    index index.html;
+
+    location /assets/ {
+        try_files $uri =404;
+    }
+
+    # Keep API requests out of the SPA fallback. Without this block, /api/v1/*
+    # can return index.html and the frontend will report a non-JSON API response.
+    location = /api {
+        return 308 /api/;
+    }
+
+    location /api/ {
+        proxy_pass http://127.0.0.1:6547;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Authorization $http_authorization;
+    }
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}

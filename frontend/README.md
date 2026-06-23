@@ -1,58 +1,46 @@
-# Vue Dashboard Template
+# OpenAPC Frontend
 
-[![Nuxt UI](https://img.shields.io/badge/Made%20with-Nuxt%20UI-00DC82?logo=nuxt&labelColor=020420)](https://ui.nuxt.com)
+This is the OpenAPC web dashboard.
 
-Get started with the Vite + Vue dashboard template with multiple pages, collapsible sidebar, keyboard shortcuts, light & dark mode, command palette and more, powered by [Nuxt UI](https://ui.nuxt.com).
-
-- [Live demo](https://dashboard-vue-template.nuxt.dev)
-- [Documentation](https://ui.nuxt.com/docs/getting-started/installation/vue)
-
-<a href="https://dashboard-vue-template.nuxt.dev/" target="_blank">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://ui.nuxt.com/assets/templates/vue/dashboard-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="https://ui.nuxt.com/assets/templates/vue/dashboard-light.png">
-    <img alt="Vue Dashboard Template" src="https://ui.nuxt.com/assets/templates/vue/dashboard-light.png">
-  </picture>
-</a>
-
-> The dashboard template for Nuxt is on https://github.com/nuxt-ui-templates/dashboard.
-
-## Quick Start
-
-```bash [Terminal]
-npm create nuxt@latest -- --no-modules -t ui-vue/dashboard
-```
-
-## Deploy your own
-
-[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-name=dashboard-vue&repository-url=https%3A%2F%2Fgithub.com%2Fnuxt-ui-templates%2Fdashboard-vue&demo-image=https%3A%2F%2Fui.nuxt.com%2Fassets%2Ftemplates%2Fvue%2Fdashboard-dark.png&demo-url=https%3A%2F%2Fdashboard-vue-template.nuxt.dev%2F&demo-title=Vue%20Dashboard%20Template&demo-description=A%20dashboard%20template%20with%20multi-column%20layout%20for%20building%20sophisticated%20admin%20interfaces.)
-
-## Setup
-
-Make sure to install the dependencies:
+## Development
 
 ```bash
-pnpm install
+pnpm install --frozen-lockfile
+pnpm run dev
 ```
 
-## Development Server
+The Vite dev server proxies `/api` requests to `http://127.0.0.1:6547`.
 
-Start the development server on `http://localhost:5173`:
+## Build
 
 ```bash
-pnpm dev
+pnpm run build
 ```
 
-## Production
+The production output is written to `dist/`.
 
-Build the application for production:
+## nginx Deployment
+
+The recommended production setup is:
+
+- `openapc-agent` installed from the deb package and bound to
+  `127.0.0.1:6547`.
+- Host nginx serves `frontend/dist` from `/var/www/openapc`.
+- Host nginx proxies `/api/` to `http://127.0.0.1:6547`.
+- Docker bridge `cloudflared` points its tunnel origin to nginx.
+
+Install the static files:
 
 ```bash
-pnpm build
+./deploy.sh
 ```
 
-Locally preview production build:
+Use the nginx example at:
 
-```bash
-pnpm preview
+```text
+../packaging/nginx/openapc-frontend.conf.example
 ```
+
+If `cloudflared` runs in Docker bridge mode, make nginx listen on the Docker
+network gateway used by that container, for example `172.18.0.1:8080`, then set
+the Cloudflare Tunnel origin service to that URL.

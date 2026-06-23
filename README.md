@@ -4,6 +4,13 @@ OpenAPC is a Rust replacement effort for APC PowerChute Serial Shutdown agent
 workflows. The current focus is local UPS monitoring and shutdown control
 without Java.
 
+## Notice
+
+OpenAPC is an unofficial learning and research project. APC and PowerChute are
+trademarks of Schneider Electric SE or its affiliates. OpenAPC is not affiliated
+with, endorsed by, or sponsored by Schneider Electric. Please delete within 24
+hours after download.
+
 ## Current Status
 
 Implemented and verified:
@@ -200,10 +207,6 @@ curl -X DELETE -H "Authorization: Bearer $TOKEN" \
   http://127.0.0.1:6547/api/v1/events
 ```
 
-Known issue: event read/unread state is currently kept in the running agent
-process, so restarting the agent resets read state. Deleted events are
-persisted by rewriting the event log.
-
 Write endpoints are disabled unless `[web] allow_writes = true`:
 
 ```bash
@@ -397,20 +400,35 @@ scripts/build-deb.sh
 
 ## Web UI
 
-A modern Vue 3 web dashboard is available in the `web/` directory.
+The Vue 3 dashboard lives in `frontend/`.
 
 Build and run:
 
 ```bash
-cd web
-npm install
-npm run dev
+cd frontend
+pnpm install --frozen-lockfile
+pnpm run dev
 ```
 
 Production build:
 
 ```bash
-npm run build
+pnpm run build
 ```
 
-See `web/README.md` for deployment details.
+For the recommended deb plus nginx deployment, install the frontend static
+files and use the nginx example:
+
+```bash
+cd frontend
+./deploy.sh
+sudo install -Dm644 ../packaging/nginx/openapc-frontend.conf.example \
+  /etc/nginx/sites-available/openapc
+sudo ln -sf /etc/nginx/sites-available/openapc /etc/nginx/sites-enabled/openapc
+sudo nginx -t
+sudo systemctl reload nginx
+```
+
+When cloudflared runs in Docker bridge mode, keep `openapc-agent` bound to
+`127.0.0.1:6547`, make nginx listen on the Docker network gateway address, and
+point the Cloudflare Tunnel origin at that nginx listener.
