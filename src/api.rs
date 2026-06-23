@@ -11,7 +11,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::agent::SharedAgentState;
 use crate::config::AgentConfig;
@@ -1394,7 +1394,24 @@ struct SettingResponse {
 
 #[derive(Debug, Deserialize)]
 struct WriteSettingRequest {
+    #[serde(deserialize_with = "deserialize_setting_value")]
     value: String,
+}
+
+fn deserialize_setting_value<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    match value {
+        serde_json::Value::String(value) => Ok(value),
+        serde_json::Value::Number(value) => Ok(value.to_string()),
+        serde_json::Value::Bool(value) => Ok(value.to_string()),
+        serde_json::Value::Null => Ok(String::new()),
+        other => Err(serde::de::Error::custom(format!(
+            "setting value must be a string, number, or boolean, got {other}"
+        ))),
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1688,6 +1705,14 @@ mod tests {
         assert_eq!(response.name, "shutdown.delay_secs");
         assert_eq!(response.value, "1000");
         assert_eq!(shared_state.config().shutdown_delay_secs, 1000);
+    }
+
+    #[test]
+    fn write_setting_request_accepts_numeric_json_values() {
+        let request: WriteSettingRequest =
+            serde_json::from_str(r#"{"value":600}"#).expect("numeric value request");
+
+        assert_eq!(request.value, "600");
     }
 
     #[tokio::test]

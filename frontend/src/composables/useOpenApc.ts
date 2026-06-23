@@ -879,9 +879,10 @@ const _useOpenApc = () => {
     actionResult.value = ''
     loading.value = true
     try {
+      const value = settingDrafts.value[setting.name] ?? defaultSettingDraft(setting)
       const response = await client.value.put<SettingWriteResponse>(
         `/api/v1/powerchute/settings/${encodeURIComponent(setting.name)}`,
-        { value: settingDrafts.value[setting.name] ?? defaultSettingDraft(setting) }
+        { value: String(value) }
       )
       actionResult.value = `${response.name} set to ${response.decoded}`
       settingDrafts.value[response.name] = response.current.toString()
@@ -897,9 +898,10 @@ const _useOpenApc = () => {
     error.value = ''
     loading.value = true
     try {
+      const value = generalConfigDrafts.value[setting.name] ?? setting.value
       const response = await client.value.put<GeneralConfigWriteResponse>(
         `/api/v1/config/general-settings/${encodeURIComponent(setting.name)}`,
-        { value: generalConfigDrafts.value[setting.name] ?? setting.value }
+        { value: String(value) }
       )
       actionResult.value = `${setting.label} set to ${response.decoded}`
       generalConfigDrafts.value[response.name] = response.value
