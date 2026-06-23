@@ -430,5 +430,6 @@ sudo systemctl reload nginx
 ```
 
 When cloudflared runs in Docker bridge mode, keep `openapc-agent` bound to
-`127.0.0.1:6547`, make nginx listen on the Docker network gateway address, and
-point the Cloudflare Tunnel origin at that nginx listener.
+`127.0.0.1:6547`, point the Cloudflare Tunnel origin at nginx on the host
+gateway, and avoid binding nginx to a specific Docker bridge IP. The bridge may
+not exist yet when nginx starts during boot.

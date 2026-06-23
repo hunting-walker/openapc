@@ -5,17 +5,23 @@
 # - frontend/deploy.sh installed the active frontend to /var/www/openapc
 # - cloudflared stays in Docker bridge mode and connects to this nginx listener
 #
-# Replace 172.18.0.1 with the Docker network gateway used by the cloudflared
-# container. Find it with:
-#
-#   docker inspect cloudflared --format '{{range $name, $net := .NetworkSettings.Networks}}{{println $name $net.Gateway}}{{end}}'
+# Listen on a stable address instead of a specific Docker bridge gateway.
+# Binding directly to 172.x.0.1 can fail during boot if nginx starts before
+# Docker creates that bridge. Point cloudflared at the host gateway on port 8080.
 
 server {
-    listen 172.18.0.1:8080;
+    listen 8080;
     server_name _;
 
     root /var/www/openapc;
     index index.html;
+
+    # Keep this listener reachable from Docker's default bridge ranges but
+    # closed to ordinary LAN clients. Add your actual Docker subnet here if it
+    # is outside 172.16.0.0/12.
+    allow 172.16.0.0/12;
+    allow 127.0.0.1;
+    deny all;
 
     location /assets/ {
         try_files $uri =404;

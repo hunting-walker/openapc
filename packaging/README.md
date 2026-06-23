@@ -108,15 +108,17 @@ sudo systemctl reload nginx
 ```
 
 For cloudflared running in Docker bridge mode, keep the agent bound to
-`127.0.0.1:6547`. Make nginx listen on the Docker network gateway used by the
-cloudflared container, for example `172.18.0.1:8080`, and set the Cloudflare
-Tunnel origin service to:
+`127.0.0.1:6547`. The nginx example listens on port `8080` without binding to a
+specific Docker bridge IP, because nginx may start before Docker creates that
+bridge during boot. Set the Cloudflare Tunnel origin service to the host gateway
+address on that port, for example:
 
 ```text
-http://172.18.0.1:8080
+http://host.docker.internal:8080
 ```
 
-Find the gateway address with:
+If `host.docker.internal` is not configured in the cloudflared container, use
+the gateway address for its Docker network:
 
 ```bash
 docker inspect cloudflared --format '{{range $name, $net := .NetworkSettings.Networks}}{{println $name $net.Gateway}}{{end}}'

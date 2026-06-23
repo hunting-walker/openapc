@@ -41,6 +41,8 @@ Use the nginx example at:
 ../packaging/nginx/openapc-frontend.conf.example
 ```
 
-If `cloudflared` runs in Docker bridge mode, make nginx listen on the Docker
-network gateway used by that container, for example `172.18.0.1:8080`, then set
-the Cloudflare Tunnel origin service to that URL.
+If `cloudflared` runs in Docker bridge mode, point the Cloudflare Tunnel origin
+service at the host gateway on nginx's port, for example
+`http://host.docker.internal:8080` or the Docker network gateway address. The
+nginx example listens on a stable port instead of a specific Docker bridge IP so
+boot order does not break nginx startup.
