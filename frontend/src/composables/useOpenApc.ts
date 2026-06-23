@@ -249,29 +249,33 @@ const _useOpenApc = () => {
   const metricCards = computed(() => [{
     label: 'Unread',
     value: unreadEventCount.value.toString(),
+    detail: 'events',
     icon: 'i-lucide-mail',
     action: null
   }, {
     label: 'Battery',
-    value: formatBatteryMetric(snapshot.value),
+    value: formatPercent(snapshot.value?.battery_capacity_percent),
+    detail: formatVoltage(snapshot.value?.battery_voltage_volts),
     icon: 'i-lucide-battery-medium',
     action: null
   }, {
     label: 'Remaining runtime',
     value: formatDuration(snapshot.value?.runtime_remaining_secs),
+    detail: null,
     icon: 'i-lucide-clock-3',
     action: null
   }, {
     label: 'Load',
     value: formatPercent(snapshot.value?.load_percent),
+    detail: null,
     icon: 'i-lucide-activity',
     action: null
   }, {
     label: 'Energy',
     value: formatEnergyKwh(snapshot.value?.energy_kwh),
+    detail: null,
     icon: 'i-lucide-zap',
     action: {
-      icon: 'i-lucide-rotate-ccw',
       tooltip: 'Reset energy counter',
       disabled: !canWrite.value || snapshot.value?.energy_kwh == null,
       onClick: resetEnergyCounter
@@ -1379,15 +1383,6 @@ function eventBorderClass(event: EventResponse): string {
 
 function formatPercent(value: number | null | undefined): string {
   return value == null ? '-' : `${value}%`
-}
-
-function formatBatteryMetric(snapshot: UpsSnapshot | null | undefined): string {
-  const values = [
-    formatPercent(snapshot?.battery_capacity_percent),
-    formatVoltage(snapshot?.battery_voltage_volts)
-  ].filter(value => value !== '-')
-
-  return values.length > 0 ? values.join(' · ') : '-'
 }
 
 function formatVoltage(value: number | null | undefined): string {

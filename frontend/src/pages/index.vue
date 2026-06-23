@@ -276,7 +276,6 @@ function isChartSeriesKey(value: unknown): value is ChartSeriesKey {
           <UPageCard
             v-for="metric in metricCards"
             :key="metric.label"
-            :icon="metric.icon"
             :title="metric.label"
             variant="subtle"
             :ui="{
@@ -287,21 +286,27 @@ function isChartSeriesKey(value: unknown): value is ChartSeriesKey {
             }"
             class="lg:rounded-none first:rounded-l-lg last:rounded-r-lg hover:z-1"
           >
-            <div class="flex items-center justify-between gap-2">
+            <template #leading>
+              <UTooltip v-if="metric.action" :text="metric.action.tooltip">
+                <button
+                  type="button"
+                  class="inline-flex size-5 shrink-0 items-center justify-center text-primary disabled:cursor-not-allowed disabled:opacity-50"
+                  :disabled="metric.action.disabled"
+                  @click.stop="metric.action.onClick"
+                >
+                  <UIcon :name="metric.icon" class="size-5" />
+                </button>
+              </UTooltip>
+              <UIcon v-else :name="metric.icon" class="size-5 shrink-0 text-primary" />
+            </template>
+
+            <div class="flex min-w-0 items-baseline gap-2">
               <span class="min-w-0 break-words text-2xl font-semibold text-highlighted">
                 {{ metric.value }}
               </span>
-              <UTooltip v-if="metric.action" :text="metric.action.tooltip">
-                <UButton
-                  :icon="metric.action.icon"
-                  color="neutral"
-                  variant="ghost"
-                  size="xs"
-                  square
-                  :disabled="metric.action.disabled"
-                  @click.stop="metric.action.onClick"
-                />
-              </UTooltip>
+              <span v-if="metric.detail && metric.detail !== '-'" class="text-sm font-medium text-muted">
+                {{ metric.detail }}
+              </span>
             </div>
           </UPageCard>
         </UPageGrid>

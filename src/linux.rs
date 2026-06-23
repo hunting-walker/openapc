@@ -837,7 +837,7 @@ impl HiddevStandardUpsDriver {
             battery_voltage_volts: self
                 .read_hid_path(PC_PATH_BATTERY_VOLTAGE.0, PC_PATH_BATTERY_VOLTAGE.1)
                 .ok()
-                .map(f64::from),
+                .and_then(i32_to_battery_voltage),
             runtime_remaining_secs: self
                 .read_usage_lossy(HID_USAGE_BATTERY_RUNTIME_TO_EMPTY)
                 .and_then(i32_to_u64),
@@ -1344,6 +1344,17 @@ fn i32_to_u64(value: i32) -> Option<u64> {
     u64::try_from(value).ok()
 }
 
+fn i32_to_battery_voltage(value: i32) -> Option<f64> {
+    if value < 0 {
+        return None;
+    }
+    if value >= 1000 {
+        Some(f64::from(value) / 100.0)
+    } else {
+        Some(f64::from(value))
+    }
+}
+
 fn line_state_from_hid_state(ac_present: Option<i32>, discharging: Option<i32>) -> LineState {
     if discharging == Some(1) || ac_present == Some(0) {
         LineState::OnBattery
@@ -1576,6 +1587,13 @@ mod tests {
             LineState::OnBattery
         );
         assert_eq!(line_state_from_hid_state(None, None), LineState::Unknown);
+    }
+
+    #[test]
+    fn normalizes_hiddev_battery_voltage() {
+        assert_eq!(i32_to_battery_voltage(1350), Some(13.5));
+        assert_eq!(i32_to_battery_voltage(13), Some(13.0));
+        assert_eq!(i32_to_battery_voltage(-1), None);
     }
 
     #[test]
