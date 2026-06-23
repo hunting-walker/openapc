@@ -1,6 +1,13 @@
 /// <reference types="vite/client" />
 
 declare module '#build/app.config' {
-  const appConfig: any
+  const appConfig: {
+    ui: {
+      colors: {
+        primary: string
+        neutral: string
+      }
+    }
+  }
   export default appConfig
 }

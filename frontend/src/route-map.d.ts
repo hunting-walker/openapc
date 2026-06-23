@@ -45,23 +45,9 @@ declare module 'vue-router/auto-routes' {
       Record<never, never>,
       | never
     >,
-    '/customers': RouteRecordInfo<
-      '/customers',
-      '/customers',
-      Record<never, never>,
-      Record<never, never>,
-      | never
-    >,
     '/events': RouteRecordInfo<
       '/events',
       '/events',
-      Record<never, never>,
-      Record<never, never>,
-      | never
-    >,
-    '/inbox': RouteRecordInfo<
-      '/inbox',
-      '/inbox',
       Record<never, never>,
       Record<never, never>,
       | never
@@ -74,7 +60,6 @@ declare module 'vue-router/auto-routes' {
       | '/settings/'
       | '/settings/browser'
       | '/settings/controls'
-      | '/settings/security'
     >,
     '/settings/': RouteRecordInfo<
       '/settings/',
@@ -93,13 +78,6 @@ declare module 'vue-router/auto-routes' {
     '/settings/controls': RouteRecordInfo<
       '/settings/controls',
       '/settings/controls',
-      Record<never, never>,
-      Record<never, never>,
-      | never
-    >,
-    '/settings/security': RouteRecordInfo<
-      '/settings/security',
-      '/settings/security',
       Record<never, never>,
       Record<never, never>,
       | never
@@ -133,25 +111,9 @@ declare module 'vue-router/auto-routes' {
       pathParamNames:
         | never
     }
-    'src/pages/customers.vue': {
-      routes:
-        | '/customers'
-      views:
-        | never
-      pathParamNames:
-        | never
-    }
     'src/pages/events.vue': {
       routes:
         | '/events'
-      views:
-        | never
-      pathParamNames:
-        | never
-    }
-    'src/pages/inbox.vue': {
-      routes:
-        | '/inbox'
       views:
         | never
       pathParamNames:
@@ -163,7 +125,6 @@ declare module 'vue-router/auto-routes' {
         | '/settings/'
         | '/settings/browser'
         | '/settings/controls'
-        | '/settings/security'
       views:
         | 'default'
       pathParamNames:
@@ -188,14 +149,6 @@ declare module 'vue-router/auto-routes' {
     'src/pages/settings/controls.vue': {
       routes:
         | '/settings/controls'
-      views:
-        | never
-      pathParamNames:
-        | never
-    }
-    'src/pages/settings/security.vue': {
-      routes:
-        | '/settings/security'
       views:
         | never
       pathParamNames:

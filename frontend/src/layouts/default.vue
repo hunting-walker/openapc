@@ -58,12 +58,6 @@ const links = computed<NavigationMenuItem[][]>(() => [[{
     onSelect: () => {
       open.value = false
     }
-  }, {
-    label: 'Security',
-    to: '/settings/security',
-    onSelect: () => {
-      open.value = false
-    }
   }]
 }, {
   label: 'Controls',
@@ -126,7 +120,12 @@ const groups = computed(() => [{
           </UFormField>
 
           <UFormField label="Bearer token">
-            <UInput v-model="tokenDraft" type="password" icon="i-lucide-key-round" autofocus />
+            <UInput
+              v-model="tokenDraft"
+              type="password"
+              icon="i-lucide-key-round"
+              autofocus
+            />
           </UFormField>
 
           <UAlert
@@ -137,7 +136,12 @@ const groups = computed(() => [{
             :title="error"
           />
 
-          <UButton type="submit" block icon="i-lucide-log-in" :loading="loading">
+          <UButton
+            type="submit"
+            block
+            icon="i-lucide-log-in"
+            :loading="loading"
+          >
             Connect
           </UButton>
         </form>

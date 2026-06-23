@@ -111,7 +111,12 @@ const {
           >
             <div class="space-y-3">
               <UFormField label="Delay seconds">
-                <UInput v-model="shutdownSeconds" type="number" min="0" :disabled="!canPowerOff" />
+                <UInput
+                  v-model="shutdownSeconds"
+                  type="number"
+                  min="0"
+                  :disabled="!canPowerOff"
+                />
               </UFormField>
               <UCheckbox
                 v-model="confirmPowerOff"

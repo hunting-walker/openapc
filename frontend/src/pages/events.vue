@@ -253,7 +253,12 @@ const eventReadItems = [{
               class="grid grid-cols-[auto_minmax(0,1fr)_auto] gap-4 border-l-2 p-4 transition-colors"
               :class="[eventBorderClass(event), isEventRead(event) ? 'opacity-70' : '']"
             >
-              <UBadge :color="event.severity" variant="soft" size="lg" square>
+              <UBadge
+                :color="event.severity"
+                variant="soft"
+                size="lg"
+                square
+              >
                 <UIcon :name="eventIcon(event)" class="size-5" />
               </UBadge>
               <div class="min-w-0">

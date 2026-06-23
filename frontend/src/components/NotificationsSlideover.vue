@@ -49,7 +49,12 @@ const {
             :show="!isEventRead(event)"
             inset
           >
-            <UBadge :color="event.severity" variant="soft" size="lg" square>
+            <UBadge
+              :color="event.severity"
+              variant="soft"
+              size="lg"
+              square
+            >
               <UIcon :name="eventIcon(event)" class="size-5" />
             </UBadge>
           </UChip>

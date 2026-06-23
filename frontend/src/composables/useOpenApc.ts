@@ -21,6 +21,7 @@ import type {
 } from '../types/openapc'
 
 export type SettingFilter = 'all' | 'available' | 'writable' | 'command' | 'unavailable'
+export type SettingSubset = 'all' | 'protection' | 'diagnostics' | 'power-timing' | 'input-quality' | 'telemetry'
 export type SettingSort = 'name' | 'domain' | 'access' | 'value'
 export type EventFilter = 'all' | 'attention' | 'error' | 'warning' | 'success' | 'neutral'
 export type EventWindow = 'all' | '1h' | '6h' | '24h' | '7d'
@@ -38,6 +39,32 @@ interface SettingDomainMeta {
 interface SettingNameMeta {
   label: string
   description: string
+}
+
+interface SettingSubsetMeta {
+  id: SettingSubset
+  label: string
+  icon: string
+  description: string
+  domains?: string[]
+  names?: string[]
+  openapc?: string[]
+}
+
+interface SettingSubsetCard extends SettingSubsetMeta {
+  total: number
+  available: number
+  writable: number
+  unavailable: number
+}
+
+interface OpenApcPolicyRow {
+  name: string
+  label: string
+  description: string
+  value: string
+  color: UiColor
+  icon: string
 }
 
 export interface AllowedSettingValue {
@@ -104,6 +131,56 @@ const settingDomainMeta: Record<string, SettingDomainMeta> = {
     description: 'Known PowerChute HID points without a narrower category.'
   }
 }
+
+const settingSubsetMeta: SettingSubsetMeta[] = [{
+  id: 'all',
+  label: 'All settings',
+  icon: 'i-lucide-layout-list',
+  description: 'Complete PowerChute HID capability model.'
+}, {
+  id: 'protection',
+  label: 'Protection',
+  icon: 'i-lucide-shield-alert',
+  description: 'Battery, runtime, overload, and replacement signals used for shutdown decisions.',
+  domains: ['battery', 'state'],
+  names: ['BATTERY_CAPACITY', 'RUNTIME_REMAINING', 'PERCENT_LOAD', 'NEEDS_REPLACEMENT', 'OVERLOAD']
+}, {
+  id: 'diagnostics',
+  label: 'Diagnostics',
+  icon: 'i-lucide-stethoscope',
+  description: 'Self-test, runtime calibration, and schedule controls.',
+  domains: ['diagnostic'],
+  names: ['TEST', 'APC_TEST_SCHEDULE'],
+  openapc: ['self-test', 'runtime-calibration']
+}, {
+  id: 'power-timing',
+  label: 'Power timing',
+  icon: 'i-lucide-calendar-clock',
+  description: 'Shutdown, startup, and transfer delays that can affect UPS output.',
+  domains: ['power-control', 'output'],
+  names: [
+    'APC_SHUTDOWN_DELAY',
+    'APCGENERAL_APC_SHUTDOWN_AFTER_DELAY',
+    'OUTPUT_DELAY_BEFORE_SHUTDOWN',
+    'APC_DELAY_BEFORE_TURN_ON',
+    'OUTPUT_DELAY_BEFORE_STARTUP'
+  ],
+  openapc: ['shutdown', 'startup', 'power-off']
+}, {
+  id: 'input-quality',
+  label: 'Input quality',
+  icon: 'i-lucide-plug-zap',
+  description: 'Transfer thresholds and sensitivity settings for utility power quality.',
+  domains: ['input'],
+  names: ['INPUT_HI_VOLTAGE_XFER', 'INPUT_LOW_VOLTAGE_XFER', 'APC_TRANSFER_SENSITIVITY']
+}, {
+  id: 'telemetry',
+  label: 'Telemetry',
+  icon: 'i-lucide-activity',
+  description: 'Read-only identity, state, and load values useful for operations.',
+  domains: ['identity', 'state', 'battery'],
+  names: ['BATTERY_CAPACITY', 'RUNTIME_REMAINING', 'PERCENT_LOAD', 'AC_PRESENT', 'DISCHARGING']
+}]
 
 const settingNameMeta: Record<string, SettingNameMeta> = {
   BATTERY_CAPACITY: {
@@ -220,6 +297,7 @@ const _useOpenApc = () => {
 
   const settingsQuery = ref('')
   const settingsFilter = ref<SettingFilter>('all')
+  const selectedSettingSubset = ref<SettingSubset>('all')
   const selectedSettingDomain = ref('all')
   const settingsSort = ref<SettingSort>('domain')
   const settingsSortDesc = ref(false)
@@ -359,6 +437,7 @@ const _useOpenApc = () => {
 
   const hasActiveSettingsFilters = computed(() => {
     return settingsQuery.value.trim().length > 0
+      || selectedSettingSubset.value !== 'all'
       || selectedSettingDomain.value !== 'all'
       || settingsFilter.value !== 'all'
   })
@@ -427,6 +506,25 @@ const _useOpenApc = () => {
     return settingDomainCards.value.filter(card => card.id !== 'all')
   })
 
+  const settingSubsetCards = computed<SettingSubsetCard[]>(() => {
+    return settingSubsetMeta.map((subset) => {
+      const items = subset.id === 'all'
+        ? settings.value
+        : settings.value.filter(setting => settingMatchesSubset(setting, subset))
+      return {
+        ...subset,
+        total: items.length,
+        available: items.filter(setting => setting.available).length,
+        writable: items.filter(setting => setting.access !== 'read').length,
+        unavailable: items.filter(setting => !setting.available).length
+      }
+    })
+  })
+
+  const visibleSettingSubsetCards = computed(() => {
+    return settingSubsetCards.value.filter(card => card.id !== 'all')
+  })
+
   const highlightedSettings = computed(() => {
     return highlightedSettingNames
       .map(name => settings.value.find(setting => setting.name === name))
@@ -474,6 +572,46 @@ const _useOpenApc = () => {
 
   const apiBaseLabel = computed(() => apiBase.value || 'same origin')
 
+  const openApcPolicyRows = computed<OpenApcPolicyRow[]>(() => {
+    const web = config.value?.web
+    return [{
+      name: 'api-base',
+      label: 'API base',
+      description: 'Browser connection target for this OpenAPC session.',
+      value: apiBaseLabel.value,
+      color: 'neutral' as const,
+      icon: 'i-lucide-server'
+    }, {
+      name: 'web-bind',
+      label: 'Web bind',
+      description: 'Agent HTTP listener address from OpenAPC config.',
+      value: web?.bind ?? '-',
+      color: web?.enabled ? 'success' as const : 'neutral' as const,
+      icon: 'i-lucide-radio-tower'
+    }, {
+      name: 'bearer-token',
+      label: 'Bearer token',
+      description: 'Whether OpenAPC API authentication is configured.',
+      value: web?.token_configured ? 'configured' : 'missing',
+      color: web?.token_configured ? 'success' as const : 'warning' as const,
+      icon: 'i-lucide-key-round'
+    }, {
+      name: 'allow-writes',
+      label: 'API writes',
+      description: 'OpenAPC guard for changing writable UPS settings through the API.',
+      value: web?.allow_writes ? 'enabled' : 'disabled',
+      color: web?.allow_writes ? 'warning' as const : 'neutral' as const,
+      icon: 'i-lucide-pencil'
+    }, {
+      name: 'allow-power-off',
+      label: 'Output shutdown API',
+      description: 'OpenAPC guard for endpoints that can turn off UPS output.',
+      value: web?.allow_power_off ? 'enabled' : 'disabled',
+      color: web?.allow_power_off ? 'warning' as const : 'neutral' as const,
+      icon: 'i-lucide-power-off'
+    }]
+  })
+
   const filteredSettings = computed(() => {
     const query = settingsQuery.value.trim().toLowerCase()
     return settings.value.filter((setting) => {
@@ -487,13 +625,15 @@ const _useOpenApc = () => {
         setting.openapc,
         setting.decoded ?? ''
       ].some(value => value.toLowerCase().includes(query))
+      const matchesSubset = selectedSettingSubset.value === 'all'
+        || settingMatchesSubset(setting, settingSubset(selectedSettingSubset.value))
       const matchesDomain = selectedSettingDomain.value === 'all' || setting.domain === selectedSettingDomain.value
       const matchesFilter = settingsFilter.value === 'all'
         || (settingsFilter.value === 'available' && setting.available)
         || (settingsFilter.value === 'writable' && setting.access !== 'read')
         || (settingsFilter.value === 'command' && setting.access === 'command')
         || (settingsFilter.value === 'unavailable' && !setting.available)
-      return matchesQuery && matchesDomain && matchesFilter
+      return matchesQuery && matchesSubset && matchesDomain && matchesFilter
     }).sort((left, right) => compareSettings(left, right, settingsSort.value, settingsSortDesc.value))
   })
 
@@ -718,11 +858,19 @@ const _useOpenApc = () => {
 
   function openSettingsDomain(domain: string) {
     selectedSettingDomain.value = domain
+    selectedSettingSubset.value = 'all'
+    settingsFilter.value = 'all'
+  }
+
+  function openSettingsSubset(subset: SettingSubset) {
+    selectedSettingSubset.value = subset
+    selectedSettingDomain.value = 'all'
     settingsFilter.value = 'all'
   }
 
   function resetSettingsFilters() {
     settingsQuery.value = ''
+    selectedSettingSubset.value = 'all'
     selectedSettingDomain.value = 'all'
     settingsFilter.value = 'all'
   }
@@ -884,6 +1032,7 @@ const _useOpenApc = () => {
     events,
     settingsQuery,
     settingsFilter,
+    selectedSettingSubset,
     selectedSettingDomain,
     settingsSort,
     settingsSortDesc,
@@ -907,11 +1056,14 @@ const _useOpenApc = () => {
     hasActiveSettingsFilters,
     settingsCapabilityRows,
     visibleSettingDomainCards,
+    settingSubsetCards,
+    visibleSettingSubsetCards,
     highlightedSettings,
     powerSettings,
     protectionCards,
     lastRefreshLabel,
     apiBaseLabel,
+    openApcPolicyRows,
     filteredSettings,
     displayedEvents,
     notificationEvents,
@@ -925,6 +1077,7 @@ const _useOpenApc = () => {
     refreshEvents,
     selectSetting,
     openSettingsDomain,
+    openSettingsSubset,
     resetSettingsFilters,
     settingOptions,
     canWriteSetting,
@@ -978,6 +1131,23 @@ function domainMeta(domain: string): SettingDomainMeta {
     icon: 'i-lucide-box',
     description: 'PowerChute HID points grouped by reported domain.'
   }
+}
+
+function settingSubset(id: SettingSubset): SettingSubsetMeta {
+  return settingSubsetMeta.find(subset => subset.id === id) ?? settingSubsetMeta[0]
+}
+
+function settingMatchesSubset(setting: SettingResponse, subset: SettingSubsetMeta): boolean {
+  if (subset.id === 'all') {
+    return true
+  }
+
+  const openApcItems = setting.openapc.split(',').map(item => item.trim())
+  return Boolean(
+    subset.domains?.includes(setting.domain)
+    || subset.names?.includes(setting.name)
+    || subset.openapc?.some(item => openApcItems.includes(item))
+  )
 }
 
 function settingLabel(setting: SettingResponse): string {

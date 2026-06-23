@@ -227,7 +227,12 @@ function isChartSeriesKey(value: unknown): value is ChartSeriesKey {
           <div class="grid gap-6 lg:grid-cols-[minmax(0,1fr)_18rem]">
             <div class="min-w-0">
               <div class="flex items-center gap-3">
-                <UBadge :color="dashboardStatus.tone" variant="soft" size="lg" square>
+                <UBadge
+                  :color="dashboardStatus.tone"
+                  variant="soft"
+                  size="lg"
+                  square
+                >
                   <UIcon :name="dashboardStatus.icon" class="size-5" />
                 </UBadge>
                 <UBadge :color="healthTone" variant="subtle">
@@ -363,7 +368,13 @@ function isChartSeriesKey(value: unknown): value is ChartSeriesKey {
                       {{ settingsStats.available }}/{{ settingsStats.total }}
                     </p>
                   </div>
-                  <UButton icon="i-lucide-arrow-right" color="neutral" variant="ghost" square to="/settings" />
+                  <UButton
+                    icon="i-lucide-arrow-right"
+                    color="neutral"
+                    variant="ghost"
+                    square
+                    to="/settings"
+                  />
                 </div>
               </template>
 
