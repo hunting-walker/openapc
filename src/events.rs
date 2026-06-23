@@ -1,12 +1,14 @@
 use std::collections::HashSet;
 use std::fmt;
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_EVENT_HISTORY: usize = 500;
+static NEXT_EVENT_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EventKind {
@@ -65,6 +67,7 @@ impl EventKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Event {
+    id: String,
     pub timestamp_secs: u64,
     pub kind: EventKind,
     pub message: String,
@@ -77,7 +80,17 @@ impl Event {
             .map(|duration| duration.as_secs())
             .unwrap_or(0);
 
+        Self::with_timestamp(timestamp_secs, kind, message)
+    }
+
+    pub fn with_timestamp(
+        timestamp_secs: u64,
+        kind: EventKind,
+        message: impl Into<String>,
+    ) -> Self {
+        let sequence = NEXT_EVENT_ID.fetch_add(1, Ordering::Relaxed);
         Self {
+            id: format!("{timestamp_secs}-{sequence:016x}"),
             timestamp_secs,
             kind,
             message: message.into(),
@@ -89,15 +102,15 @@ impl Event {
         let timestamp_secs = timestamp.parse::<u64>().ok()?;
         let rest = rest.strip_prefix('[')?;
         let (kind, message) = rest.split_once("] ")?;
-        Some(Self {
+        Some(Self::with_timestamp(
             timestamp_secs,
-            kind: EventKind::parse(kind)?,
-            message: message.to_string(),
-        })
+            EventKind::parse(kind)?,
+            message,
+        ))
     }
 
     pub fn id(&self) -> String {
-        event_id(self.timestamp_secs, &self.kind.to_string(), &self.message)
+        self.id.clone()
     }
 
     fn log_line(&self) -> String {
@@ -109,10 +122,19 @@ impl Event {
 pub struct EventHistory {
     events: Arc<RwLock<Vec<Event>>>,
     read_event_ids: Arc<RwLock<HashSet<String>>>,
+    file_lock: Arc<Mutex<()>>,
 }
 
 impl EventHistory {
     pub fn push(&self, event: Event) {
+        let Ok(_guard) = self.file_lock.lock() else {
+            self.push_inner(event);
+            return;
+        };
+        self.push_inner(event);
+    }
+
+    fn push_inner(&self, event: Event) {
         let mut removed_ids = Vec::new();
         if let Ok(mut guard) = self.events.write() {
             guard.push(event);
@@ -183,6 +205,13 @@ impl EventHistory {
     }
 
     pub fn delete(&self, id: &str) -> bool {
+        let Ok(_guard) = self.file_lock.lock() else {
+            return self.delete_inner(id);
+        };
+        self.delete_inner(id)
+    }
+
+    fn delete_inner(&self, id: &str) -> bool {
         let deleted = if let Ok(mut guard) = self.events.write() {
             let before = guard.len();
             guard.retain(|event| event.id() != id);
@@ -201,6 +230,13 @@ impl EventHistory {
     }
 
     pub fn clear(&self) -> usize {
+        let Ok(_guard) = self.file_lock.lock() else {
+            return self.clear_inner();
+        };
+        self.clear_inner()
+    }
+
+    fn clear_inner(&self) -> usize {
         let count = if let Ok(mut guard) = self.events.write() {
             let count = guard.len();
             guard.clear();
@@ -224,12 +260,53 @@ impl EventHistory {
     }
 
     pub fn write_to_file(&self, path: &Path) -> io::Result<()> {
+        let _guard = self.lock_file()?;
+        self.write_to_file_locked(path)
+    }
+
+    pub fn delete_and_write_to_file(&self, id: &str, path: &Path) -> io::Result<bool> {
+        let _guard = self.lock_file()?;
+        let deleted = self.delete_inner(id);
+        if deleted {
+            self.write_to_file_locked(path)?;
+        }
+        Ok(deleted)
+    }
+
+    pub fn clear_and_write_to_file(&self, path: &Path) -> io::Result<usize> {
+        let _guard = self.lock_file()?;
+        let count = self.clear_inner();
+        self.write_to_file_locked(path)?;
+        Ok(count)
+    }
+
+    fn log_to_file(&self, event: Event, path: Option<&Path>) -> io::Result<()> {
+        let _guard = self.lock_file()?;
+        self.push_inner(event.clone());
+        if let Some(path) = path {
+            append_event_to_file(path, &event)?;
+        }
+        Ok(())
+    }
+
+    fn write_to_file_locked(&self, path: &Path) -> io::Result<()> {
         let events = self.recent(MAX_EVENT_HISTORY);
-        let mut file = File::create(path)?;
+        let temp_path = rewrite_temp_path(path);
+        let mut file = File::create(&temp_path)?;
         for event in events {
             file.write_all(event.log_line().as_bytes())?;
         }
-        Ok(())
+        file.flush()?;
+        file.sync_all()?;
+        fs::rename(&temp_path, path).inspect_err(|_| {
+            let _ = fs::remove_file(&temp_path);
+        })
+    }
+
+    fn lock_file(&self) -> io::Result<std::sync::MutexGuard<'_, ()>> {
+        self.file_lock
+            .lock()
+            .map_err(|_| io::Error::other("event log lock is poisoned"))
     }
 
     pub fn load_from_file(&self, path: &Path) -> io::Result<usize> {
@@ -250,26 +327,24 @@ impl EventHistory {
     }
 }
 
-fn event_id(timestamp_secs: u64, kind: &str, message: &str) -> String {
-    let mut hash = 0xcbf29ce484222325u64;
-    for byte in timestamp_secs
-        .to_string()
-        .bytes()
-        .chain([0])
-        .chain(kind.bytes())
-        .chain([0])
-        .chain(message.bytes())
-    {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    format!("{timestamp_secs}-{hash:016x}")
+fn append_event_to_file(path: &Path, event: &Event) -> io::Result<()> {
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    file.write_all(event.log_line().as_bytes())
+}
+
+fn rewrite_temp_path(path: &Path) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("events.log");
+    path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()))
 }
 
 #[derive(Debug, Clone)]
 pub struct EventLogger {
     path: Option<PathBuf>,
     history: Option<EventHistory>,
+    file_lock: Arc<Mutex<()>>,
 }
 
 impl EventLogger {
@@ -277,26 +352,29 @@ impl EventLogger {
         Self {
             path,
             history: None,
+            file_lock: Arc::new(Mutex::new(())),
         }
     }
 
     pub fn with_history(mut self, history: EventHistory) -> Self {
+        self.file_lock = history.file_lock.clone();
         self.history = Some(history);
         self
     }
 
     pub fn log(&self, event: &Event) -> io::Result<()> {
-        if let Some(history) = &self.history {
-            history.push(event.clone());
-        }
-
         let line = event.log_line();
         print!("{line}");
         io::stdout().flush()?;
 
-        if let Some(path) = &self.path {
-            let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-            file.write_all(line.as_bytes())?;
+        if let Some(history) = &self.history {
+            history.log_to_file(event.clone(), self.path.as_deref())?;
+        } else if let Some(path) = &self.path {
+            let _guard = self
+                .file_lock
+                .lock()
+                .map_err(|_| io::Error::other("event log lock is poisoned"))?;
+            append_event_to_file(path, event)?;
         }
 
         Ok(())
@@ -380,10 +458,6 @@ mod tests {
     }
 
     fn test_event(timestamp_secs: u64, kind: EventKind, message: &str) -> Event {
-        Event {
-            timestamp_secs,
-            kind,
-            message: message.to_string(),
-        }
+        Event::with_timestamp(timestamp_secs, kind, message)
     }
 }

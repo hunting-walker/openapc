@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::config::{AgentConfig, UpsDriverKind};
 use crate::events::{Event, EventHistory, EventKind, EventLogger};
 use crate::notify::{Notifier, NotifyTarget};
-use crate::shutdown::{self, ShutdownOperation, ShutdownRequest};
+use crate::shutdown::{self, PlannedCommand, ShutdownOperation, ShutdownRequest};
 use crate::ups::{LineState, MicroLinkUpsDriver, MockUpsDriver, UpsDriver, UpsSnapshot};
 use crate::AppResult;
 
@@ -191,7 +191,7 @@ pub fn run_from_options(options: AgentOptions) -> AppResult<()> {
         candidates
             .iter()
             .find(|path| std::path::Path::new(path).exists())
-            .map(|s| std::path::PathBuf::from(s))
+            .map(std::path::PathBuf::from)
     });
 
     let mut config = AgentConfig::from_optional_file(config_path.as_deref())?;
@@ -673,11 +673,25 @@ fn start_shutdown<D: UpsDriver>(
     logger: &EventLogger,
     driver: &mut D,
 ) -> AppResult<()> {
-    schedule_ups_power_off(config, logger, driver)?;
+    start_shutdown_with_executor(
+        config,
+        logger,
+        driver,
+        shutdown::schedule_host_shutdown,
+        shutdown::execute_now,
+    )
+}
 
+fn start_shutdown_with_executor<D: UpsDriver>(
+    config: &AgentConfig,
+    logger: &EventLogger,
+    driver: &mut D,
+    queue_shutdown: impl FnOnce(&ShutdownRequest) -> AppResult<PlannedCommand>,
+    execute_shutdown: impl FnOnce(&ShutdownRequest) -> AppResult<PlannedCommand>,
+) -> AppResult<()> {
     let request = ShutdownRequest {
         delay_secs: 0,
-        grace_secs: 0,
+        grace_secs: config.shutdown_grace_secs,
         message: "OpenAPC has initiated a system shutdown.".to_string(),
         execute: config.execute_shutdown,
         operation: ShutdownOperation::Halt,
@@ -688,7 +702,15 @@ fn start_shutdown<D: UpsDriver>(
         format!("shutdown command starting (execute={})", request.execute),
     ))?;
 
-    let planned = shutdown::execute_now(&request)?;
+    let planned = queue_shutdown(&request)?;
+    logger.log(&Event::new(
+        EventKind::Info,
+        format!("host shutdown queued: {}", planned.render()),
+    ))?;
+
+    schedule_ups_power_off(config, logger, driver)?;
+
+    let planned = execute_shutdown(&request)?;
     logger.log(&Event::new(
         EventKind::Info,
         format!(
@@ -784,5 +806,79 @@ mod tests {
         assert!(crossed_runtime_threshold(Some(180), Some(60), 120));
         assert!(!crossed_runtime_threshold(Some(60), Some(30), 120));
         assert!(!crossed_runtime_threshold(Some(180), Some(240), 120));
+    }
+
+    #[test]
+    fn schedules_ups_power_off_after_host_shutdown_is_queued_before_shutdown_now() {
+        let config = AgentConfig {
+            execute_shutdown: true,
+            shutdown_grace_secs: 60,
+            ups_turn_off_on_shutdown: true,
+            ups_turn_off_delay_secs: 42,
+            ..AgentConfig::default()
+        };
+
+        let logger = EventLogger::new(None);
+        let operations = Arc::new(RwLock::new(Vec::new()));
+        let mut driver = RecordingUpsDriver {
+            operations: operations.clone(),
+            power_off_delay: None,
+        };
+
+        start_shutdown_with_executor(
+            &config,
+            &logger,
+            &mut driver,
+            {
+                let operations = operations.clone();
+                move |request| {
+                    operations.write().unwrap().push("queue-host".to_string());
+                    Ok(shutdown::build_scheduled_shutdown_command(request))
+                }
+            },
+            {
+                let operations = operations.clone();
+                move |request| {
+                    operations.write().unwrap().push("shutdown".to_string());
+                    Ok(shutdown::build_shutdown_command(request))
+                }
+            },
+        )
+        .expect("shutdown");
+
+        assert_eq!(driver.power_off_delay, Some(42));
+        assert_eq!(
+            operations.read().unwrap().as_slice(),
+            [
+                "queue-host".to_string(),
+                "ups-power-off".to_string(),
+                "shutdown".to_string()
+            ]
+        );
+    }
+
+    #[derive(Debug, Default)]
+    struct RecordingUpsDriver {
+        operations: Arc<RwLock<Vec<String>>>,
+        power_off_delay: Option<u64>,
+    }
+
+    impl UpsDriver for RecordingUpsDriver {
+        fn name(&self) -> &str {
+            "recording"
+        }
+
+        fn snapshot(&mut self) -> AppResult<UpsSnapshot> {
+            Ok(UpsSnapshot::default())
+        }
+
+        fn schedule_power_off(&mut self, delay_secs: u64) -> AppResult<()> {
+            self.operations
+                .write()
+                .unwrap()
+                .push("ups-power-off".to_string());
+            self.power_off_delay = Some(delay_secs);
+            Ok(())
+        }
     }
 }

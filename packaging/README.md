@@ -169,6 +169,11 @@ turn_off_on_shutdown = true
 turn_off_delay_secs = 120
 ```
 
+The agent first queues host shutdown for `shutdown.grace_secs` in the future,
+then sends the UPS output shutdown request, then asks the host to shut down now.
+`turn_off_delay_secs` is the UPS-side delay before output turns off, so set it
+longer than `shutdown.grace_secs` and long enough for the host to halt cleanly.
+
 On the verified Back-UPS `BK650M2_CH`, UPS output shutdown only takes effect
 while the UPS is on battery. After output shutdown, AC input restore brings the
 UPS output back automatically. Host auto-boot after power returns depends on

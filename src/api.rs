@@ -165,7 +165,6 @@ async fn list_events(
         events: events[start..]
             .iter()
             .cloned()
-            .into_iter()
             .map(|event| EventResponse {
                 id: event.id(),
                 read: history.is_read(&event),
@@ -211,17 +210,17 @@ async fn delete_event(
     Path(id): Path<String>,
 ) -> Result<Json<EventActionResponse>, ApiError> {
     let history = state.shared_state.event_history();
-    if !history.delete(&id) {
-        return Err(event_not_found(&id));
-    }
-
     if let Some(path) = &state.config.event_log {
-        history.write_to_file(path).map_err(|err| {
+        if !history.delete_and_write_to_file(&id, path).map_err(|err| {
             ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("failed to rewrite event log {}: {err}", path.display()),
             )
-        })?;
+        })? {
+            return Err(event_not_found(&id));
+        }
+    } else if !history.delete(&id) {
+        return Err(event_not_found(&id));
     }
 
     Ok(Json(EventActionResponse {
@@ -236,16 +235,16 @@ async fn delete_all_events(
     State(state): State<Arc<ApiState>>,
 ) -> Result<Json<EventActionResponse>, ApiError> {
     let history = state.shared_state.event_history();
-    let count = history.clear();
-
-    if let Some(path) = &state.config.event_log {
-        history.write_to_file(path).map_err(|err| {
+    let count = if let Some(path) = &state.config.event_log {
+        history.clear_and_write_to_file(path).map_err(|err| {
             ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("failed to rewrite event log {}: {err}", path.display()),
             )
-        })?;
-    }
+        })?
+    } else {
+        history.clear()
+    };
 
     Ok(Json(EventActionResponse {
         id: None,
@@ -952,8 +951,10 @@ mod tests {
         let log_path = temp_event_log_path("event-handlers");
         let _ = std::fs::remove_file(&log_path);
 
-        let mut config = AgentConfig::default();
-        config.event_log = Some(log_path.clone());
+        let config = AgentConfig {
+            event_log: Some(log_path.clone()),
+            ..AgentConfig::default()
+        };
         let shared_state = SharedAgentState::default();
         let history = shared_state.event_history();
         let first = test_event(1, EventKind::Info, "first");
@@ -1018,11 +1019,7 @@ mod tests {
     }
 
     fn test_event(timestamp_secs: u64, kind: EventKind, message: &str) -> Event {
-        Event {
-            timestamp_secs,
-            kind,
-            message: message.to_string(),
-        }
+        Event::with_timestamp(timestamp_secs, kind, message)
     }
 
     fn temp_event_log_path(name: &str) -> PathBuf {

@@ -118,7 +118,9 @@ driver = "usb"
 low_runtime_secs = 300
 low_battery_percent = 15
 
-# Optional: request UPS output shutdown after host shutdown is scheduled.
+# Optional: after host shutdown is queued, request UPS output shutdown after
+# this delay. Set this longer than shutdown.grace_secs and long enough for
+# the host to halt cleanly.
 turn_off_on_shutdown = false
 turn_off_delay_secs = 120
 
@@ -126,6 +128,8 @@ turn_off_delay_secs = 120
 # Default is false. Keep this off while testing.
 execute = false
 delay_secs = 60
+# Host shutdown is first queued this far into the future, then OpenAPC requests
+# UPS delayed output shutdown, then OpenAPC asks the host to shut down now.
 grace_secs = 10
 
 [agent]

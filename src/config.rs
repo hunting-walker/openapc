@@ -252,7 +252,12 @@ impl AgentConfig {
             | "web.allow_shutdown"
             | "web_allow_power_off"
             | "web_allow_shutdown" => self.web_allow_power_off = parse_bool(value)?,
-            _ => {}
+            "web.auth.mode" | "web.auth_mode" => {
+                if value.trim() != "bearer" {
+                    return Err(app_error("web.auth.mode only supports bearer"));
+                }
+            }
+            _ => return Err(app_error(format!("unknown config key: {key}"))),
         }
 
         Ok(())
@@ -528,5 +533,31 @@ mod tests {
         .unwrap_err();
 
         assert!(err.to_string().contains("poll_interval_secs"));
+    }
+
+    #[test]
+    fn rejects_unknown_config_key() {
+        let err = AgentConfig::from_toml_str(
+            r#"
+            [shutdown]
+            excute = true
+            "#,
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("unknown config key"));
+    }
+
+    #[test]
+    fn accepts_bearer_auth_mode_declaration() {
+        let config = AgentConfig::from_toml_str(
+            r#"
+            [web.auth]
+            mode = "bearer"
+            "#,
+        )
+        .unwrap();
+
+        assert!(!config.web_enabled);
     }
 }

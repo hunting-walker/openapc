@@ -743,7 +743,7 @@ mod tests {
         let command =
             parse_command(&["events".to_string(), "/tmp/openapc-events.log".to_string()]).unwrap();
         assert!(
-            matches!(command, Command::Events { path: Some(path) } if path == PathBuf::from("/tmp/openapc-events.log"))
+            matches!(command, Command::Events { path: Some(path) } if path.as_path() == std::path::Path::new("/tmp/openapc-events.log"))
         );
     }
 }

@@ -58,18 +58,34 @@ impl PlannedCommand {
 }
 
 pub fn build_shutdown_command(request: &ShutdownRequest) -> PlannedCommand {
+    build_shutdown_command_with_time(request, "now".to_string())
+}
+
+pub fn build_scheduled_shutdown_command(request: &ShutdownRequest) -> PlannedCommand {
+    build_shutdown_command_with_time(request, shutdown_time_arg(request.grace_secs))
+}
+
+fn build_shutdown_command_with_time(request: &ShutdownRequest, time_arg: String) -> PlannedCommand {
     let mut args = Vec::new();
     match request.operation {
         ShutdownOperation::Halt => args.push("-h".to_string()),
         ShutdownOperation::Reboot => args.push("-r".to_string()),
     }
-    args.push("now".to_string());
+    args.push(time_arg);
     args.push(request.message.clone());
 
     PlannedCommand {
         program: "/sbin/shutdown".to_string(),
         args,
         execute: request.execute,
+    }
+}
+
+fn shutdown_time_arg(delay_secs: u64) -> String {
+    if delay_secs == 0 {
+        "now".to_string()
+    } else {
+        format!("+{}", delay_secs.div_ceil(60))
     }
 }
 
@@ -83,7 +99,16 @@ pub fn run_after_delay(request: ShutdownRequest) -> AppResult<PlannedCommand> {
 
 pub fn execute_now(request: &ShutdownRequest) -> AppResult<PlannedCommand> {
     let planned = build_shutdown_command(request);
-    if !request.execute {
+    execute_planned(planned)
+}
+
+pub fn schedule_host_shutdown(request: &ShutdownRequest) -> AppResult<PlannedCommand> {
+    let planned = build_scheduled_shutdown_command(request);
+    execute_planned(planned)
+}
+
+fn execute_planned(planned: PlannedCommand) -> AppResult<PlannedCommand> {
+    if !planned.execute {
         return Ok(planned);
     }
 
@@ -97,6 +122,17 @@ pub fn execute_now(request: &ShutdownRequest) -> AppResult<PlannedCommand> {
         )));
     }
 
+    Ok(planned)
+}
+
+pub fn validate_shutdown_command(request: &ShutdownRequest) -> AppResult<PlannedCommand> {
+    let planned = build_shutdown_command(request);
+    if request.execute && !std::path::Path::new(&planned.program).is_file() {
+        return Err(app_error(format!(
+            "{} is not available for shutdown execution",
+            planned.program
+        )));
+    }
     Ok(planned)
 }
 
@@ -118,5 +154,33 @@ mod tests {
         assert_eq!(planned.program, "/sbin/shutdown");
         assert_eq!(planned.args, vec!["-h", "now", "test shutdown"]);
         assert!(!planned.execute);
+    }
+
+    #[test]
+    fn builds_scheduled_shutdown_command_from_grace_seconds() {
+        let request = ShutdownRequest {
+            delay_secs: 0,
+            grace_secs: 61,
+            message: "test shutdown".to_string(),
+            execute: false,
+            operation: ShutdownOperation::Halt,
+        };
+
+        let planned = build_scheduled_shutdown_command(&request);
+        assert_eq!(planned.args, vec!["-h", "+2", "test shutdown"]);
+    }
+
+    #[test]
+    fn validates_dry_run_shutdown_command_without_filesystem_check() {
+        let request = ShutdownRequest {
+            delay_secs: 0,
+            grace_secs: 0,
+            message: "test shutdown".to_string(),
+            execute: false,
+            operation: ShutdownOperation::Halt,
+        };
+
+        let planned = validate_shutdown_command(&request).unwrap();
+        assert_eq!(planned.program, "/sbin/shutdown");
     }
 }
