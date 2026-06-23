@@ -16,6 +16,7 @@ pub enum EventKind {
     OnBattery,
     LowBattery,
     RuntimeLow,
+    OutputLoadHigh,
     CommunicationLost,
     ShutdownScheduled,
     ShutdownStarted,
@@ -29,6 +30,7 @@ impl fmt::Display for EventKind {
             EventKind::OnBattery => "on_battery",
             EventKind::LowBattery => "low_battery",
             EventKind::RuntimeLow => "runtime_low",
+            EventKind::OutputLoadHigh => "output_load_high",
             EventKind::CommunicationLost => "communication_lost",
             EventKind::ShutdownScheduled => "shutdown_scheduled",
             EventKind::ShutdownStarted => "shutdown_started",
@@ -44,6 +46,7 @@ impl EventKind {
             "on_battery" => Some(Self::OnBattery),
             "low_battery" => Some(Self::LowBattery),
             "runtime_low" => Some(Self::RuntimeLow),
+            "output_load_high" => Some(Self::OutputLoadHigh),
             "communication_lost" => Some(Self::CommunicationLost),
             "shutdown_scheduled" => Some(Self::ShutdownScheduled),
             "shutdown_started" => Some(Self::ShutdownStarted),
@@ -55,7 +58,9 @@ impl EventKind {
     pub fn severity(&self) -> &'static str {
         match self {
             EventKind::Online => "success",
-            EventKind::OnBattery | EventKind::ShutdownScheduled => "warning",
+            EventKind::OnBattery | EventKind::OutputLoadHigh | EventKind::ShutdownScheduled => {
+                "warning"
+            }
             EventKind::LowBattery
             | EventKind::RuntimeLow
             | EventKind::CommunicationLost
@@ -128,16 +133,21 @@ pub struct EventHistory {
 impl EventHistory {
     pub fn push(&self, event: Event) {
         let Ok(_guard) = self.file_lock.lock() else {
-            self.push_inner(event);
+            let _ = self.push_inner(event);
             return;
         };
-        self.push_inner(event);
+        let _ = self.push_inner(event);
     }
 
-    fn push_inner(&self, event: Event) {
+    fn push_inner(&self, event: Event) -> bool {
         let mut removed_ids = Vec::new();
+        let mut inserted = false;
         if let Ok(mut guard) = self.events.write() {
+            if should_coalesce_event(guard.last(), &event) {
+                return false;
+            }
             guard.push(event);
+            inserted = true;
             let len = guard.len();
             if len > MAX_EVENT_HISTORY {
                 removed_ids = guard
@@ -154,6 +164,8 @@ impl EventHistory {
                 }
             }
         }
+
+        inserted
     }
 
     pub fn recent(&self, limit: usize) -> Vec<Event> {
@@ -282,9 +294,10 @@ impl EventHistory {
 
     fn log_to_file(&self, event: Event, path: Option<&Path>) -> io::Result<()> {
         let _guard = self.lock_file()?;
-        self.push_inner(event.clone());
-        if let Some(path) = path {
-            append_event_to_file(path, &event)?;
+        if self.push_inner(event.clone()) {
+            if let Some(path) = path {
+                append_event_to_file(path, &event)?;
+            }
         }
         Ok(())
     }
@@ -325,6 +338,18 @@ impl EventHistory {
         }
         Ok(loaded)
     }
+}
+
+fn should_coalesce_event(previous: Option<&Event>, event: &Event) -> bool {
+    let Some(previous) = previous else {
+        return false;
+    };
+
+    if previous.kind != event.kind {
+        return false;
+    }
+
+    event.kind == EventKind::CommunicationLost || previous.message == event.message
 }
 
 fn append_event_to_file(path: &Path, event: &Event) -> io::Result<()> {
@@ -435,6 +460,38 @@ mod tests {
         assert!(history.delete(&second_id));
         assert!(!history.delete(&second_id));
         assert_eq!(history.recent(10), vec![first]);
+    }
+
+    #[test]
+    fn event_history_coalesces_consecutive_link_loss_events() {
+        let history = EventHistory::default();
+        history.push(test_event(
+            1,
+            EventKind::CommunicationLost,
+            "UPS snapshot failed: first",
+        ));
+        history.push(test_event(
+            2,
+            EventKind::CommunicationLost,
+            "UPS snapshot failed: second",
+        ));
+        history.push(test_event(
+            3,
+            EventKind::Online,
+            "UPS input power is online",
+        ));
+        history.push(test_event(
+            4,
+            EventKind::CommunicationLost,
+            "UPS snapshot failed: third",
+        ));
+
+        let events = history.recent(10);
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].kind, EventKind::CommunicationLost);
+        assert_eq!(events[0].message, "UPS snapshot failed: first");
+        assert_eq!(events[1].kind, EventKind::Online);
+        assert_eq!(events[2].kind, EventKind::CommunicationLost);
     }
 
     #[test]

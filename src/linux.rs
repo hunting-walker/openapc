@@ -75,6 +75,7 @@ const HID_USAGE_BATTERY_RUNTIME_TO_EMPTY: u32 = 0x0085_0068;
 const HID_USAGE_BATTERY_DISCHARGING: u32 = 0x0085_0045;
 const HID_USAGE_BATTERY_AC_PRESENT: u32 = 0x0085_00d0;
 const HID_USAGE_POWER_PERCENT_LOAD: u32 = 0x0084_0035;
+const PC_PATH_BATTERY_VOLTAGE: (u32, u32) = (0x0084_0012, 0x0084_0030);
 const PC_PATH_APC_DELAY_BEFORE_SHUTDOWN: (u32, u32) = (0xff86_0005, 0xff86_007d);
 const PC_PATH_APC_SHUTDOWN_AFTER_DELAY: (u32, u32) = (0xff86_0005, 0xff86_007c);
 const PC_PATH_OUTPUT_APC_DELAY_BEFORE_SHUTDOWN: (u32, u32) = (0x0084_001c, 0xff86_007d);
@@ -666,9 +667,19 @@ pub struct HiddevUsageLocation {
     application: u32,
     physical: u32,
     logical: u32,
+    logical_minimum: i32,
+    logical_maximum: i32,
+    physical_minimum: i32,
+    physical_maximum: i32,
     field_index: u32,
     usage_index: u32,
     usage_code: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HiddevValueRange {
+    pub minimum: i32,
+    pub maximum: i32,
 }
 
 impl HiddevUsageLocation {
@@ -694,6 +705,33 @@ impl HiddevUsageLocation {
 
     pub fn logical(&self) -> u32 {
         self.logical
+    }
+
+    pub fn logical_minimum(&self) -> i32 {
+        self.logical_minimum
+    }
+
+    pub fn logical_maximum(&self) -> i32 {
+        self.logical_maximum
+    }
+
+    pub fn physical_minimum(&self) -> i32 {
+        self.physical_minimum
+    }
+
+    pub fn physical_maximum(&self) -> i32 {
+        self.physical_maximum
+    }
+
+    pub fn value_range(&self) -> Option<HiddevValueRange> {
+        if self.logical_maximum > self.logical_minimum {
+            Some(HiddevValueRange {
+                minimum: self.logical_minimum,
+                maximum: self.logical_maximum,
+            })
+        } else {
+            None
+        }
     }
 
     pub fn field_index(&self) -> u32 {
@@ -796,12 +834,17 @@ impl HiddevStandardUpsDriver {
             battery_capacity_percent: self
                 .read_usage_lossy(HID_USAGE_BATTERY_REMAINING_CAPACITY)
                 .and_then(i32_to_percent),
+            battery_voltage_volts: self
+                .read_hid_path(PC_PATH_BATTERY_VOLTAGE.0, PC_PATH_BATTERY_VOLTAGE.1)
+                .ok()
+                .map(f64::from),
             runtime_remaining_secs: self
                 .read_usage_lossy(HID_USAGE_BATTERY_RUNTIME_TO_EMPTY)
                 .and_then(i32_to_u64),
             load_percent: self
                 .read_usage_lossy(HID_USAGE_POWER_PERCENT_LOAD)
                 .and_then(i32_to_percent),
+            energy_kwh: None,
             model: self.model.clone(),
             serial: self.serial.clone(),
             raw_status: Some(format!(
@@ -828,6 +871,15 @@ impl HiddevStandardUpsDriver {
     pub fn read_hid_path(&self, collection: u32, usage_code: u32) -> AppResult<i32> {
         let location = self.find_hid_path(collection, usage_code)?;
         self.read_location(location)
+    }
+
+    pub fn hid_path_range(
+        &self,
+        collection: u32,
+        usage_code: u32,
+    ) -> AppResult<Option<HiddevValueRange>> {
+        let location = self.find_hid_path(collection, usage_code)?;
+        Ok(location.value_range())
     }
 
     pub fn read_hid_location(&self, location: &HiddevUsageLocation) -> AppResult<i32> {
@@ -1225,6 +1277,10 @@ fn enumerate_hiddev_usages(fd: RawFd) -> AppResult<Vec<HiddevUsageLocation>> {
                             application: field.application,
                             physical: field.physical,
                             logical: field.logical,
+                            logical_minimum: field.logical_minimum,
+                            logical_maximum: field.logical_maximum,
+                            physical_minimum: field.physical_minimum,
+                            physical_maximum: field.physical_maximum,
                             field_index,
                             usage_index,
                             usage_code: usage.usage_code,

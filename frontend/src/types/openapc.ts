@@ -3,8 +3,10 @@ export type LineState = 'online' | 'on_battery' | 'unknown'
 export interface UpsSnapshot {
   line_state: LineState
   battery_capacity_percent: number | null
+  battery_voltage_volts: number | null
   runtime_remaining_secs: number | null
   load_percent: number | null
+  energy_kwh: number | null
   model: string | null
   serial: string | null
   raw_status: string | null
@@ -20,6 +22,10 @@ export interface HistoryPoint {
 
 export interface HistoryResponse {
   points: HistoryPoint[]
+}
+
+export interface EnergyResetResponse {
+  energy_kwh: number
 }
 
 export type EventSeverity = 'success' | 'warning' | 'error' | 'neutral'
@@ -67,6 +73,7 @@ export interface ConfigResponse {
     driver: string
     low_runtime_secs: number
     low_battery_percent: number
+    output_load_threshold_percent: number
     turn_off_on_shutdown: boolean
     turn_off_delay_secs: number
     mock_state_file: string | null
@@ -101,6 +108,9 @@ export interface GeneralConfigSettingResponse {
   description: string
   value_kind: string
   unit: string | null
+  minimum: number | null
+  maximum: number | null
+  step: number | null
   value: string
   decoded: string
   writable: boolean
@@ -128,6 +138,9 @@ export interface SettingResponse {
   value_kind: string
   unit: string | null
   allowed_values: string | null
+  minimum: number | null
+  maximum: number | null
+  step: number | null
   general_write: boolean
   available: boolean
   value: number | null

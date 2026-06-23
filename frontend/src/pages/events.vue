@@ -119,6 +119,7 @@ const eventReadItems = [{
               { label: 'Power state', value: 'power' },
               { label: 'Battery', value: 'battery' },
               { label: 'Runtime', value: 'runtime' },
+              { label: 'Output load', value: 'load' },
               { label: 'Shutdown', value: 'shutdown' },
               { label: 'Communication', value: 'communication' },
               { label: 'Info', value: 'info' }

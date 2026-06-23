@@ -55,6 +55,12 @@ pub struct PowerChuteValueInfo {
     pub labels: &'static [PowerChuteValueLabel],
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PowerChuteValueRange {
+    pub minimum: i32,
+    pub maximum: i32,
+}
+
 pub const HID_PATH_TEST: HidPath = HidPath::from_parts(0x84, 0x12, 0x84, 0x58);
 pub const HID_PATH_APC_SHUTDOWN_AFTER_DELAY: HidPath =
     HidPath::from_parts(0xff86, 0x05, 0xff86, 0x7c);
@@ -373,6 +379,57 @@ pub fn describe_allowed_values(entry: &PowerChuteUsage) -> Option<String> {
     )
 }
 
+pub fn is_transfer_voltage_usage(entry: &PowerChuteUsage) -> bool {
+    matches!(
+        entry.name,
+        "INPUT_HI_VOLTAGE_XFER" | "INPUT_LOW_VOLTAGE_XFER"
+    )
+}
+
+pub fn is_credible_range(entry: &PowerChuteUsage, minimum: i32, maximum: i32) -> bool {
+    if maximum <= minimum {
+        return false;
+    }
+
+    if !is_transfer_voltage_usage(entry) {
+        return true;
+    }
+
+    minimum > 0 && maximum <= 600 && maximum - minimum <= 150
+}
+
+pub fn transfer_voltage_fallback_range(
+    entry: &PowerChuteUsage,
+    nominal_voltage: Option<i32>,
+) -> Option<PowerChuteValueRange> {
+    let nominal_voltage = normalize_nominal_voltage(nominal_voltage?)?;
+    if !is_transfer_voltage_usage(entry) || nominal_voltage < 200 {
+        return None;
+    }
+
+    match entry.name {
+        "INPUT_HI_VOLTAGE_XFER" => Some(PowerChuteValueRange {
+            minimum: 256,
+            maximum: 278,
+        }),
+        "INPUT_LOW_VOLTAGE_XFER" => Some(PowerChuteValueRange {
+            minimum: 160,
+            maximum: 196,
+        }),
+        _ => None,
+    }
+}
+
+fn normalize_nominal_voltage(value: i32) -> Option<i32> {
+    if (80..=300).contains(&value) {
+        Some(value)
+    } else if (800..=3000).contains(&value) {
+        Some((value + 5) / 10)
+    } else {
+        None
+    }
+}
+
 pub fn parse_value(entry: &PowerChuteUsage, value: &str) -> Result<i32, String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -626,5 +683,37 @@ mod tests {
         let low_transfer = find_usage_by_name("low-transfer").unwrap();
         assert_eq!(parse_value(low_transfer, "180V").unwrap(), 180);
         assert!(parse_value(low_transfer, "bad").is_err());
+    }
+
+    #[test]
+    fn provides_powerchute_13_transfer_voltage_fallback_ranges() {
+        let high_transfer = find_usage_by_name("high-transfer").unwrap();
+        assert_eq!(
+            transfer_voltage_fallback_range(high_transfer, Some(230)).unwrap(),
+            PowerChuteValueRange {
+                minimum: 256,
+                maximum: 278
+            }
+        );
+        assert_eq!(
+            transfer_voltage_fallback_range(high_transfer, Some(2300)).unwrap(),
+            PowerChuteValueRange {
+                minimum: 256,
+                maximum: 278
+            }
+        );
+
+        let low_transfer = find_usage_by_name("low-transfer").unwrap();
+        assert_eq!(
+            transfer_voltage_fallback_range(low_transfer, Some(230)).unwrap(),
+            PowerChuteValueRange {
+                minimum: 160,
+                maximum: 196
+            }
+        );
+        assert!(transfer_voltage_fallback_range(low_transfer, Some(120)).is_none());
+        assert!(transfer_voltage_fallback_range(low_transfer, Some(1200)).is_none());
+        assert!(!is_credible_range(low_transfer, 0, 65535));
+        assert!(is_credible_range(low_transfer, 160, 196));
     }
 }

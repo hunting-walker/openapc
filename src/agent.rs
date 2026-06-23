@@ -31,6 +31,7 @@ pub struct SharedAgentState {
     config: Arc<RwLock<AgentConfig>>,
     latest_snapshot: Arc<RwLock<Option<LatestSnapshot>>>,
     history: Arc<RwLock<Vec<HistorySnapshot>>>,
+    energy: Arc<RwLock<EnergyAccumulator>>,
     event_history: EventHistory,
 }
 
@@ -40,6 +41,7 @@ impl SharedAgentState {
             config: Arc::new(RwLock::new(config)),
             latest_snapshot: Arc::new(RwLock::new(None)),
             history: Arc::new(RwLock::new(Vec::new())),
+            energy: Arc::new(RwLock::new(EnergyAccumulator::default())),
             event_history: EventHistory::default(),
         }
     }
@@ -64,6 +66,11 @@ impl SharedAgentState {
 
     pub fn set_snapshot(&self, driver_name: &str, snapshot: &UpsSnapshot) {
         let timestamp = now_secs();
+        let mut snapshot = snapshot.clone();
+        if let Ok(mut energy) = self.energy.write() {
+            energy.apply(&mut snapshot, timestamp);
+        }
+
         let latest = LatestSnapshot {
             driver_name: driver_name.to_string(),
             timestamp_secs: timestamp,
@@ -91,6 +98,37 @@ impl SharedAgentState {
         }
     }
 
+    pub fn set_communication_lost(&self, driver_name: &str, message: &str) {
+        let mut snapshot = self
+            .latest_snapshot()
+            .map(|latest| latest.snapshot)
+            .unwrap_or_default();
+        snapshot.line_state = LineState::Unknown;
+        snapshot.battery_capacity_percent = None;
+        snapshot.battery_voltage_volts = None;
+        snapshot.runtime_remaining_secs = None;
+        snapshot.load_percent = None;
+        snapshot.energy_kwh = None;
+        snapshot.raw_status = Some(message.to_string());
+        self.set_snapshot(driver_name, &snapshot);
+    }
+
+    pub fn reset_energy(&self) -> f64 {
+        if let Ok(mut energy) = self.energy.write() {
+            energy.reset(now_secs());
+        }
+        if let Ok(mut guard) = self.latest_snapshot.write() {
+            if let Some(latest) = guard.as_mut() {
+                if latest.snapshot.line_state == LineState::Unknown {
+                    latest.snapshot.energy_kwh = None;
+                } else {
+                    latest.snapshot.energy_kwh = Some(0.0);
+                }
+            }
+        }
+        0.0
+    }
+
     pub fn latest_snapshot(&self) -> Option<LatestSnapshot> {
         self.latest_snapshot
             .read()
@@ -109,6 +147,88 @@ impl SharedAgentState {
     pub fn event_history(&self) -> EventHistory {
         self.event_history.clone()
     }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct EnergyAccumulator {
+    total_kwh: f64,
+    last_timestamp_secs: Option<u64>,
+    last_native_energy_kwh: Option<f64>,
+}
+
+impl EnergyAccumulator {
+    fn apply(&mut self, snapshot: &mut UpsSnapshot, timestamp_secs: u64) {
+        let native_energy_kwh = finite_non_negative(snapshot.energy_kwh);
+        if snapshot.line_state == LineState::Unknown {
+            self.last_timestamp_secs = None;
+            self.last_native_energy_kwh = native_energy_kwh;
+            snapshot.energy_kwh = None;
+            return;
+        }
+
+        if let Some(previous_timestamp) = self.last_timestamp_secs {
+            let elapsed_secs = timestamp_secs.saturating_sub(previous_timestamp);
+            if elapsed_secs > 0 {
+                if let Some(current) = native_energy_kwh {
+                    if let Some(previous) = self.last_native_energy_kwh {
+                        if current >= previous {
+                            self.total_kwh += current - previous;
+                        }
+                    }
+                } else if let Some(watts) = estimated_output_watts(snapshot) {
+                    self.total_kwh += watts * elapsed_secs as f64 / 3_600_000.0;
+                }
+            }
+        }
+
+        self.last_timestamp_secs = Some(timestamp_secs);
+        self.last_native_energy_kwh = native_energy_kwh;
+        snapshot.energy_kwh = Some(self.total_kwh);
+    }
+
+    fn reset(&mut self, timestamp_secs: u64) {
+        self.total_kwh = 0.0;
+        self.last_timestamp_secs = Some(timestamp_secs);
+    }
+}
+
+fn finite_non_negative(value: Option<f64>) -> Option<f64> {
+    value.filter(|value| value.is_finite() && *value >= 0.0)
+}
+
+fn estimated_output_watts(snapshot: &UpsSnapshot) -> Option<f64> {
+    let load_percent = snapshot.load_percent?;
+    let max_watts = snapshot
+        .model
+        .as_deref()
+        .and_then(estimated_max_watts_from_model)
+        .unwrap_or(700.0);
+    Some(max_watts * f64::from(load_percent) / 100.0)
+}
+
+fn estimated_max_watts_from_model(model: &str) -> Option<f64> {
+    let rating = first_model_rating(model)?;
+    Some(rating * 0.7)
+}
+
+fn first_model_rating(model: &str) -> Option<f64> {
+    let mut current = String::new();
+    for ch in model.chars().chain(std::iter::once(' ')) {
+        if ch.is_ascii_digit() {
+            current.push(ch);
+            continue;
+        }
+
+        if !current.is_empty() {
+            if let Ok(value) = current.parse::<u16>() {
+                if (250..=5000).contains(&value) {
+                    return Some(f64::from(value));
+                }
+            }
+            current.clear();
+        }
+    }
+    None
 }
 
 fn now_secs() -> u64 {
@@ -470,6 +590,7 @@ fn run_agent_with_state<D: UpsDriver>(
 ) -> AppResult<()> {
     let mut shutdown_state = ShutdownState::Idle;
     let mut previous: Option<UpsSnapshot> = None;
+    let mut previous_line_state: Option<LineState> = None;
 
     logger.log(&Event::new(
         EventKind::Info,
@@ -490,10 +611,18 @@ fn run_agent_with_state<D: UpsDriver>(
         let snapshot = match driver.snapshot() {
             Ok(snapshot) => snapshot,
             Err(err) => {
-                logger.log(&Event::new(
-                    EventKind::CommunicationLost,
-                    format!("UPS snapshot failed: {err}"),
-                ))?;
+                let message = format!("UPS snapshot failed: {err}");
+                if let Some(shared_state) = &shared_state {
+                    shared_state.set_communication_lost(driver.name(), &message);
+                }
+                emit_line_state_event(
+                    &logger,
+                    &notifier,
+                    &current_notify_target,
+                    &mut previous_line_state,
+                    LineState::Unknown,
+                    message,
+                )?;
                 if once {
                     return Err(err);
                 }
@@ -512,6 +641,7 @@ fn run_agent_with_state<D: UpsDriver>(
             &notifier,
             &current_notify_target,
             previous.as_ref(),
+            &mut previous_line_state,
             &snapshot,
         )?;
 
@@ -600,29 +730,17 @@ fn emit_state_events(
     notifier: &Notifier,
     notify_target: &NotifyTarget,
     previous: Option<&UpsSnapshot>,
+    previous_line_state: &mut Option<LineState>,
     current: &UpsSnapshot,
 ) -> AppResult<()> {
-    let changed = previous
-        .map(|snapshot| snapshot.line_state != current.line_state)
-        .unwrap_or(true);
-
-    if changed {
-        match current.line_state {
-            LineState::Online => {
-                let event = Event::new(EventKind::Online, "UPS input power is online");
-                logger.log(&event)?;
-            }
-            LineState::OnBattery => {
-                let event = Event::new(EventKind::OnBattery, "UPS is running on battery");
-                logger.log(&event)?;
-                let _ = notifier.notify(notify_target, "OpenAPC", &event.message);
-            }
-            LineState::Unknown => {
-                let event = Event::new(EventKind::CommunicationLost, "UPS line state is unknown");
-                logger.log(&event)?;
-            }
-        }
-    }
+    emit_line_state_event(
+        logger,
+        notifier,
+        notify_target,
+        previous_line_state,
+        current.line_state,
+        "UPS line state is unknown",
+    )?;
 
     if crossed_percent_threshold(
         previous.and_then(|snapshot| snapshot.battery_capacity_percent),
@@ -652,6 +770,56 @@ fn emit_state_events(
         ))?;
     }
 
+    if crossed_upper_percent_threshold(
+        previous.and_then(|snapshot| snapshot.load_percent),
+        current.load_percent,
+        config.output_load_threshold_percent,
+    ) {
+        logger.log(&Event::new(
+            EventKind::OutputLoadHigh,
+            format!(
+                "UPS output load is {}%; event threshold is >{}%",
+                current.load_percent.unwrap_or(0),
+                config.output_load_threshold_percent
+            ),
+        ))?;
+    }
+
+    Ok(())
+}
+
+fn emit_line_state_event(
+    logger: &EventLogger,
+    notifier: &Notifier,
+    notify_target: &NotifyTarget,
+    previous_line_state: &mut Option<LineState>,
+    current_line_state: LineState,
+    unknown_message: impl Into<String>,
+) -> AppResult<()> {
+    if previous_line_state
+        .map(|line_state| line_state == current_line_state)
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
+
+    *previous_line_state = Some(current_line_state);
+    match current_line_state {
+        LineState::Online => {
+            let event = Event::new(EventKind::Online, "UPS input power is online");
+            logger.log(&event)?;
+        }
+        LineState::OnBattery => {
+            let event = Event::new(EventKind::OnBattery, "UPS is running on battery");
+            logger.log(&event)?;
+            let _ = notifier.notify(notify_target, "OpenAPC", &event.message);
+        }
+        LineState::Unknown => {
+            let event = Event::new(EventKind::CommunicationLost, unknown_message);
+            logger.log(&event)?;
+        }
+    }
+
     Ok(())
 }
 
@@ -673,6 +841,20 @@ fn crossed_runtime_threshold(previous: Option<u64>, current: Option<u64>, thresh
         return false;
     }
     previous.map(|value| value > threshold).unwrap_or(true)
+}
+
+fn crossed_upper_percent_threshold(
+    previous: Option<u8>,
+    current: Option<u8>,
+    threshold: u8,
+) -> bool {
+    let Some(current) = current else {
+        return false;
+    };
+    if current <= threshold {
+        return false;
+    }
+    previous.map(|value| value <= threshold).unwrap_or(true)
 }
 
 fn should_shutdown(config: &AgentConfig, snapshot: &UpsSnapshot) -> bool {
@@ -854,6 +1036,173 @@ mod tests {
         assert!(crossed_runtime_threshold(Some(180), Some(60), 120));
         assert!(!crossed_runtime_threshold(Some(60), Some(30), 120));
         assert!(!crossed_runtime_threshold(Some(180), Some(240), 120));
+    }
+
+    #[test]
+    fn upper_percent_threshold_fires_only_when_crossed_or_initially_high() {
+        assert!(crossed_upper_percent_threshold(None, Some(101), 100));
+        assert!(crossed_upper_percent_threshold(Some(100), Some(101), 100));
+        assert!(!crossed_upper_percent_threshold(Some(101), Some(101), 100));
+        assert!(!crossed_upper_percent_threshold(Some(99), Some(100), 100));
+        assert!(!crossed_upper_percent_threshold(Some(95), Some(99), 100));
+    }
+
+    #[test]
+    fn shared_state_marks_latest_snapshot_unknown_when_communication_is_lost() {
+        let shared_state = SharedAgentState::new(AgentConfig::default());
+        shared_state.set_snapshot(
+            "mock",
+            &UpsSnapshot {
+                line_state: LineState::Online,
+                battery_capacity_percent: Some(90),
+                battery_voltage_volts: Some(27.2),
+                runtime_remaining_secs: Some(1200),
+                load_percent: Some(25),
+                energy_kwh: Some(0.1),
+                model: Some("Back-UPS".to_string()),
+                serial: Some("123".to_string()),
+                raw_status: Some("ac_present=1".to_string()),
+            },
+        );
+
+        shared_state.set_communication_lost("mock", "UPS snapshot failed: disconnected");
+
+        let latest = shared_state.latest_snapshot().expect("latest snapshot");
+        assert_eq!(latest.snapshot.line_state, LineState::Unknown);
+        assert_eq!(latest.snapshot.battery_capacity_percent, None);
+        assert_eq!(latest.snapshot.battery_voltage_volts, None);
+        assert_eq!(latest.snapshot.runtime_remaining_secs, None);
+        assert_eq!(latest.snapshot.load_percent, None);
+        assert_eq!(latest.snapshot.energy_kwh, None);
+        assert_eq!(latest.snapshot.model.as_deref(), Some("Back-UPS"));
+        assert_eq!(
+            latest.snapshot.raw_status.as_deref(),
+            Some("UPS snapshot failed: disconnected")
+        );
+    }
+
+    #[test]
+    fn energy_accumulator_estimates_from_load_when_native_energy_is_missing() {
+        let mut accumulator = EnergyAccumulator::default();
+        let mut first = UpsSnapshot {
+            load_percent: Some(50),
+            model: Some("Smart-UPS 1000".to_string()),
+            ..UpsSnapshot::default()
+        };
+        accumulator.apply(&mut first, 100);
+        assert_eq!(first.energy_kwh, Some(0.0));
+
+        let mut second = UpsSnapshot {
+            load_percent: Some(50),
+            model: Some("Smart-UPS 1000".to_string()),
+            ..UpsSnapshot::default()
+        };
+        accumulator.apply(&mut second, 3700);
+
+        assert!(matches!(second.energy_kwh, Some(value) if (value - 0.35).abs() < 0.0001));
+    }
+
+    #[test]
+    fn energy_accumulator_uses_native_energy_deltas_when_available() {
+        let mut accumulator = EnergyAccumulator::default();
+        let mut first = UpsSnapshot {
+            energy_kwh: Some(12.0),
+            load_percent: Some(50),
+            model: Some("Smart-UPS 1000".to_string()),
+            ..UpsSnapshot::default()
+        };
+        accumulator.apply(&mut first, 100);
+        assert_eq!(first.energy_kwh, Some(0.0));
+
+        let mut second = UpsSnapshot {
+            energy_kwh: Some(12.2),
+            load_percent: Some(50),
+            model: Some("Smart-UPS 1000".to_string()),
+            ..UpsSnapshot::default()
+        };
+        accumulator.apply(&mut second, 3700);
+
+        assert!(matches!(second.energy_kwh, Some(value) if (value - 0.2).abs() < 0.0001));
+    }
+
+    #[test]
+    fn reset_energy_clears_latest_display_counter() {
+        let shared_state = SharedAgentState::new(AgentConfig::default());
+        let snapshot = UpsSnapshot {
+            load_percent: Some(50),
+            model: Some("Smart-UPS 1000".to_string()),
+            ..UpsSnapshot::default()
+        };
+        shared_state.set_snapshot("mock", &snapshot);
+
+        assert_eq!(shared_state.reset_energy(), 0.0);
+        let latest = shared_state.latest_snapshot().expect("latest snapshot");
+        assert_eq!(latest.snapshot.energy_kwh, Some(0.0));
+    }
+
+    #[test]
+    fn communication_lost_event_fires_only_on_line_state_transition() {
+        let history = EventHistory::default();
+        let logger = EventLogger::new(None).with_history(history.clone());
+        let notifier = Notifier::disabled();
+        let target = NotifyTarget::Users(Vec::new());
+        let mut previous_line_state = None;
+
+        emit_line_state_event(
+            &logger,
+            &notifier,
+            &target,
+            &mut previous_line_state,
+            LineState::Unknown,
+            "UPS snapshot failed: disconnected",
+        )
+        .expect("first lost event");
+        emit_line_state_event(
+            &logger,
+            &notifier,
+            &target,
+            &mut previous_line_state,
+            LineState::Unknown,
+            "UPS snapshot failed: still disconnected",
+        )
+        .expect("duplicate lost event");
+
+        let events = history.recent(10);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, EventKind::CommunicationLost);
+        assert!(events[0].message.contains("disconnected"));
+    }
+
+    #[test]
+    fn online_event_fires_once_when_communication_recovers() {
+        let history = EventHistory::default();
+        let logger = EventLogger::new(None).with_history(history.clone());
+        let notifier = Notifier::disabled();
+        let target = NotifyTarget::Users(Vec::new());
+        let mut previous_line_state = Some(LineState::Unknown);
+
+        emit_line_state_event(
+            &logger,
+            &notifier,
+            &target,
+            &mut previous_line_state,
+            LineState::Online,
+            "UPS snapshot failed",
+        )
+        .expect("online event");
+        emit_line_state_event(
+            &logger,
+            &notifier,
+            &target,
+            &mut previous_line_state,
+            LineState::Online,
+            "UPS snapshot failed",
+        )
+        .expect("duplicate online event");
+
+        let events = history.recent(10);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, EventKind::Online);
     }
 
     #[test]

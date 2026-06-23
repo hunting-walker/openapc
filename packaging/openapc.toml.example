@@ -7,6 +7,9 @@ driver = "usb"
 # Shutdown trigger thresholds.
 low_runtime_secs = 300
 low_battery_percent = 15
+# OpenAPC records an output-load event when the current UPS load exceeds this
+# threshold. This does not control shutdown or UPS output power.
+output_load_threshold_percent = 100
 
 # Optional. After host shutdown is queued, request UPS output shutdown after
 # this delay. Set this longer than shutdown.grace_secs and long enough for

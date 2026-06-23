@@ -659,7 +659,9 @@ pub const FQUN_MODEL_NAME: &str = "2:4.9.44";
 pub const FQUN_SERIAL_NUMBER: &str = "2:4.9.40";
 pub const FQUN_RUNTIME_REMAINING: &str = "2:4.5.9F";
 pub const FQUN_BATTERY_CAPACITY: &str = "2:4.5.20";
+pub const FQUN_BATTERY_VOLTAGE: &str = "2:4.5.18";
 pub const FQUN_OUTPUT_LOAD_PERCENT: &str = "2:4.7.28";
+pub const FQUN_ENERGY_USAGE: &str = "2:4.7.4B";
 pub const FQUN_UPS_STATUS: &str = "2:4.A";
 
 #[derive(Debug, Clone, PartialEq, Eq)]

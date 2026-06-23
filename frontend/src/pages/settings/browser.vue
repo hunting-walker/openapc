@@ -20,6 +20,8 @@ const {
   settingDrafts,
   canWriteSetting,
   settingOptions,
+  settingInputAttrs,
+  settingRangeLabel,
   settingLabel,
   settingDescription,
   settingValue,
@@ -184,9 +186,13 @@ const columns: TableColumn<SettingResponse>[] = [{
               <UInput
                 v-else
                 v-model="settingDrafts[row.original.name]"
+                v-bind="settingInputAttrs(row.original)"
                 class="min-w-0 flex-1"
                 :disabled="!canWriteSetting(row.original)"
               />
+              <UBadge v-if="settingRangeLabel(row.original)" color="neutral" variant="subtle">
+                {{ settingRangeLabel(row.original) }}
+              </UBadge>
               <UButton
                 icon="i-lucide-save"
                 color="neutral"

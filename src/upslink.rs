@@ -16,6 +16,7 @@ const SERIAL_COMMAND: &str = "n";
 const STATUS_COMMAND: &str = "Q";
 const RUNTIME_REMAINING_COMMAND: &str = "j";
 const BATTERY_CAPACITY_COMMAND: &str = "f";
+const BATTERY_VOLTAGE_COMMAND: &str = "B";
 const OUTPUT_LOAD_COMMAND: &str = "P";
 
 #[derive(Debug)]
@@ -124,6 +125,10 @@ impl<T: Read + Write> UpsDriver for UpsLinkDriver<T> {
                 .query_optional(BATTERY_CAPACITY_COMMAND)
                 .as_deref()
                 .and_then(parse_percent),
+            battery_voltage_volts: self
+                .query_optional(BATTERY_VOLTAGE_COMMAND)
+                .as_deref()
+                .and_then(parse_float),
             runtime_remaining_secs: self
                 .query_optional(RUNTIME_REMAINING_COMMAND)
                 .as_deref()
@@ -132,6 +137,7 @@ impl<T: Read + Write> UpsDriver for UpsLinkDriver<T> {
                 .query_optional(OUTPUT_LOAD_COMMAND)
                 .as_deref()
                 .and_then(parse_percent),
+            energy_kwh: None,
             model: self.query_optional(MODEL_COMMAND),
             serial: self.query_optional(SERIAL_COMMAND),
             raw_status: Some(format!(
@@ -190,6 +196,11 @@ fn parse_percent(value: &str) -> Option<u8> {
         return None;
     }
     Some(value.round().clamp(0.0, 100.0) as u8)
+}
+
+fn parse_float(value: &str) -> Option<f64> {
+    let parsed = value.trim().parse::<f64>().ok()?;
+    parsed.is_finite().then_some(parsed)
 }
 
 fn parse_runtime_secs(value: &str) -> Option<u64> {
@@ -291,6 +302,7 @@ mod tests {
             ("Y", "SM\r\n"),
             ("Q", "08\r\n"),
             ("f", "075.0\r\n"),
+            ("B", "027.4\r\n"),
             ("j", "0010\r\n"),
             ("P", "042.0\r\n"),
             ("\x01", "Smart-UPS 1500\r\n"),
@@ -302,6 +314,7 @@ mod tests {
 
         assert_eq!(snapshot.line_state, LineState::Online);
         assert_eq!(snapshot.battery_capacity_percent, Some(75));
+        assert_eq!(snapshot.battery_voltage_volts, Some(27.4));
         assert_eq!(snapshot.runtime_remaining_secs, Some(600));
         assert_eq!(snapshot.load_percent, Some(42));
         assert_eq!(snapshot.model.as_deref(), Some("Smart-UPS 1500"));

@@ -16,6 +16,9 @@ const {
   canWriteGeneralConfig,
   canWriteSetting,
   settingOptions,
+  settingInputAttrs,
+  generalConfigInputAttrs,
+  settingRangeLabel,
   settingLabel,
   settingDescription,
   settingValue,
@@ -86,7 +89,7 @@ function browseDomain(domain: string) {
 
     <UPageCard
       title="OpenAPC"
-      description="Agent thresholds and timing that are applied by the running service."
+      description="Agent event thresholds and timing that are applied by the running service."
       variant="naked"
       class="mb-4"
     />
@@ -113,7 +116,7 @@ function browseDomain(domain: string) {
           <UInput
             v-else
             v-model="generalConfigDrafts[setting.name]"
-            type="number"
+            v-bind="generalConfigInputAttrs(setting)"
             class="w-36"
             :disabled="!canWriteGeneralConfig(setting)"
           />
@@ -175,9 +178,13 @@ function browseDomain(domain: string) {
           <UInput
             v-else
             v-model="settingDrafts[setting.name]"
+            v-bind="settingInputAttrs(setting)"
             class="w-40"
             :disabled="!canWriteSetting(setting)"
           />
+          <UBadge v-if="settingRangeLabel(setting)" color="neutral" variant="subtle">
+            {{ settingRangeLabel(setting) }}
+          </UBadge>
           <UBadge :color="settingAvailabilityColor(setting)" variant="soft">
             {{ settingValue(setting) }}
           </UBadge>

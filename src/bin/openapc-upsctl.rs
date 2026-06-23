@@ -95,7 +95,7 @@ fn run() -> AppResult<()> {
                     .map(|value| value.to_string())
                     .unwrap_or_else(|err| format!("error:{err}"));
                 println!(
-                    "path={} usage=0x{:08x} name={} report_type={} report_id={} report_fields={} application=0x{:08x} physical=0x{:08x} logical=0x{:08x} field_index={} usage_index={} value={}",
+                    "path={} usage=0x{:08x} name={} report_type={} report_id={} report_fields={} application=0x{:08x} physical=0x{:08x} logical=0x{:08x} logical_min={} logical_max={} physical_min={} physical_max={} field_index={} usage_index={} value={}",
                     display_hid_path(usage),
                     usage.usage_code(),
                     powerchute_usage_name(usage).unwrap_or("-"),
@@ -105,6 +105,10 @@ fn run() -> AppResult<()> {
                     usage.application(),
                     usage.physical(),
                     usage.logical(),
+                    usage.logical_minimum(),
+                    usage.logical_maximum(),
+                    usage.physical_minimum(),
+                    usage.physical_maximum(),
                     usage.field_index(),
                     usage.usage_index(),
                     value
@@ -137,11 +141,15 @@ fn run() -> AppResult<()> {
                 let coverage = powerchute::usage_coverage(setting);
                 let value_info = powerchute::value_info(setting);
                 let unit = value_info.unit.unwrap_or("-");
+                let range = setting_range(&driver, setting);
                 let values =
-                    powerchute::describe_allowed_values(setting).unwrap_or_else(|| "-".to_string());
+                    setting_allowed_values(setting, range).unwrap_or_else(|| "-".to_string());
+                let range_label = range
+                    .map(|range| format!("{}..{}", range.minimum, range.maximum))
+                    .unwrap_or_else(|| "-".to_string());
                 match read_target(&driver, target) {
                     Ok(value) => println!(
-                        "name={} target={} domain={} access={} risk={} openapc={} value_kind={} unit={} values={} available=true value={value} decoded={}",
+                        "name={} target={} domain={} access={} risk={} openapc={} value_kind={} unit={} range={} values={} available=true value={value} decoded={}",
                         setting.name,
                         target_name(target),
                         coverage.domain,
@@ -150,11 +158,12 @@ fn run() -> AppResult<()> {
                         coverage.openapc,
                         value_info.kind,
                         unit,
+                        range_label,
                         values,
                         powerchute::describe_value(setting, value)
                     ),
                     Err(err) => println!(
-                        "name={} target={} domain={} access={} risk={} openapc={} value_kind={} unit={} values={} available=false error={err}",
+                        "name={} target={} domain={} access={} risk={} openapc={} value_kind={} unit={} range={} values={} available=false error={err}",
                         setting.name,
                         target_name(target),
                         coverage.domain,
@@ -163,6 +172,7 @@ fn run() -> AppResult<()> {
                         coverage.openapc,
                         value_info.kind,
                         unit,
+                        range_label,
                         values
                     ),
                 }
@@ -632,6 +642,36 @@ fn powerchute_usage_target(entry: &powerchute::PowerChuteUsage) -> HidTarget {
         collection: entry.path.collection,
         usage_code: entry.path.usage_code,
     }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy)]
+struct SettingRange {
+    minimum: i32,
+    maximum: i32,
+}
+
+#[cfg(target_os = "linux")]
+fn setting_range(
+    driver: &openapc::linux::HiddevStandardUpsDriver,
+    setting: &powerchute::PowerChuteUsage,
+) -> Option<SettingRange> {
+    driver
+        .hid_path_range(setting.path.collection, setting.path.usage_code)
+        .ok()
+        .flatten()
+        .map(|range| SettingRange {
+            minimum: range.minimum,
+            maximum: range.maximum,
+        })
+}
+
+#[cfg(target_os = "linux")]
+fn setting_allowed_values(
+    setting: &powerchute::PowerChuteUsage,
+    _range: Option<SettingRange>,
+) -> Option<String> {
+    powerchute::describe_allowed_values(setting)
 }
 
 #[cfg(target_os = "linux")]

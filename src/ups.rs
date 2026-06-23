@@ -9,8 +9,8 @@ use serde::Serialize;
 use crate::microlink::{
     descriptor_bpi_value, descriptor_string_value, descriptor_unsigned_value,
     parse_device_descriptor_usages, Blob, DeviceTranslator, MicroLinkBlobReader,
-    FQUN_BATTERY_CAPACITY, FQUN_MODEL_NAME, FQUN_OUTPUT_LOAD_PERCENT, FQUN_RUNTIME_REMAINING,
-    FQUN_SERIAL_NUMBER, FQUN_UPS_STATUS, NAK,
+    FQUN_BATTERY_CAPACITY, FQUN_BATTERY_VOLTAGE, FQUN_ENERGY_USAGE, FQUN_MODEL_NAME,
+    FQUN_OUTPUT_LOAD_PERCENT, FQUN_RUNTIME_REMAINING, FQUN_SERIAL_NUMBER, FQUN_UPS_STATUS, NAK,
 };
 use crate::{app_error, AppResult};
 
@@ -43,12 +43,14 @@ impl LineState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct UpsSnapshot {
     pub line_state: LineState,
     pub battery_capacity_percent: Option<u8>,
+    pub battery_voltage_volts: Option<f64>,
     pub runtime_remaining_secs: Option<u64>,
     pub load_percent: Option<u8>,
+    pub energy_kwh: Option<f64>,
     pub model: Option<String>,
     pub serial: Option<String>,
     pub raw_status: Option<String>,
@@ -59,8 +61,10 @@ impl Default for UpsSnapshot {
         Self {
             line_state: LineState::Online,
             battery_capacity_percent: Some(100),
+            battery_voltage_volts: None,
             runtime_remaining_secs: None,
             load_percent: None,
+            energy_kwh: None,
             model: None,
             serial: None,
             raw_status: None,
@@ -205,9 +209,12 @@ pub fn snapshot_from_microlink_blob(blob: &Blob) -> UpsSnapshot {
             .unwrap_or(LineState::Unknown),
         battery_capacity_percent: descriptor_bpi_value(blob, &usages, FQUN_BATTERY_CAPACITY, 9)
             .and_then(percent_from_float),
+        battery_voltage_volts: descriptor_decimal_value(blob, &usages, FQUN_BATTERY_VOLTAGE, 2),
         runtime_remaining_secs: descriptor_unsigned_value(blob, &usages, FQUN_RUNTIME_REMAINING),
         load_percent: descriptor_bpi_value(blob, &usages, FQUN_OUTPUT_LOAD_PERCENT, 8)
             .and_then(percent_from_float),
+        energy_kwh: descriptor_unsigned_value(blob, &usages, FQUN_ENERGY_USAGE)
+            .map(|value| value as f64 / 1000.0),
         model: descriptor_string_value(blob, &usages, FQUN_MODEL_NAME),
         serial: descriptor_string_value(blob, &usages, FQUN_SERIAL_NUMBER),
         raw_status: Some(microlink_raw_status(row0, usages.len(), status_value)),
@@ -231,6 +238,17 @@ fn percent_from_float(value: f64) -> Option<u8> {
         return None;
     }
     Some(value.round().clamp(0.0, 100.0) as u8)
+}
+
+fn descriptor_decimal_value(
+    blob: &Blob,
+    usages: &[crate::microlink::DescriptorUsage],
+    fqun: &str,
+    decimal_places: u32,
+) -> Option<f64> {
+    let raw = descriptor_unsigned_value(blob, usages, fqun)?;
+    let divisor = 10u64.checked_pow(decimal_places)?;
+    Some(raw as f64 / divisor as f64)
 }
 
 fn microlink_raw_status(
@@ -285,10 +303,16 @@ pub fn parse_snapshot(contents: &str) -> AppResult<UpsSnapshot> {
             "battery_capacity_percent" | "battery_percent" | "capacity" => {
                 snapshot.battery_capacity_percent = Some(parse_percent(value)?)
             }
+            "battery_voltage_volts" | "battery_voltage" | "voltage" => {
+                snapshot.battery_voltage_volts = Some(parse_non_negative_float(value)?)
+            }
             "runtime_remaining_secs" | "runtime_secs" | "runtime" => {
                 snapshot.runtime_remaining_secs = Some(value.parse::<u64>()?)
             }
             "load_percent" | "load" => snapshot.load_percent = Some(parse_percent(value)?),
+            "energy_kwh" | "energy_usage_kwh" | "energy" => {
+                snapshot.energy_kwh = Some(parse_non_negative_float(value)?)
+            }
             "model" => snapshot.model = non_empty_string(value),
             "serial" | "serial_number" => snapshot.serial = non_empty_string(value),
             "raw_status" | "status" => snapshot.raw_status = non_empty_string(value),
@@ -315,6 +339,14 @@ fn parse_percent(value: &str) -> AppResult<u8> {
     Ok(parsed)
 }
 
+fn parse_non_negative_float(value: &str) -> AppResult<f64> {
+    let parsed = value.parse::<f64>()?;
+    if !parsed.is_finite() || parsed < 0.0 {
+        return Err(app_error("value must be a non-negative finite number"));
+    }
+    Ok(parsed)
+}
+
 fn parse_bool(value: &str) -> AppResult<bool> {
     match value.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Ok(true),
@@ -333,8 +365,10 @@ mod tests {
             r#"
             line_state = on_battery
             battery_capacity_percent = 12
+            battery_voltage = 27.4
             runtime_remaining_secs = 90
             load_percent = 40
+            energy_kwh = 0.17
             model = Back-UPS
             "#,
         )
@@ -342,8 +376,10 @@ mod tests {
 
         assert_eq!(snapshot.line_state, LineState::OnBattery);
         assert_eq!(snapshot.battery_capacity_percent, Some(12));
+        assert_eq!(snapshot.battery_voltage_volts, Some(27.4));
         assert_eq!(snapshot.runtime_remaining_secs, Some(90));
         assert_eq!(snapshot.load_percent, Some(40));
+        assert_eq!(snapshot.energy_kwh, Some(0.17));
         assert_eq!(snapshot.model, Some("Back-UPS".to_string()));
     }
 

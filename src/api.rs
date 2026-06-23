@@ -105,6 +105,7 @@ fn api_router(state: Arc<ApiState>) -> Router {
         )
         .route("/api/v1/ups/snapshot", get(snapshot))
         .route("/api/v1/ups/history", get(history))
+        .route("/api/v1/ups/energy-resets", post(create_energy_reset))
         .route("/api/v1/powerchute/settings", get(list_settings))
         .route(
             "/api/v1/powerchute/settings/{name}",
@@ -396,6 +397,15 @@ async fn history(State(state): State<Arc<ApiState>>) -> Json<HistoryResponse> {
     })
 }
 
+async fn create_energy_reset(
+    State(state): State<Arc<ApiState>>,
+) -> Result<Json<EnergyResetResponse>, ApiError> {
+    require_api_writes(&state.config())?;
+    Ok(Json(EnergyResetResponse {
+        energy_kwh: state.shared_state.reset_energy(),
+    }))
+}
+
 async fn list_settings(
     State(state): State<Arc<ApiState>>,
 ) -> Result<Json<SettingsListResponse>, ApiError> {
@@ -459,6 +469,17 @@ async fn write_setting(
     let parsed_value = powerchute::parse_value(setting, &body.value)
         .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err))?;
     let driver = open_powerchute_driver(&state.config()).map_err(ApiError::from_app_error)?;
+    if let Some(range) = setting_range(&driver, setting).map_err(ApiError::from_app_error)? {
+        if parsed_value < range.minimum || parsed_value > range.maximum {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "{} must be between {} and {}",
+                    setting.name, range.minimum, range.maximum
+                ),
+            ));
+        }
+    }
     write_powerchute_setting(&driver, setting, parsed_value).map_err(ApiError::from_app_error)?;
     let current = read_powerchute_setting(&driver, setting).map_err(ApiError::from_app_error)?;
 
@@ -600,6 +621,8 @@ fn setting_response(
 ) -> SettingResponse {
     let coverage = powerchute::usage_coverage(setting);
     let value_info = powerchute::value_info(setting);
+    let range = setting_range(driver, setting).ok().flatten();
+    let allowed_values = setting_allowed_values(setting, range);
     match read_powerchute_setting(driver, setting) {
         Ok(value) => SettingResponse {
             name: setting.name.to_string(),
@@ -610,7 +633,10 @@ fn setting_response(
             openapc: coverage.openapc.to_string(),
             value_kind: value_info.kind.to_string(),
             unit: value_info.unit.map(str::to_string),
-            allowed_values: powerchute::describe_allowed_values(setting),
+            allowed_values: allowed_values.clone(),
+            minimum: range.map(|range| range.minimum),
+            maximum: range.map(|range| range.maximum),
+            step: range.and_then(|range| range.step),
             general_write: is_general_powerchute_write(setting),
             available: true,
             value: Some(value),
@@ -626,7 +652,10 @@ fn setting_response(
             openapc: coverage.openapc.to_string(),
             value_kind: value_info.kind.to_string(),
             unit: value_info.unit.map(str::to_string),
-            allowed_values: powerchute::describe_allowed_values(setting),
+            allowed_values,
+            minimum: range.map(|range| range.minimum),
+            maximum: range.map(|range| range.maximum),
+            step: range.and_then(|range| range.step),
             general_write: is_general_powerchute_write(setting),
             available: false,
             value: None,
@@ -636,8 +665,22 @@ fn setting_response(
     }
 }
 
+fn setting_allowed_values(
+    setting: &'static powerchute::PowerChuteUsage,
+    _range: Option<SettingValueRange>,
+) -> Option<String> {
+    powerchute::describe_allowed_values(setting)
+}
+
 #[cfg(target_os = "linux")]
 type PowerChuteDriver = crate::linux::HiddevStandardUpsDriver;
+
+#[derive(Debug, Clone, Copy, Serialize)]
+struct SettingValueRange {
+    minimum: i32,
+    maximum: i32,
+    step: Option<i32>,
+}
 
 #[cfg(target_os = "linux")]
 fn open_powerchute_driver(config: &AgentConfig) -> AppResult<PowerChuteDriver> {
@@ -695,6 +738,45 @@ fn read_powerchute_setting(
     driver.read_hid_path(setting.path.collection, setting.path.usage_code)
 }
 
+#[cfg(target_os = "linux")]
+fn setting_range(
+    driver: &PowerChuteDriver,
+    setting: &powerchute::PowerChuteUsage,
+) -> AppResult<Option<SettingValueRange>> {
+    if let Some(range) = driver.hid_path_range(setting.path.collection, setting.path.usage_code)? {
+        if powerchute::is_credible_range(setting, range.minimum, range.maximum) {
+            return Ok(Some(SettingValueRange {
+                minimum: range.minimum,
+                maximum: range.maximum,
+                step: None,
+            }));
+        }
+    }
+
+    Ok(
+        powerchute::transfer_voltage_fallback_range(setting, nominal_voltage(driver)?).map(
+            |range| SettingValueRange {
+                minimum: range.minimum,
+                maximum: range.maximum,
+                step: None,
+            },
+        ),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn nominal_voltage(driver: &PowerChuteDriver) -> AppResult<Option<i32>> {
+    for setting_name in ["CONFIG_VOLTAGE", "INPUT_VOLTAGE_AC"] {
+        let Some(setting) = powerchute::find_usage_by_name(setting_name) else {
+            continue;
+        };
+        if let Ok(value) = read_powerchute_setting(driver, setting) {
+            return Ok(Some(value));
+        }
+    }
+    Ok(None)
+}
+
 #[cfg(not(target_os = "linux"))]
 fn read_powerchute_setting(
     _driver: &PowerChuteDriver,
@@ -703,6 +785,14 @@ fn read_powerchute_setting(
     Err(app_error(
         "PowerChute HID settings are currently implemented for Linux only",
     ))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn setting_range(
+    _driver: &PowerChuteDriver,
+    _setting: &powerchute::PowerChuteUsage,
+) -> AppResult<Option<SettingValueRange>> {
+    Ok(None)
 }
 
 #[cfg(target_os = "linux")]
@@ -793,6 +883,9 @@ struct GeneralConfigSetting {
     description: &'static str,
     value_kind: &'static str,
     unit: Option<&'static str>,
+    minimum: Option<u64>,
+    maximum: Option<u64>,
+    step: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -810,6 +903,9 @@ const GENERAL_CONFIG_SETTINGS: &[GeneralConfigSetting] = &[
         description: "How often OpenAPC samples UPS telemetry.",
         value_kind: "integer",
         unit: Some("s"),
+        minimum: Some(1),
+        maximum: None,
+        step: Some(1),
     },
     GeneralConfigSetting {
         name: "ups.low_runtime_secs",
@@ -819,6 +915,9 @@ const GENERAL_CONFIG_SETTINGS: &[GeneralConfigSetting] = &[
         description: "Remaining runtime threshold that can schedule host shutdown.",
         value_kind: "integer",
         unit: Some("s"),
+        minimum: Some(0),
+        maximum: None,
+        step: Some(1),
     },
     GeneralConfigSetting {
         name: "ups.low_battery_percent",
@@ -828,6 +927,22 @@ const GENERAL_CONFIG_SETTINGS: &[GeneralConfigSetting] = &[
         description: "Battery capacity threshold that can schedule host shutdown.",
         value_kind: "integer",
         unit: Some("%"),
+        minimum: Some(0),
+        maximum: Some(100),
+        step: Some(1),
+    },
+    GeneralConfigSetting {
+        name: "ups.output_load_threshold_percent",
+        section: "ups",
+        key: "output_load_threshold_percent",
+        label: "Output load event threshold",
+        description:
+            "Current UPS output load percentage that causes OpenAPC to record an output-load event.",
+        value_kind: "integer",
+        unit: Some("%"),
+        minimum: Some(20),
+        maximum: Some(100),
+        step: Some(5),
     },
     GeneralConfigSetting {
         name: "shutdown.delay_secs",
@@ -838,6 +953,9 @@ const GENERAL_CONFIG_SETTINGS: &[GeneralConfigSetting] = &[
             "Delay before OpenAPC starts the host shutdown sequence after thresholds are crossed.",
         value_kind: "integer",
         unit: Some("s"),
+        minimum: Some(0),
+        maximum: None,
+        step: Some(1),
     },
     GeneralConfigSetting {
         name: "shutdown.grace_secs",
@@ -848,6 +966,9 @@ const GENERAL_CONFIG_SETTINGS: &[GeneralConfigSetting] = &[
             "Additional host shutdown grace interval used before immediate shutdown execution.",
         value_kind: "integer",
         unit: Some("s"),
+        minimum: Some(0),
+        maximum: None,
+        step: Some(1),
     },
     GeneralConfigSetting {
         name: "notify.all",
@@ -857,6 +978,9 @@ const GENERAL_CONFIG_SETTINGS: &[GeneralConfigSetting] = &[
         description: "Send wall notifications to all logged-in users when power events occur.",
         value_kind: "boolean",
         unit: None,
+        minimum: None,
+        maximum: None,
+        step: None,
     },
 ];
 
@@ -880,6 +1004,9 @@ fn general_config_setting_response(
         description: setting.description.to_string(),
         value_kind: setting.value_kind.to_string(),
         unit: setting.unit.map(str::to_string),
+        minimum: setting.minimum,
+        maximum: setting.maximum,
+        step: setting.step,
         value: value.value,
         decoded: value.decoded,
         writable: true,
@@ -894,6 +1021,7 @@ fn general_config_value(
         "agent.poll_interval_secs" => config.poll_interval_secs.to_string(),
         "ups.low_runtime_secs" => config.low_runtime_secs.to_string(),
         "ups.low_battery_percent" => config.low_battery_percent.to_string(),
+        "ups.output_load_threshold_percent" => config.output_load_threshold_percent.to_string(),
         "shutdown.delay_secs" => config.shutdown_delay_secs.to_string(),
         "shutdown.grace_secs" => config.shutdown_grace_secs.to_string(),
         "notify.all" => config.notify_all.to_string(),
@@ -933,6 +1061,16 @@ fn apply_general_config_value(
                 return Err("ups.low_battery_percent must be between 0 and 100".to_string());
             }
             config.low_battery_percent = parsed;
+            Ok(parsed_general_value(setting, parsed.to_string()))
+        }
+        "ups.output_load_threshold_percent" => {
+            let parsed = parse_general_u8(setting, value)?;
+            if !(20..=100).contains(&parsed) {
+                return Err(
+                    "ups.output_load_threshold_percent must be between 20 and 100".to_string(),
+                );
+            }
+            config.output_load_threshold_percent = parsed;
             Ok(parsed_general_value(setting, parsed.to_string()))
         }
         "shutdown.delay_secs" => {
@@ -1193,6 +1331,11 @@ struct HistoryPoint {
 }
 
 #[derive(Debug, Serialize)]
+struct EnergyResetResponse {
+    energy_kwh: f64,
+}
+
+#[derive(Debug, Serialize)]
 struct GeneralConfigSettingsResponse {
     settings: Vec<GeneralConfigSettingResponse>,
 }
@@ -1206,6 +1349,9 @@ struct GeneralConfigSettingResponse {
     description: String,
     value_kind: String,
     unit: Option<String>,
+    minimum: Option<u64>,
+    maximum: Option<u64>,
+    step: Option<u64>,
     value: String,
     decoded: String,
     writable: bool,
@@ -1236,6 +1382,9 @@ struct SettingResponse {
     value_kind: String,
     unit: Option<String>,
     allowed_values: Option<String>,
+    minimum: Option<i32>,
+    maximum: Option<i32>,
+    step: Option<i32>,
     general_write: bool,
     available: bool,
     value: Option<i32>,
@@ -1305,6 +1454,7 @@ impl ConfigResponse {
                 driver: config.ups_driver.as_str().to_string(),
                 low_runtime_secs: config.low_runtime_secs,
                 low_battery_percent: config.low_battery_percent,
+                output_load_threshold_percent: config.output_load_threshold_percent,
                 turn_off_on_shutdown: config.ups_turn_off_on_shutdown,
                 turn_off_delay_secs: config.ups_turn_off_delay_secs,
                 mock_state_file: display_path(config.mock_state_file.as_ref()),
@@ -1344,6 +1494,7 @@ struct UpsConfigResponse {
     driver: String,
     low_runtime_secs: u64,
     low_battery_percent: u8,
+    output_load_threshold_percent: u8,
     turn_off_on_shutdown: bool,
     turn_off_delay_secs: u64,
     mock_state_file: Option<String>,
@@ -1478,6 +1629,7 @@ mod tests {
         let config = AgentConfig {
             web_allow_writes: true,
             low_battery_percent: 15,
+            output_load_threshold_percent: 100,
             ..AgentConfig::default()
         };
         let shared_state = SharedAgentState::new(config);
@@ -1500,6 +1652,56 @@ mod tests {
         assert_eq!(response.name, "ups.low_battery_percent");
         assert_eq!(response.value, "25");
         assert_eq!(shared_state.config().low_battery_percent, 25);
+
+        let Json(response) = write_general_config_setting(
+            State(Arc::new(ApiState {
+                config_path: None,
+                shared_state: shared_state.clone(),
+                token: Arc::from("test"),
+            })),
+            Path("ups.output_load_threshold_percent".to_string()),
+            Json(WriteSettingRequest {
+                value: "95".to_string(),
+            }),
+        )
+        .await
+        .expect("write output load threshold");
+
+        assert_eq!(response.name, "ups.output_load_threshold_percent");
+        assert_eq!(response.value, "95");
+        assert_eq!(shared_state.config().output_load_threshold_percent, 95);
+    }
+
+    #[tokio::test]
+    async fn energy_reset_requires_write_permission() {
+        let shared_state = SharedAgentState::new(AgentConfig::default());
+        let state = Arc::new(ApiState {
+            config_path: None,
+            shared_state: shared_state.clone(),
+            token: Arc::from("test"),
+        });
+
+        let denied = create_energy_reset(State(state))
+            .await
+            .expect_err("writes disabled");
+        assert_eq!(denied.status, StatusCode::FORBIDDEN);
+
+        shared_state
+            .replace_config(AgentConfig {
+                web_allow_writes: true,
+                ..AgentConfig::default()
+            })
+            .expect("replace config");
+        let state = Arc::new(ApiState {
+            config_path: None,
+            shared_state,
+            token: Arc::from("test"),
+        });
+
+        let Json(response) = create_energy_reset(State(state))
+            .await
+            .expect("reset energy");
+        assert_eq!(response.energy_kwh, 0.0);
     }
 
     #[test]

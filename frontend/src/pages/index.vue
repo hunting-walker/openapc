@@ -287,13 +287,21 @@ function isChartSeriesKey(value: unknown): value is ChartSeriesKey {
             }"
             class="lg:rounded-none first:rounded-l-lg last:rounded-r-lg hover:z-1"
           >
-            <div class="flex items-center gap-2">
-              <span class="text-2xl font-semibold text-highlighted">
+            <div class="flex items-center justify-between gap-2">
+              <span class="min-w-0 break-words text-2xl font-semibold text-highlighted">
                 {{ metric.value }}
               </span>
-              <UBadge :color="metric.tone" variant="subtle" class="text-xs">
-                {{ metric.tone }}
-              </UBadge>
+              <UTooltip v-if="metric.action" :text="metric.action.tooltip">
+                <UButton
+                  :icon="metric.action.icon"
+                  color="neutral"
+                  variant="ghost"
+                  size="xs"
+                  square
+                  :disabled="metric.action.disabled"
+                  @click.stop="metric.action.onClick"
+                />
+              </UTooltip>
             </div>
           </UPageCard>
         </UPageGrid>

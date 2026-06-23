@@ -5,6 +5,7 @@ import { ApiError, OpenApcApi } from '../api'
 import type {
   ConfigResponse,
   EventActionResponse,
+  EnergyResetResponse,
   EventResponse,
   EventsResponse,
   GeneralConfigSettingResponse,
@@ -27,7 +28,7 @@ export type SettingFilter = 'all' | 'available' | 'writable' | 'command' | 'unav
 export type SettingSort = 'name' | 'domain' | 'access' | 'value'
 export type EventFilter = 'all' | 'attention' | 'error' | 'warning' | 'success' | 'neutral'
 export type EventWindow = 'all' | '1h' | '6h' | '24h' | '7d'
-export type EventKindFilter = 'all' | 'power' | 'battery' | 'runtime' | 'shutdown' | 'communication' | 'info'
+export type EventKindFilter = 'all' | 'power' | 'battery' | 'runtime' | 'load' | 'shutdown' | 'communication' | 'info'
 export type UiColor = 'primary' | 'secondary' | 'success' | 'info' | 'warning' | 'error' | 'neutral'
 
 export type EventReadFilter = 'all' | 'unread' | 'read'
@@ -190,11 +191,7 @@ const highlightedSettingNames = [
   'INPUT_HI_VOLTAGE_XFER',
   'INPUT_LOW_VOLTAGE_XFER',
   'APC_TRANSFER_SENSITIVITY',
-  'APC_TEST_SCHEDULE',
-  'AUDIBLE_ALARM_CONTROL',
-  'TEST',
-  'APC_SHUTDOWN_DELAY',
-  'APCGENERAL_APC_SHUTDOWN_AFTER_DELAY'
+  'AUDIBLE_ALARM_CONTROL'
 ]
 
 const _useOpenApc = () => {
@@ -253,27 +250,32 @@ const _useOpenApc = () => {
     label: 'Unread',
     value: unreadEventCount.value.toString(),
     icon: 'i-lucide-mail',
-    tone: unreadEventCount.value > 0 ? 'primary' as const : 'neutral' as const
+    action: null
   }, {
     label: 'Battery',
-    value: formatPercent(snapshot.value?.battery_capacity_percent),
+    value: formatBatteryMetric(snapshot.value),
     icon: 'i-lucide-battery-medium',
-    tone: batteryTone(snapshot.value?.battery_capacity_percent)
+    action: null
   }, {
-    label: 'Runtime',
+    label: 'Remaining runtime',
     value: formatDuration(snapshot.value?.runtime_remaining_secs),
     icon: 'i-lucide-clock-3',
-    tone: 'neutral' as const
+    action: null
   }, {
     label: 'Load',
     value: formatPercent(snapshot.value?.load_percent),
     icon: 'i-lucide-activity',
-    tone: 'neutral' as const
+    action: null
   }, {
-    label: 'Driver',
-    value: snapshotResponse.value?.driver ?? health.value?.driver ?? '-',
-    icon: 'i-lucide-cable',
-    tone: 'neutral' as const
+    label: 'Energy',
+    value: formatEnergyKwh(snapshot.value?.energy_kwh),
+    icon: 'i-lucide-zap',
+    action: {
+      icon: 'i-lucide-rotate-ccw',
+      tooltip: 'Reset energy counter',
+      disabled: !canWrite.value || snapshot.value?.energy_kwh == null,
+      onClick: resetEnergyCounter
+    }
   }])
 
   const isLowBattery = computed(() => {
@@ -284,6 +286,11 @@ const _useOpenApc = () => {
   const isLowRuntime = computed(() => {
     const value = snapshot.value?.runtime_remaining_secs
     return value != null && value <= (config.value?.ups.low_runtime_secs ?? 300)
+  })
+
+  const isHighOutputLoad = computed(() => {
+    const value = snapshot.value?.load_percent
+    return value != null && value > (config.value?.ups.output_load_threshold_percent ?? 100)
   })
 
   const dashboardStatus = computed(() => {
@@ -304,7 +311,7 @@ const _useOpenApc = () => {
         label: 'On battery',
         detail: `${formatDuration(currentSnapshot.runtime_remaining_secs)} remaining at ${formatPercent(currentSnapshot.load_percent)} load.`,
         icon: 'i-lucide-battery-warning',
-        tone: isLowBattery.value || isLowRuntime.value ? 'error' as const : 'warning' as const
+        tone: isLowBattery.value || isLowRuntime.value || isHighOutputLoad.value ? 'error' as const : 'warning' as const
       }
     }
 
@@ -326,13 +333,22 @@ const _useOpenApc = () => {
       }
     }
 
+    if (isHighOutputLoad.value) {
+      return {
+        label: 'Output load high',
+        detail: `${formatPercent(snapshot.value?.load_percent)} is above the configured event threshold.`,
+        icon: 'i-lucide-gauge',
+        tone: 'error' as const
+      }
+    }
+
     if (snapshotLineState.value !== 'online') {
       return {
-        label: lineStateLabel(snapshotLineState.value),
+        label: snapshotLineState.value === 'unknown' ? 'Connection lost' : lineStateLabel(snapshotLineState.value),
         detail: snapshot.value?.raw_status
-          ? `UPS telemetry is available, but input power state is not resolved. Raw status: ${snapshot.value.raw_status}.`
-          : 'UPS telemetry is available, but input power state is not resolved.',
-        icon: 'i-lucide-circle-help',
+          ? snapshot.value.raw_status
+          : 'The agent cannot read a current UPS sample.',
+        icon: snapshotLineState.value === 'unknown' ? 'i-lucide-wifi-off' : 'i-lucide-circle-help',
         tone: lineStateTone(snapshotLineState.value)
       }
     }
@@ -432,7 +448,9 @@ const _useOpenApc = () => {
     return settingDomainCards.value.filter(card => card.id !== 'all')
   })
 
-  const generalSettings = computed(() => settings.value.filter(setting => setting.general_write))
+  const generalSettings = computed(() =>
+    settings.value.filter(setting => setting.available && setting.general_write)
+  )
 
   const highlightedSettings = computed(() => {
     return highlightedSettingNames
@@ -458,6 +476,12 @@ const _useOpenApc = () => {
     current: formatDuration(snapshot.value?.runtime_remaining_secs),
     icon: 'i-lucide-clock-alert',
     tone: isLowRuntime.value ? 'error' as const : 'neutral' as const
+  }, {
+    label: 'Output load',
+    value: config.value ? `${config.value.ups.output_load_threshold_percent}%` : '-',
+    current: formatPercent(snapshot.value?.load_percent),
+    icon: 'i-lucide-gauge',
+    tone: isHighOutputLoad.value ? 'error' as const : 'neutral' as const
   }, {
     label: 'Host shutdown',
     value: config.value?.shutdown.execute ? 'Armed' : 'Dry-run',
@@ -788,6 +812,53 @@ const _useOpenApc = () => {
     return parseAllowedValues(setting.allowed_values)
   }
 
+  function settingInputAttrs(setting: SettingResponse): Record<string, number | string> {
+    const attrs: Record<string, number | string> = {}
+    if (setting.value_kind === 'integer') {
+      attrs.type = 'number'
+    }
+    if (setting.minimum != null) {
+      attrs.min = setting.minimum
+    }
+    if (setting.maximum != null) {
+      attrs.max = setting.maximum
+    }
+    if (setting.step != null) {
+      attrs.step = Math.abs(setting.step)
+    }
+    return attrs
+  }
+
+  function generalConfigInputAttrs(setting: GeneralConfigSettingResponse): Record<string, number | string> {
+    const attrs: Record<string, number | string> = {}
+    if (setting.value_kind === 'integer') {
+      attrs.type = 'number'
+    }
+    if (setting.minimum != null) {
+      attrs.min = setting.minimum
+    }
+    if (setting.maximum != null) {
+      attrs.max = setting.maximum
+    }
+    if (setting.step != null) {
+      attrs.step = Math.abs(setting.step)
+    }
+    return attrs
+  }
+
+  function settingRangeLabel(setting: SettingResponse): string {
+    if (setting.value_kind !== 'integer') {
+      return ''
+    }
+    if (setting.minimum == null || setting.maximum == null) {
+      return ''
+    }
+
+    const step = setting.step == null ? '' : `, step ${Math.abs(setting.step)}`
+    const unit = setting.unit ?? ''
+    return `${setting.minimum}${unit}-${setting.maximum}${unit}${step}`
+  }
+
   function canWriteSetting(setting: SettingResponse): boolean {
     return canWrite.value && setting.available && setting.general_write
   }
@@ -863,6 +934,20 @@ const _useOpenApc = () => {
       actionResult.value = `UPS output shutdown scheduled at ${response.delay_secs}s`
       confirmPowerOff.value = false
       await refreshShutdownTarget()
+    } catch (err) {
+      error.value = errorMessage(err)
+    }
+    loading.value = false
+  }
+
+  async function resetEnergyCounter() {
+    actionResult.value = ''
+    error.value = ''
+    loading.value = true
+    try {
+      await client.value.post<EnergyResetResponse>('/api/v1/ups/energy-resets')
+      actionResult.value = 'Energy counter reset'
+      await refreshAll()
     } catch (err) {
       error.value = errorMessage(err)
     }
@@ -988,6 +1073,9 @@ const _useOpenApc = () => {
     openSettingsDomain,
     resetSettingsFilters,
     settingOptions,
+    settingInputAttrs,
+    generalConfigInputAttrs,
+    settingRangeLabel,
     canWriteGeneralConfig,
     canWriteSetting,
     settingOpenApcItems,
@@ -995,6 +1083,7 @@ const _useOpenApc = () => {
     writeSetting,
     runTestCommand,
     scheduleOutputShutdown,
+    resetEnergyCounter,
     eventId,
     isEventRead,
     markEventRead,
@@ -1221,20 +1310,7 @@ function lineStateTone(value: UpsSnapshot['line_state'] | undefined): UiColor {
   if (state === 'on_battery') {
     return 'warning'
   }
-  return 'neutral'
-}
-
-function batteryTone(value: number | null | undefined): UiColor {
-  if (value == null) {
-    return 'neutral'
-  }
-  if (value <= 15) {
-    return 'error'
-  }
-  if (value <= 40) {
-    return 'warning'
-  }
-  return 'success'
+  return 'error'
 }
 
 function eventKindLabel(value: string): string {
@@ -1254,6 +1330,8 @@ function eventIcon(event: EventResponse): string {
       return 'i-lucide-battery-low'
     case 'runtime_low':
       return 'i-lucide-clock-alert'
+    case 'output_load_high':
+      return 'i-lucide-gauge'
     case 'communication_lost':
       return 'i-lucide-wifi-off'
     case 'shutdown_scheduled':
@@ -1273,6 +1351,8 @@ function eventKindMatchesFilter(event: EventResponse, filter: EventKindFilter): 
       return event.kind === 'low_battery'
     case 'runtime':
       return event.kind === 'runtime_low'
+    case 'load':
+      return event.kind === 'output_load_high'
     case 'shutdown':
       return event.kind === 'shutdown_scheduled' || event.kind === 'shutdown_started'
     case 'communication':
@@ -1299,6 +1379,35 @@ function eventBorderClass(event: EventResponse): string {
 
 function formatPercent(value: number | null | undefined): string {
   return value == null ? '-' : `${value}%`
+}
+
+function formatBatteryMetric(snapshot: UpsSnapshot | null | undefined): string {
+  const values = [
+    formatPercent(snapshot?.battery_capacity_percent),
+    formatVoltage(snapshot?.battery_voltage_volts)
+  ].filter(value => value !== '-')
+
+  return values.length > 0 ? values.join(' · ') : '-'
+}
+
+function formatVoltage(value: number | null | undefined): string {
+  if (value == null || !Number.isFinite(value)) {
+    return '-'
+  }
+  const formatted = value.toLocaleString(undefined, {
+    maximumFractionDigits: value < 100 ? 1 : 0
+  })
+  return `${formatted} V`
+}
+
+function formatEnergyKwh(value: number | null | undefined): string {
+  if (value == null || !Number.isFinite(value)) {
+    return '-'
+  }
+  return `${value.toLocaleString(undefined, {
+    minimumFractionDigits: value < 10 ? 2 : 1,
+    maximumFractionDigits: value < 10 ? 2 : 1
+  })} kWh`
 }
 
 function formatDuration(value: number | null | undefined): string {

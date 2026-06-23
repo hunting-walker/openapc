@@ -38,6 +38,7 @@ pub struct AgentConfig {
     pub shutdown_grace_secs: u64,
     pub low_runtime_secs: u64,
     pub low_battery_percent: u8,
+    pub output_load_threshold_percent: u8,
     pub ups_turn_off_on_shutdown: bool,
     pub ups_turn_off_delay_secs: u64,
     pub event_log: Option<PathBuf>,
@@ -65,6 +66,7 @@ impl Default for AgentConfig {
             shutdown_grace_secs: 10,
             low_runtime_secs: 300,
             low_battery_percent: 15,
+            output_load_threshold_percent: 100,
             ups_turn_off_on_shutdown: false,
             ups_turn_off_delay_secs: 120,
             event_log: None,
@@ -189,6 +191,13 @@ impl AgentConfig {
             }
             "ups.low_battery_percent" | "low_battery_percent" | "low_battery" => {
                 self.low_battery_percent = parse_percent(value)?
+            }
+            "ups.output_load_threshold_percent"
+            | "ups.output_load_threshold"
+            | "ups.output_load"
+            | "output_load_threshold_percent"
+            | "output_load_threshold" => {
+                self.output_load_threshold_percent = parse_output_load_threshold(value)?
             }
             "ups.turn_off_on_shutdown"
             | "ups.power_off_on_shutdown"
@@ -360,6 +369,16 @@ fn parse_percent(value: &str) -> AppResult<u8> {
     Ok(parsed)
 }
 
+fn parse_output_load_threshold(value: &str) -> AppResult<u8> {
+    let parsed = parse_percent(value)?;
+    if parsed < 20 {
+        return Err(app_error(
+            "output load threshold percent must be between 20 and 100",
+        ));
+    }
+    Ok(parsed)
+}
+
 fn parse_bool(value: &str) -> AppResult<bool> {
     match value.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Ok(true),
@@ -382,6 +401,7 @@ mod tests {
             [ups]
             low_runtime_secs = 120
             low_battery_percent = 20
+            output_load_threshold_percent = 95
             mock_state_file = "/tmp/openapc-state.ini"
 
             [shutdown]
@@ -409,6 +429,7 @@ mod tests {
         assert_eq!(config.ups_driver, UpsDriverKind::Mock);
         assert_eq!(config.low_runtime_secs, 120);
         assert_eq!(config.low_battery_percent, 20);
+        assert_eq!(config.output_load_threshold_percent, 95);
         assert_eq!(config.shutdown_delay_secs, 30);
         assert!(config.ups_turn_off_on_shutdown);
         assert_eq!(config.ups_turn_off_delay_secs, 180);
@@ -463,6 +484,7 @@ mod tests {
             driver = "usb"
             low_runtime_secs = 120
             low_battery_percent = 20
+            output_load_threshold_percent = 95
             mock_state_file = "/tmp/openapc-state.toml"
             turn_off_on_shutdown = true
             turn_off_delay_secs = 180
@@ -497,6 +519,7 @@ mod tests {
         assert_eq!(config.poll_interval_secs, 5);
         assert_eq!(config.low_runtime_secs, 120);
         assert_eq!(config.low_battery_percent, 20);
+        assert_eq!(config.output_load_threshold_percent, 95);
         assert_eq!(
             config.mock_state_file,
             Some(PathBuf::from("/tmp/openapc-state.toml"))
@@ -533,6 +556,19 @@ mod tests {
         .unwrap_err();
 
         assert!(err.to_string().contains("poll_interval_secs"));
+    }
+
+    #[test]
+    fn rejects_too_low_output_load_threshold() {
+        let err = AgentConfig::from_toml_str(
+            r#"
+            [ups]
+            output_load_threshold_percent = 19
+            "#,
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("output load threshold"));
     }
 
     #[test]
