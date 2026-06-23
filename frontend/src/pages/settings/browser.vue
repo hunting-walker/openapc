@@ -9,16 +9,13 @@ const UBadge = resolveComponent('UBadge')
 const {
   loading,
   settingsQuery,
-  selectedSettingSubset,
   selectedSettingDomain,
   settingsFilter,
   settingsSort,
   settingsSortDesc,
-  visibleSettingSubsetCards,
   visibleSettingDomainCards,
   filteredSettings,
   settingsStats,
-  openApcPolicyRows,
   hasActiveSettingsFilters,
   settingDrafts,
   canWriteSetting,
@@ -64,8 +61,8 @@ const columns: TableColumn<SettingResponse>[] = [{
 <template>
   <div>
     <UPageCard
-      title="Configuration browser"
-      description="OpenAPC policy is shown separately from native PowerChute HID settings."
+      title="PowerChute browser"
+      description="Search the full PowerChute HID capability map, including unavailable settings."
       variant="naked"
       orientation="horizontal"
       class="mb-4"
@@ -76,36 +73,14 @@ const columns: TableColumn<SettingResponse>[] = [{
     </UPageCard>
 
     <UPageCard
-      title="OpenAPC policy"
-      description="Read-only agent and API guard settings from OpenAPC config."
-      variant="subtle"
-      class="mb-6"
-      :ui="{ container: 'divide-y divide-default' }"
-    >
-      <UFormField
-        v-for="row in openApcPolicyRows"
-        :key="row.name"
-        :name="row.name"
-        :label="row.label"
-        :description="row.description"
-        class="flex max-sm:flex-col justify-between items-start gap-4"
-      >
-        <div class="flex min-w-0 items-center justify-end gap-2">
-          <UIcon :name="row.icon" class="size-4 shrink-0 text-muted" />
-          <UBadge :color="row.color" variant="soft" class="max-w-full truncate">
-            {{ row.value }}
-          </UBadge>
-        </div>
-      </UFormField>
-    </UPageCard>
-
-    <UPageCard
       variant="subtle"
       :ui="{ container: 'p-0 sm:p-0 gap-y-0', wrapper: 'items-stretch', header: 'p-4 mb-0 border-b border-default' }"
     >
       <template #header>
         <div class="mb-3">
-          <p class="font-semibold text-highlighted">PowerChute HID settings</p>
+          <p class="font-semibold text-highlighted">
+            PowerChute HID settings
+          </p>
           <p class="text-sm text-muted">
             Native UPS capability points exposed by the PowerChute-compatible model.
           </p>
@@ -116,14 +91,6 @@ const columns: TableColumn<SettingResponse>[] = [{
             icon="i-lucide-search"
             placeholder="Search settings"
             class="min-w-56 flex-1"
-          />
-          <USelect
-            v-model="selectedSettingSubset"
-            :items="[
-              { label: 'All subsets', value: 'all' },
-              ...visibleSettingSubsetCards.map(subset => ({ label: subset.label, value: subset.id }))
-            ]"
-            class="w-44"
           />
           <USelect
             v-model="selectedSettingDomain"
@@ -254,7 +221,9 @@ const columns: TableColumn<SettingResponse>[] = [{
       <div v-if="filteredSettings.length === 0" class="grid min-h-40 place-items-center p-8 text-center">
         <div class="space-y-2">
           <UIcon name="i-lucide-search-x" class="mx-auto size-8 text-dimmed" />
-          <div class="font-medium text-highlighted">No settings match the current filters</div>
+          <div class="font-medium text-highlighted">
+            No settings match the current filters
+          </div>
         </div>
       </div>
     </UPageCard>

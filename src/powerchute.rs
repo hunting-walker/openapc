@@ -156,10 +156,12 @@ const SENSITIVITY_LABELS: &[PowerChuteValueLabel] = &[
 ];
 
 const TEST_SCHEDULE_LABELS: &[PowerChuteValueLabel] = &[
-    value_label(0, "never"),
-    value_label(1, "at-startup"),
-    value_label(2, "weekly"),
-    value_label(3, "biweekly"),
+    value_label(1, "never"),
+    value_label(2, "on-startup"),
+    value_label(4, "every-7-days-since-last-test"),
+    value_label(8, "every-14-days-since-last-test"),
+    value_label(16, "startup-plus-7-days"),
+    value_label(32, "startup-plus-14-days"),
 ];
 
 const TEST_COMMAND_LABELS: &[PowerChuteValueLabel] = &[
@@ -273,8 +275,8 @@ pub fn usage_coverage(entry: &PowerChuteUsage) -> PowerChuteCoverage {
 
     let risk = match domain {
         "power-control" => "power",
-        "diagnostic" if entry.name == "TEST" => "test",
-        "input" | "output" | "ui" | "diagnostic" => "config",
+        "diagnostic" => "test",
+        "input" | "output" | "ui" => "config",
         _ => "read-only",
     };
 
@@ -282,18 +284,17 @@ pub fn usage_coverage(entry: &PowerChuteUsage) -> PowerChuteCoverage {
         "BATTERY_CAPACITY" | "RUNTIME_REMAINING" | "PERCENT_LOAD" | "AC_PRESENT"
         | "DISCHARGING" => "agent-snapshot",
         "TEST" => {
-            "test-status,self-test,runtime-calibration,abort-runtime-calibration,read-setting,write-setting"
+            "test-status,self-test,runtime-calibration,abort-runtime-calibration,read-setting"
         }
         "POWERSUMMARY_DELAY_BEFORE_SHUTDOWN"
         | "APCGENERAL_APC_SHUTDOWN_AFTER_DELAY"
         | "APCGENERAL_APC_DELAY_BEFORE_SHUTDOWN"
         | "APCGENERAL_DELAY_BEFORE_SHUTDOWN"
         | "OUTPUT_APC_DELAY_BEFORE_SHUTDOWN"
-        | "OUTPUT_DELAY_BEFORE_SHUTDOWN" => {
-            "shutdown-target,shutdown-after-delay,read-setting,write-setting"
-        }
+        | "OUTPUT_DELAY_BEFORE_SHUTDOWN" => "shutdown-target,shutdown-after-delay,read-setting",
         _ if access == "read" => "settings,read-setting",
-        _ => "settings,read-setting,write-setting",
+        _ if risk == "config" => "settings,read-setting,write-setting",
+        _ => "settings,read-setting",
     };
 
     PowerChuteCoverage {
@@ -548,8 +549,15 @@ mod tests {
         assert_eq!(coverage.risk, "test");
         assert_eq!(
             coverage.openapc,
-            "test-status,self-test,runtime-calibration,abort-runtime-calibration,read-setting,write-setting"
+            "test-status,self-test,runtime-calibration,abort-runtime-calibration,read-setting"
         );
+
+        let schedule = find_usage_by_name("test-schedule").unwrap();
+        let coverage = usage_coverage(schedule);
+        assert_eq!(coverage.domain, "diagnostic");
+        assert_eq!(coverage.access, "read-write");
+        assert_eq!(coverage.risk, "test");
+        assert_eq!(coverage.openapc, "settings,read-setting");
 
         let shutdown = find_usage_by_name("POWERSUMMARY_DELAY_BEFORE_SHUTDOWN").unwrap();
         let coverage = usage_coverage(shutdown);
@@ -572,10 +580,10 @@ mod tests {
         assert_eq!(describe_value(sensitivity, 2), "low");
 
         let schedule = find_usage_by_name("test-schedule").unwrap();
-        assert_eq!(describe_value(schedule, 3), "biweekly");
+        assert_eq!(describe_value(schedule, 8), "every-14-days-since-last-test");
         assert_eq!(
             describe_allowed_values(schedule).unwrap(),
-            "0:never,1:at-startup,2:weekly,3:biweekly"
+            "1:never,2:on-startup,4:every-7-days-since-last-test,8:every-14-days-since-last-test,16:startup-plus-7-days,32:startup-plus-14-days"
         );
 
         let alarm = find_usage_by_name("alarm").unwrap();
@@ -605,8 +613,12 @@ mod tests {
         assert_eq!(parse_value(sensitivity, "2").unwrap(), 2);
 
         let schedule = find_usage_by_name("test-schedule").unwrap();
-        assert_eq!(parse_value(schedule, "at startup").unwrap(), 1);
-        assert_eq!(parse_value(schedule, "bi-weekly").unwrap(), 3);
+        assert_eq!(parse_value(schedule, "on startup").unwrap(), 2);
+        assert_eq!(
+            parse_value(schedule, "every 14 days since last test").unwrap(),
+            8
+        );
+        assert_eq!(parse_value(schedule, "startup plus 14 days").unwrap(), 32);
 
         let alarm = find_usage_by_name("alarm").unwrap();
         assert_eq!(parse_value(alarm, "enabled").unwrap(), 2);

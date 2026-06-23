@@ -1,6 +1,6 @@
 use std::fs;
 use std::net::{SocketAddr, TcpListener};
-use std::path::PathBuf;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -19,13 +19,20 @@ use crate::{app_error, powerchute, AppResult};
 
 #[derive(Clone)]
 struct ApiState {
-    config: AgentConfig,
+    config_path: Option<PathBuf>,
     shared_state: SharedAgentState,
     token: Arc<str>,
 }
 
+impl ApiState {
+    fn config(&self) -> AgentConfig {
+        self.shared_state.config()
+    }
+}
+
 pub fn spawn_api_server(
     config: &AgentConfig,
+    config_path: Option<PathBuf>,
     shared_state: SharedAgentState,
 ) -> AppResult<Option<SocketAddr>> {
     if !config.web_enabled {
@@ -39,7 +46,7 @@ pub fn spawn_api_server(
     let local_addr = listener.local_addr()?;
 
     let state = Arc::new(ApiState {
-        config: config.clone(),
+        config_path,
         shared_state,
         token: Arc::from(token),
     });
@@ -82,6 +89,14 @@ fn api_router(state: Arc<ApiState>) -> Router {
     Router::new()
         .route("/api/v1/health", get(health))
         .route("/api/v1/config", get(config))
+        .route(
+            "/api/v1/config/general-settings",
+            get(list_general_config_settings),
+        )
+        .route(
+            "/api/v1/config/general-settings/{name}",
+            get(read_general_config_setting).put(write_general_config_setting),
+        )
         .route("/api/v1/events", get(list_events).delete(delete_all_events))
         .route("/api/v1/events/read", post(mark_all_events_read))
         .route(
@@ -146,7 +161,75 @@ async fn health(State(state): State<Arc<ApiState>>) -> Json<HealthResponse> {
 }
 
 async fn config(State(state): State<Arc<ApiState>>) -> Json<ConfigResponse> {
-    Json(ConfigResponse::from_config(&state.config))
+    Json(ConfigResponse::from_config(&state.config()))
+}
+
+async fn list_general_config_settings(
+    State(state): State<Arc<ApiState>>,
+) -> Json<GeneralConfigSettingsResponse> {
+    let config = state.config();
+    Json(GeneralConfigSettingsResponse {
+        settings: GENERAL_CONFIG_SETTINGS
+            .iter()
+            .map(|setting| general_config_setting_response(setting, &config))
+            .collect(),
+    })
+}
+
+async fn read_general_config_setting(
+    State(state): State<Arc<ApiState>>,
+    Path(name): Path<String>,
+) -> Result<Json<GeneralConfigSettingResponse>, ApiError> {
+    let setting = find_general_config_setting(&name).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("unknown general OpenAPC setting: {name}"),
+        )
+    })?;
+    Ok(Json(general_config_setting_response(
+        setting,
+        &state.config(),
+    )))
+}
+
+async fn write_general_config_setting(
+    State(state): State<Arc<ApiState>>,
+    Path(name): Path<String>,
+    Json(body): Json<WriteSettingRequest>,
+) -> Result<Json<GeneralConfigWriteResponse>, ApiError> {
+    require_api_writes(&state.config())?;
+    let setting = find_general_config_setting(&name).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("unknown general OpenAPC setting: {name}"),
+        )
+    })?;
+
+    let input = body.value.trim();
+    let mut next_config = state.config();
+    let parsed = apply_general_config_value(setting, &mut next_config, input)
+        .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err))?;
+    next_config
+        .validate()
+        .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err.to_string()))?;
+
+    if let Some(path) = &state.config_path {
+        write_general_config_value(path, setting, &parsed)
+            .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    }
+
+    state
+        .shared_state
+        .replace_config(next_config)
+        .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+
+    Ok(Json(GeneralConfigWriteResponse {
+        name: setting.name.to_string(),
+        input: body.value,
+        value: parsed.value,
+        decoded: parsed.decoded,
+        persisted: state.config_path.is_some(),
+    }))
 }
 
 async fn list_events(
@@ -210,7 +293,7 @@ async fn delete_event(
     Path(id): Path<String>,
 ) -> Result<Json<EventActionResponse>, ApiError> {
     let history = state.shared_state.event_history();
-    if let Some(path) = &state.config.event_log {
+    if let Some(path) = &state.config().event_log {
         if !history.delete_and_write_to_file(&id, path).map_err(|err| {
             ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -235,7 +318,7 @@ async fn delete_all_events(
     State(state): State<Arc<ApiState>>,
 ) -> Result<Json<EventActionResponse>, ApiError> {
     let history = state.shared_state.event_history();
-    let count = if let Some(path) = &state.config.event_log {
+    let count = if let Some(path) = &state.config().event_log {
         history.clear_and_write_to_file(path).map_err(|err| {
             ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -316,7 +399,7 @@ async fn history(State(state): State<Arc<ApiState>>) -> Json<HistoryResponse> {
 async fn list_settings(
     State(state): State<Arc<ApiState>>,
 ) -> Result<Json<SettingsListResponse>, ApiError> {
-    let driver = open_powerchute_driver(&state.config).map_err(ApiError::from_app_error)?;
+    let driver = open_powerchute_driver(&state.config()).map_err(ApiError::from_app_error)?;
     let settings = powerchute::POWERCHUTE_USB_USAGES
         .iter()
         .map(|setting| setting_response(&driver, setting))
@@ -335,7 +418,7 @@ async fn read_setting(
             format!("unknown PowerChute HID setting: {name}"),
         )
     })?;
-    let driver = open_powerchute_driver(&state.config).map_err(ApiError::from_app_error)?;
+    let driver = open_powerchute_driver(&state.config()).map_err(ApiError::from_app_error)?;
     let response = setting_response(&driver, setting);
     if response.available {
         Ok(Json(response))
@@ -355,7 +438,7 @@ async fn write_setting(
     Path(name): Path<String>,
     Json(body): Json<WriteSettingRequest>,
 ) -> Result<Json<SettingWriteResponse>, ApiError> {
-    require_api_writes(&state.config)?;
+    require_api_writes(&state.config())?;
     let setting = powerchute::find_usage_by_name(&name).ok_or_else(|| {
         ApiError::new(
             StatusCode::NOT_FOUND,
@@ -371,10 +454,11 @@ async fn write_setting(
             ),
         ));
     }
+    require_general_powerchute_write(setting)?;
 
     let parsed_value = powerchute::parse_value(setting, &body.value)
         .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err))?;
-    let driver = open_powerchute_driver(&state.config).map_err(ApiError::from_app_error)?;
+    let driver = open_powerchute_driver(&state.config()).map_err(ApiError::from_app_error)?;
     write_powerchute_setting(&driver, setting, parsed_value).map_err(ApiError::from_app_error)?;
     let current = read_powerchute_setting(&driver, setting).map_err(ApiError::from_app_error)?;
 
@@ -391,7 +475,7 @@ async fn write_setting(
 async fn shutdown_target(
     State(state): State<Arc<ApiState>>,
 ) -> Result<Json<ShutdownTargetResponse>, ApiError> {
-    let driver = open_powerchute_driver(&state.config).map_err(ApiError::from_app_error)?;
+    let driver = open_powerchute_driver(&state.config()).map_err(ApiError::from_app_error)?;
     let (collection, usage_code) = driver
         .powerchute_shutdown_target()
         .map_err(ApiError::from_app_error)?;
@@ -413,7 +497,7 @@ async fn create_output_shutdown(
     State(state): State<Arc<ApiState>>,
     Json(body): Json<OutputShutdownRequest>,
 ) -> Result<Json<OutputShutdownResponse>, ApiError> {
-    require_api_power_off(&state.config)?;
+    require_api_power_off(&state.config())?;
     if body.seconds < 0 {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -421,7 +505,7 @@ async fn create_output_shutdown(
         ));
     }
 
-    let driver = open_powerchute_driver(&state.config).map_err(ApiError::from_app_error)?;
+    let driver = open_powerchute_driver(&state.config()).map_err(ApiError::from_app_error)?;
     let (collection, usage_code) = driver
         .powerchute_shutdown_target()
         .map_err(ApiError::from_app_error)?;
@@ -448,20 +532,20 @@ async fn create_output_shutdown(
 async fn create_self_test(
     State(state): State<Arc<ApiState>>,
 ) -> Result<Json<TestCommandResponse>, ApiError> {
-    run_test_command(&state.config, 1, "self-test").await
+    run_test_command(&state.config(), 1, "self-test").await
 }
 
 async fn create_runtime_calibration(
     State(state): State<Arc<ApiState>>,
 ) -> Result<Json<TestCommandResponse>, ApiError> {
-    run_test_command(&state.config, 2, "runtime-calibration").await
+    run_test_command(&state.config(), 2, "runtime-calibration").await
 }
 
 async fn abort_runtime_calibration(
     State(state): State<Arc<ApiState>>,
 ) -> Result<Json<TestCommandResponse>, ApiError> {
-    require_api_writes(&state.config)?;
-    let driver = open_powerchute_driver(&state.config).map_err(ApiError::from_app_error)?;
+    require_api_writes(&state.config())?;
+    let driver = open_powerchute_driver(&state.config()).map_err(ApiError::from_app_error)?;
     let target = powerchute::HID_PATH_TEST;
     driver
         .write_hid_path(target.collection, target.usage_code, 0)
@@ -527,6 +611,7 @@ fn setting_response(
             value_kind: value_info.kind.to_string(),
             unit: value_info.unit.map(str::to_string),
             allowed_values: powerchute::describe_allowed_values(setting),
+            general_write: is_general_powerchute_write(setting),
             available: true,
             value: Some(value),
             decoded: Some(powerchute::describe_value(setting, value)),
@@ -542,6 +627,7 @@ fn setting_response(
             value_kind: value_info.kind.to_string(),
             unit: value_info.unit.map(str::to_string),
             allowed_values: powerchute::describe_allowed_values(setting),
+            general_write: is_general_powerchute_write(setting),
             available: false,
             value: None,
             decoded: None,
@@ -678,6 +764,330 @@ fn require_api_power_off(config: &AgentConfig) -> Result<(), ApiError> {
     }
 }
 
+fn require_general_powerchute_write(setting: &powerchute::PowerChuteUsage) -> Result<(), ApiError> {
+    if is_general_powerchute_write(setting) {
+        return Ok(());
+    }
+
+    let coverage = powerchute::usage_coverage(setting);
+    Err(ApiError::new(
+        StatusCode::FORBIDDEN,
+        format!(
+            "{} cannot be changed through general settings (risk={}); use a dedicated endpoint or TOML config",
+            setting.name, coverage.risk
+        ),
+    ))
+}
+
+fn is_general_powerchute_write(setting: &powerchute::PowerChuteUsage) -> bool {
+    powerchute::is_named_write_supported(setting)
+        && powerchute::usage_coverage(setting).risk == "config"
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GeneralConfigSetting {
+    name: &'static str,
+    section: &'static str,
+    key: &'static str,
+    label: &'static str,
+    description: &'static str,
+    value_kind: &'static str,
+    unit: Option<&'static str>,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedGeneralConfigValue {
+    value: String,
+    decoded: String,
+}
+
+const GENERAL_CONFIG_SETTINGS: &[GeneralConfigSetting] = &[
+    GeneralConfigSetting {
+        name: "agent.poll_interval_secs",
+        section: "agent",
+        key: "poll_interval_secs",
+        label: "Poll interval",
+        description: "How often OpenAPC samples UPS telemetry.",
+        value_kind: "integer",
+        unit: Some("s"),
+    },
+    GeneralConfigSetting {
+        name: "ups.low_runtime_secs",
+        section: "ups",
+        key: "low_runtime_secs",
+        label: "Low runtime threshold",
+        description: "Remaining runtime threshold that can schedule host shutdown.",
+        value_kind: "integer",
+        unit: Some("s"),
+    },
+    GeneralConfigSetting {
+        name: "ups.low_battery_percent",
+        section: "ups",
+        key: "low_battery_percent",
+        label: "Low battery threshold",
+        description: "Battery capacity threshold that can schedule host shutdown.",
+        value_kind: "integer",
+        unit: Some("%"),
+    },
+    GeneralConfigSetting {
+        name: "shutdown.delay_secs",
+        section: "shutdown",
+        key: "delay_secs",
+        label: "Shutdown delay",
+        description:
+            "Delay before OpenAPC starts the host shutdown sequence after thresholds are crossed.",
+        value_kind: "integer",
+        unit: Some("s"),
+    },
+    GeneralConfigSetting {
+        name: "shutdown.grace_secs",
+        section: "shutdown",
+        key: "grace_secs",
+        label: "Shutdown grace",
+        description:
+            "Additional host shutdown grace interval used before immediate shutdown execution.",
+        value_kind: "integer",
+        unit: Some("s"),
+    },
+    GeneralConfigSetting {
+        name: "notify.all",
+        section: "notify",
+        key: "all",
+        label: "Notify all users",
+        description: "Send wall notifications to all logged-in users when power events occur.",
+        value_kind: "boolean",
+        unit: None,
+    },
+];
+
+fn find_general_config_setting(name: &str) -> Option<&'static GeneralConfigSetting> {
+    let normalized = normalize_general_config_name(name);
+    GENERAL_CONFIG_SETTINGS
+        .iter()
+        .find(|setting| setting.name == normalized)
+}
+
+fn general_config_setting_response(
+    setting: &'static GeneralConfigSetting,
+    config: &AgentConfig,
+) -> GeneralConfigSettingResponse {
+    let value = general_config_value(setting, config);
+    GeneralConfigSettingResponse {
+        name: setting.name.to_string(),
+        section: setting.section.to_string(),
+        key: setting.key.to_string(),
+        label: setting.label.to_string(),
+        description: setting.description.to_string(),
+        value_kind: setting.value_kind.to_string(),
+        unit: setting.unit.map(str::to_string),
+        value: value.value,
+        decoded: value.decoded,
+        writable: true,
+    }
+}
+
+fn general_config_value(
+    setting: &'static GeneralConfigSetting,
+    config: &AgentConfig,
+) -> ParsedGeneralConfigValue {
+    let value = match setting.name {
+        "agent.poll_interval_secs" => config.poll_interval_secs.to_string(),
+        "ups.low_runtime_secs" => config.low_runtime_secs.to_string(),
+        "ups.low_battery_percent" => config.low_battery_percent.to_string(),
+        "shutdown.delay_secs" => config.shutdown_delay_secs.to_string(),
+        "shutdown.grace_secs" => config.shutdown_grace_secs.to_string(),
+        "notify.all" => config.notify_all.to_string(),
+        _ => String::new(),
+    };
+    let decoded = decode_general_config_value(setting, &value);
+    ParsedGeneralConfigValue { value, decoded }
+}
+
+fn apply_general_config_value(
+    setting: &'static GeneralConfigSetting,
+    config: &mut AgentConfig,
+    input: &str,
+) -> Result<ParsedGeneralConfigValue, String> {
+    let value = input.trim();
+    if value.is_empty() {
+        return Err(format!("{} requires a value", setting.name));
+    }
+
+    match setting.name {
+        "agent.poll_interval_secs" => {
+            let parsed = parse_general_u64(setting, value)?;
+            if parsed == 0 {
+                return Err("agent.poll_interval_secs must be greater than zero".to_string());
+            }
+            config.poll_interval_secs = parsed;
+            Ok(parsed_general_value(setting, parsed.to_string()))
+        }
+        "ups.low_runtime_secs" => {
+            let parsed = parse_general_u64(setting, value)?;
+            config.low_runtime_secs = parsed;
+            Ok(parsed_general_value(setting, parsed.to_string()))
+        }
+        "ups.low_battery_percent" => {
+            let parsed = parse_general_u8(setting, value)?;
+            if parsed > 100 {
+                return Err("ups.low_battery_percent must be between 0 and 100".to_string());
+            }
+            config.low_battery_percent = parsed;
+            Ok(parsed_general_value(setting, parsed.to_string()))
+        }
+        "shutdown.delay_secs" => {
+            let parsed = parse_general_u64(setting, value)?;
+            config.shutdown_delay_secs = parsed;
+            Ok(parsed_general_value(setting, parsed.to_string()))
+        }
+        "shutdown.grace_secs" => {
+            let parsed = parse_general_u64(setting, value)?;
+            config.shutdown_grace_secs = parsed;
+            Ok(parsed_general_value(setting, parsed.to_string()))
+        }
+        "notify.all" => {
+            let parsed = parse_general_bool(setting, value)?;
+            config.notify_all = parsed;
+            Ok(parsed_general_value(setting, parsed.to_string()))
+        }
+        _ => Err(format!("{} is not a general setting", setting.name)),
+    }
+}
+
+fn parsed_general_value(
+    setting: &'static GeneralConfigSetting,
+    value: String,
+) -> ParsedGeneralConfigValue {
+    ParsedGeneralConfigValue {
+        decoded: decode_general_config_value(setting, &value),
+        value,
+    }
+}
+
+fn decode_general_config_value(setting: &'static GeneralConfigSetting, value: &str) -> String {
+    match setting.unit {
+        Some(unit) => format!("{value}{unit}"),
+        None => value.to_string(),
+    }
+}
+
+fn parse_general_u64(setting: &'static GeneralConfigSetting, value: &str) -> Result<u64, String> {
+    value
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| format!("{} must be a non-negative integer", setting.name))
+}
+
+fn parse_general_u8(setting: &'static GeneralConfigSetting, value: &str) -> Result<u8, String> {
+    value
+        .trim()
+        .parse::<u8>()
+        .map_err(|_| format!("{} must be an integer between 0 and 255", setting.name))
+}
+
+fn parse_general_bool(setting: &'static GeneralConfigSetting, value: &str) -> Result<bool, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(format!("{} must be true or false", setting.name)),
+    }
+}
+
+fn write_general_config_value(
+    path: &FsPath,
+    setting: &'static GeneralConfigSetting,
+    value: &ParsedGeneralConfigValue,
+) -> AppResult<()> {
+    let contents = fs::read_to_string(path)?;
+    let next = if path.extension().and_then(|value| value.to_str()) == Some("toml") {
+        rewrite_toml_setting(&contents, setting, &value.value)
+    } else {
+        rewrite_ini_setting(&contents, setting, &value.value)
+    };
+    fs::write(path, next)?;
+    Ok(())
+}
+
+fn rewrite_toml_setting(
+    contents: &str,
+    setting: &'static GeneralConfigSetting,
+    value: &str,
+) -> String {
+    rewrite_section_setting(contents, setting.section, setting.key, value)
+}
+
+fn rewrite_ini_setting(
+    contents: &str,
+    setting: &'static GeneralConfigSetting,
+    value: &str,
+) -> String {
+    rewrite_section_setting(contents, setting.section, setting.key, value)
+}
+
+fn rewrite_section_setting(contents: &str, section: &str, key: &str, value: &str) -> String {
+    let had_trailing_newline = contents.ends_with('\n');
+    let mut lines = contents.lines().map(str::to_string).collect::<Vec<_>>();
+    let mut current_section = String::new();
+    let mut section_start = None;
+    let mut section_end = lines.len();
+
+    for index in 0..lines.len() {
+        let trimmed = lines[index].trim().to_string();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if section_start.is_some() {
+                section_end = index;
+                break;
+            }
+            current_section = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+            if current_section == section {
+                section_start = Some(index);
+            }
+            continue;
+        }
+
+        if section_start.is_some()
+            && current_section == section
+            && setting_line_key(&trimmed).as_deref() == Some(key)
+        {
+            lines[index] = format!("{key} = {value}");
+            return join_config_lines(lines, had_trailing_newline);
+        }
+    }
+
+    if section_start.is_some() {
+        lines.insert(section_end, format!("{key} = {value}"));
+        return join_config_lines(lines, had_trailing_newline);
+    }
+
+    if !lines.is_empty() && !lines.last().is_some_and(|line| line.trim().is_empty()) {
+        lines.push(String::new());
+    }
+    lines.push(format!("[{section}]"));
+    lines.push(format!("{key} = {value}"));
+    join_config_lines(lines, true)
+}
+
+fn setting_line_key(trimmed: &str) -> Option<String> {
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+        return None;
+    }
+    trimmed
+        .split_once('=')
+        .map(|(key, _)| key.trim().to_ascii_lowercase().replace('-', "_"))
+}
+
+fn join_config_lines(lines: Vec<String>, trailing_newline: bool) -> String {
+    let mut contents = lines.join("\n");
+    if trailing_newline && !contents.ends_with('\n') {
+        contents.push('\n');
+    }
+    contents
+}
+
+fn normalize_general_config_name(name: &str) -> String {
+    name.trim().to_ascii_lowercase().replace('-', "_")
+}
+
 #[derive(Debug)]
 struct ApiError {
     status: StatusCode,
@@ -783,6 +1193,34 @@ struct HistoryPoint {
 }
 
 #[derive(Debug, Serialize)]
+struct GeneralConfigSettingsResponse {
+    settings: Vec<GeneralConfigSettingResponse>,
+}
+
+#[derive(Debug, Serialize)]
+struct GeneralConfigSettingResponse {
+    name: String,
+    section: String,
+    key: String,
+    label: String,
+    description: String,
+    value_kind: String,
+    unit: Option<String>,
+    value: String,
+    decoded: String,
+    writable: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct GeneralConfigWriteResponse {
+    name: String,
+    input: String,
+    value: String,
+    decoded: String,
+    persisted: bool,
+}
+
+#[derive(Debug, Serialize)]
 struct SettingsListResponse {
     settings: Vec<SettingResponse>,
 }
@@ -798,6 +1236,7 @@ struct SettingResponse {
     value_kind: String,
     unit: Option<String>,
     allowed_values: Option<String>,
+    general_write: bool,
     available: bool,
     value: Option<i32>,
     decoded: Option<String>,
@@ -955,7 +1394,7 @@ mod tests {
             event_log: Some(log_path.clone()),
             ..AgentConfig::default()
         };
-        let shared_state = SharedAgentState::default();
+        let shared_state = SharedAgentState::new(config);
         let history = shared_state.event_history();
         let first = test_event(1, EventKind::Info, "first");
         let second = test_event(2, EventKind::OnBattery, "second");
@@ -965,7 +1404,7 @@ mod tests {
         history.push(second);
 
         let state = Arc::new(ApiState {
-            config,
+            config_path: None,
             shared_state,
             token: Arc::from("test"),
         });
@@ -1016,6 +1455,72 @@ mod tests {
         let contents = std::fs::read_to_string(&log_path).expect("cleared event log");
         assert!(contents.is_empty());
         let _ = std::fs::remove_file(log_path);
+    }
+
+    #[test]
+    fn generic_powerchute_writes_only_allow_general_settings_subset() {
+        let power_setting =
+            powerchute::find_usage_by_name("APC_SHUTDOWN_DELAY").expect("power-control setting");
+        let config_setting =
+            powerchute::find_usage_by_name("INPUT_HI_VOLTAGE_XFER").expect("config setting");
+        let test_setting = powerchute::find_usage_by_name("TEST").expect("test command setting");
+        let schedule_setting =
+            powerchute::find_usage_by_name("APC_TEST_SCHEDULE").expect("diagnostic schedule");
+
+        assert!(require_general_powerchute_write(config_setting).is_ok());
+        assert!(require_general_powerchute_write(power_setting).is_err());
+        assert!(require_general_powerchute_write(test_setting).is_err());
+        assert!(require_general_powerchute_write(schedule_setting).is_err());
+    }
+
+    #[tokio::test]
+    async fn general_config_write_updates_runtime_config() {
+        let config = AgentConfig {
+            web_allow_writes: true,
+            low_battery_percent: 15,
+            ..AgentConfig::default()
+        };
+        let shared_state = SharedAgentState::new(config);
+        let state = Arc::new(ApiState {
+            config_path: None,
+            shared_state: shared_state.clone(),
+            token: Arc::from("test"),
+        });
+
+        let Json(response) = write_general_config_setting(
+            State(state),
+            Path("ups.low_battery_percent".to_string()),
+            Json(WriteSettingRequest {
+                value: "25".to_string(),
+            }),
+        )
+        .await
+        .expect("write general config");
+
+        assert_eq!(response.name, "ups.low_battery_percent");
+        assert_eq!(response.value, "25");
+        assert_eq!(shared_state.config().low_battery_percent, 25);
+    }
+
+    #[test]
+    fn general_config_settings_do_not_expose_dangerous_switches() {
+        assert!(find_general_config_setting("shutdown.execute").is_none());
+        assert!(find_general_config_setting("web.allow_writes").is_none());
+        assert!(find_general_config_setting("web.allow_power_off").is_none());
+        assert!(find_general_config_setting("ups.turn_off_on_shutdown").is_none());
+    }
+
+    #[test]
+    fn general_config_rewrite_preserves_existing_file_shape() {
+        let setting = find_general_config_setting("ups.low_battery_percent").unwrap();
+        let next = rewrite_toml_setting(
+            "[ups]\nlow_battery_percent = 15\n\n[web]\nallow_writes = true\n",
+            setting,
+            "30",
+        );
+
+        assert!(next.contains("[ups]\nlow_battery_percent = 30"));
+        assert!(next.contains("[web]\nallow_writes = true"));
     }
 
     fn test_event(timestamp_secs: u64, kind: EventKind, message: &str) -> Event {

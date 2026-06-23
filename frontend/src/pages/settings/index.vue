@@ -1,23 +1,34 @@
 <script setup lang="ts">
 import { useRouter } from 'vue-router'
 import { useOpenApc } from '../../composables/useOpenApc'
-import type { SettingSubset } from '../../composables/useOpenApc'
 
 const router = useRouter()
 const {
   loading,
+  error,
+  actionResult,
   settingsError,
-  settingsCapabilityRows,
-  visibleSettingSubsetCards,
+  generalConfigSettings,
+  generalConfigDrafts,
+  generalSettings,
+  settingDrafts,
   visibleSettingDomainCards,
+  canWriteGeneralConfig,
+  canWriteSetting,
+  settingOptions,
+  settingLabel,
+  settingDescription,
+  settingValue,
+  settingAvailabilityColor,
+  writeGeneralConfigSetting,
+  writeSetting,
+  refreshGeneralConfigSettings,
   refreshSettings,
-  openSettingsSubset,
   openSettingsDomain
 } = useOpenApc()
 
-function browseSubset(subset: SettingSubset) {
-  openSettingsSubset(subset)
-  void router.push('/settings/browser')
+function refreshGeneralSettings() {
+  void Promise.all([refreshGeneralConfigSettings(), refreshSettings()])
 }
 
 function browseDomain(domain: string) {
@@ -29,8 +40,8 @@ function browseDomain(domain: string) {
 <template>
   <div>
     <UPageCard
-      title="PowerChute model"
-      description="UPS HID capabilities mapped to OpenAPC behavior."
+      title="General settings"
+      description="Runtime OpenAPC settings and general PowerChute configuration exposed through the API."
       variant="naked"
       orientation="horizontal"
       class="mb-4"
@@ -42,9 +53,27 @@ function browseDomain(domain: string) {
         variant="soft"
         :loading="loading"
         class="w-fit lg:ms-auto"
-        @click="refreshSettings"
+        @click="refreshGeneralSettings"
       />
     </UPageCard>
+
+    <UAlert
+      v-if="error"
+      color="error"
+      variant="soft"
+      icon="i-lucide-circle-alert"
+      :title="error"
+      class="mb-4"
+    />
+
+    <UAlert
+      v-if="actionResult"
+      color="success"
+      variant="soft"
+      icon="i-lucide-circle-check"
+      :title="actionResult"
+      class="mb-4"
+    />
 
     <UAlert
       v-if="settingsError"
@@ -55,56 +84,131 @@ function browseDomain(domain: string) {
       class="mb-4"
     />
 
+    <UPageCard
+      title="OpenAPC"
+      description="Agent thresholds and timing that are applied by the running service."
+      variant="naked"
+      class="mb-4"
+    />
+
     <UPageCard variant="subtle" :ui="{ container: 'divide-y divide-default' }">
       <UFormField
-        v-for="row in settingsCapabilityRows"
-        :key="row.name"
-        :name="row.name"
-        :label="row.label"
-        :description="row.description"
+        v-for="setting in generalConfigSettings"
+        :key="setting.name"
+        :name="setting.name"
+        :label="setting.label"
+        :description="setting.description"
         class="flex max-sm:flex-col justify-between items-start gap-4"
       >
-        <UBadge :color="row.color" variant="soft">
-          {{ row.value }}
-        </UBadge>
+        <div class="flex min-w-0 flex-wrap items-center justify-end gap-2">
+          <UBadge color="neutral" variant="subtle">
+            {{ setting.name }}
+          </UBadge>
+          <USwitch
+            v-if="setting.value_kind === 'boolean'"
+            :model-value="generalConfigDrafts[setting.name] === 'true'"
+            :disabled="!canWriteGeneralConfig(setting)"
+            @update:model-value="generalConfigDrafts[setting.name] = $event ? 'true' : 'false'"
+          />
+          <UInput
+            v-else
+            v-model="generalConfigDrafts[setting.name]"
+            type="number"
+            class="w-36"
+            :disabled="!canWriteGeneralConfig(setting)"
+          />
+          <UBadge v-if="setting.unit" color="neutral" variant="subtle">
+            {{ setting.unit }}
+          </UBadge>
+          <UButton
+            icon="i-lucide-save"
+            color="neutral"
+            variant="soft"
+            :disabled="!canWriteGeneralConfig(setting)"
+            :loading="loading"
+            @click="writeGeneralConfigSetting(setting)"
+          >
+            Save
+          </UButton>
+        </div>
       </UFormField>
+
+      <div v-if="generalConfigSettings.length === 0" class="grid min-h-40 place-items-center p-8 text-center">
+        <div class="space-y-2">
+          <UIcon name="i-lucide-sliders-horizontal" class="mx-auto size-8 text-dimmed" />
+          <div class="font-medium text-highlighted">
+            No OpenAPC general settings loaded
+          </div>
+        </div>
+      </div>
     </UPageCard>
 
     <UPageCard
-      title="PowerChute subsets"
-      description="Operator-focused views across native UPS HID domains."
+      title="PowerChute"
+      description="General UPS configuration values allowed through the generic PowerChute write API."
       variant="naked"
       class="mb-4 mt-8"
     />
 
     <UPageCard variant="subtle" :ui="{ container: 'divide-y divide-default' }">
       <UFormField
-        v-for="subset in visibleSettingSubsetCards"
-        :key="subset.id"
-        :name="subset.id"
-        :label="subset.label"
-        :description="subset.description"
+        v-for="setting in generalSettings"
+        :key="setting.name"
+        :name="setting.name"
+        :label="settingLabel(setting)"
+        :description="settingDescription(setting)"
         class="flex max-sm:flex-col justify-between items-start gap-4"
       >
-        <div class="flex flex-wrap items-center justify-end gap-2">
+        <div class="flex min-w-0 flex-wrap items-center justify-end gap-2">
           <UBadge color="neutral" variant="subtle">
-            {{ subset.total }}
+            {{ setting.domain }}
           </UBadge>
-          <UBadge v-if="subset.available" color="success" variant="soft">
-            {{ subset.available }} available
+          <USelect
+            v-if="settingOptions(setting).length"
+            v-model="settingDrafts[setting.name]"
+            :items="settingOptions(setting)"
+            value-key="value"
+            label-key="label"
+            class="w-56"
+            :disabled="!canWriteSetting(setting)"
+          />
+          <UInput
+            v-else
+            v-model="settingDrafts[setting.name]"
+            class="w-40"
+            :disabled="!canWriteSetting(setting)"
+          />
+          <UBadge :color="settingAvailabilityColor(setting)" variant="soft">
+            {{ settingValue(setting) }}
           </UBadge>
-          <UBadge v-if="subset.writable" color="primary" variant="soft">
-            {{ subset.writable }} writable
-          </UBadge>
+          <UButton
+            icon="i-lucide-save"
+            color="neutral"
+            variant="soft"
+            :disabled="!canWriteSetting(setting)"
+            :loading="loading"
+            @click="writeSetting(setting)"
+          >
+            Save
+          </UButton>
           <UButton
             icon="i-lucide-arrow-right"
             color="neutral"
             variant="ghost"
             square
-            @click="browseSubset(subset.id)"
+            @click="browseDomain(setting.domain)"
           />
         </div>
       </UFormField>
+
+      <div v-if="generalSettings.length === 0" class="grid min-h-40 place-items-center p-8 text-center">
+        <div class="space-y-2">
+          <UIcon name="i-lucide-sliders-horizontal" class="mx-auto size-8 text-dimmed" />
+          <div class="font-medium text-highlighted">
+            No PowerChute general settings loaded
+          </div>
+        </div>
+      </div>
     </UPageCard>
 
     <UPageCard

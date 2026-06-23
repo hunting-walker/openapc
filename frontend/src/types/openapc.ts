@@ -93,6 +93,31 @@ export interface ConfigResponse {
   }
 }
 
+export interface GeneralConfigSettingResponse {
+  name: string
+  section: string
+  key: string
+  label: string
+  description: string
+  value_kind: string
+  unit: string | null
+  value: string
+  decoded: string
+  writable: boolean
+}
+
+export interface GeneralConfigSettingsResponse {
+  settings: GeneralConfigSettingResponse[]
+}
+
+export interface GeneralConfigWriteResponse {
+  name: string
+  input: string
+  value: string
+  decoded: string
+  persisted: boolean
+}
+
 export interface SettingResponse {
   name: string
   target: string
@@ -103,6 +128,7 @@ export interface SettingResponse {
   value_kind: string
   unit: string | null
   allowed_values: string | null
+  general_write: boolean
   available: boolean
   value: number | null
   decoded: string | null

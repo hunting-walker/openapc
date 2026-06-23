@@ -28,12 +28,40 @@ pub struct HistorySnapshot {
 
 #[derive(Debug, Clone, Default)]
 pub struct SharedAgentState {
+    config: Arc<RwLock<AgentConfig>>,
     latest_snapshot: Arc<RwLock<Option<LatestSnapshot>>>,
     history: Arc<RwLock<Vec<HistorySnapshot>>>,
     event_history: EventHistory,
 }
 
 impl SharedAgentState {
+    pub fn new(config: AgentConfig) -> Self {
+        Self {
+            config: Arc::new(RwLock::new(config)),
+            latest_snapshot: Arc::new(RwLock::new(None)),
+            history: Arc::new(RwLock::new(Vec::new())),
+            event_history: EventHistory::default(),
+        }
+    }
+
+    pub fn config(&self) -> AgentConfig {
+        self.config
+            .read()
+            .ok()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn replace_config(&self, config: AgentConfig) -> AppResult<()> {
+        config.validate()?;
+        let mut guard = self
+            .config
+            .write()
+            .map_err(|_| crate::app_error("shared agent config lock is poisoned"))?;
+        *guard = config;
+        Ok(())
+    }
+
     pub fn set_snapshot(&self, driver_name: &str, snapshot: &UpsSnapshot) {
         let timestamp = now_secs();
         let latest = LatestSnapshot {
@@ -232,7 +260,7 @@ pub fn run_from_options(options: AgentOptions) -> AppResult<()> {
         return print_ups_snapshot(&mut driver);
     }
 
-    let shared_state = SharedAgentState::default();
+    let shared_state = SharedAgentState::new(config.clone());
     let event_history = shared_state.event_history();
     if let Some(path) = &config.event_log {
         if let Err(err) = event_history.load_from_file(path) {
@@ -244,7 +272,9 @@ pub fn run_from_options(options: AgentOptions) -> AppResult<()> {
     }
     let logger = EventLogger::new(config.event_log.clone()).with_history(event_history);
     if !options.once {
-        if let Some(addr) = crate::api::spawn_api_server(&config, shared_state.clone())? {
+        if let Some(addr) =
+            crate::api::spawn_api_server(&config, config_path.clone(), shared_state.clone())?
+        {
             logger.log(&Event::new(
                 EventKind::Info,
                 format!("OpenAPC REST API listening on http://{addr}"),
@@ -447,6 +477,16 @@ fn run_agent_with_state<D: UpsDriver>(
     ))?;
 
     loop {
+        let current_config = shared_state
+            .as_ref()
+            .map(SharedAgentState::config)
+            .unwrap_or_else(|| config.clone());
+        let current_notify_target = if shared_state.is_some() {
+            notify_target_for_config(&current_config)
+        } else {
+            notify_target.clone()
+        };
+
         let snapshot = match driver.snapshot() {
             Ok(snapshot) => snapshot,
             Err(err) => {
@@ -457,7 +497,7 @@ fn run_agent_with_state<D: UpsDriver>(
                 if once {
                     return Err(err);
                 }
-                thread::sleep(Duration::from_secs(config.poll_interval_secs));
+                thread::sleep(Duration::from_secs(current_config.poll_interval_secs));
                 continue;
             }
         };
@@ -467,16 +507,16 @@ fn run_agent_with_state<D: UpsDriver>(
         }
 
         emit_state_events(
-            &config,
+            &current_config,
             &logger,
             &notifier,
-            &notify_target,
+            &current_notify_target,
             previous.as_ref(),
             &snapshot,
         )?;
 
         update_shutdown_state(
-            &config,
+            &current_config,
             &logger,
             &mut driver,
             &snapshot,
@@ -489,10 +529,18 @@ fn run_agent_with_state<D: UpsDriver>(
             break;
         }
 
-        thread::sleep(Duration::from_secs(config.poll_interval_secs));
+        thread::sleep(Duration::from_secs(current_config.poll_interval_secs));
     }
 
     Ok(())
+}
+
+fn notify_target_for_config(config: &AgentConfig) -> NotifyTarget {
+    if config.notify_all {
+        NotifyTarget::All
+    } else {
+        NotifyTarget::Users(Vec::new())
+    }
 }
 
 fn update_shutdown_state<D: UpsDriver>(
