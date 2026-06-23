@@ -26,6 +26,7 @@ const {
   settingsStats,
   powerSettings,
   protectionCards,
+  unreadEventCount,
   lastRefreshLabel,
   apiBaseLabel,
   refreshAll,
@@ -162,7 +163,7 @@ function isChartSeriesKey(value: unknown): value is ChartSeriesKey {
               square
               @click="isNotificationsSlideoverOpen = true"
             >
-              <UChip color="error" inset :show="false">
+              <UChip color="primary" inset :show="unreadEventCount > 0">
                 <UIcon name="i-lucide-bell" class="size-5 shrink-0" />
               </UChip>
             </UButton>

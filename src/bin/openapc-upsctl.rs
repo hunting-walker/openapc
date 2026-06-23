@@ -1,7 +1,11 @@
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
 
+use openapc::config::AgentConfig;
+use openapc::events::Event;
 use openapc::powerchute;
 use openapc::{app_error, AppResult};
 
@@ -42,6 +46,7 @@ enum Command {
     SelfTest,
     RuntimeCalibration,
     AbortRuntimeCalibration,
+    Events { path: Option<PathBuf> },
     ShutdownTarget,
     ShutdownAfterDelay { seconds: i32 },
 }
@@ -56,7 +61,20 @@ enum HidTarget {
 #[cfg(target_os = "linux")]
 fn run() -> AppResult<()> {
     let options = Options::from_env_args()?;
-    let device = match options.device {
+
+    let Options {
+        device,
+        allow_write,
+        allow_power_off,
+        command,
+    } = options;
+
+    let command = match command {
+        Command::Events { path } => return print_events(path),
+        command => command,
+    };
+
+    let device = match device {
         Some(path) => path,
         None => {
             openapc::linux::first_apc_hiddev_device()?
@@ -68,7 +86,7 @@ fn run() -> AppResult<()> {
     };
     let driver = openapc::linux::open_hiddev_standard_ups(&device)?;
 
-    match options.command {
+    match command {
         Command::List => {
             println!("device={}", device.display());
             for usage in driver.usages() {
@@ -155,7 +173,7 @@ fn run() -> AppResult<()> {
             println!("target={} value={value}", target_name(target));
         }
         Command::Write { target, value } => {
-            if !options.allow_write {
+            if !allow_write {
                 return Err(app_error(
                     "write requires --allow-write; feature writes may change UPS behavior",
                 ));
@@ -179,7 +197,7 @@ fn run() -> AppResult<()> {
             );
         }
         Command::WriteSetting { name, value } => {
-            if !options.allow_write {
+            if !allow_write {
                 return Err(app_error(
                     "write-setting requires --allow-write; feature writes may change UPS behavior",
                 ));
@@ -212,7 +230,7 @@ fn run() -> AppResult<()> {
             );
         }
         Command::SelfTest => {
-            if !options.allow_write {
+            if !allow_write {
                 return Err(app_error(
                     "self-test requires --allow-write; this starts a UPS battery self-test",
                 ));
@@ -229,7 +247,7 @@ fn run() -> AppResult<()> {
             );
         }
         Command::RuntimeCalibration => {
-            if !options.allow_write {
+            if !allow_write {
                 return Err(app_error(
                     "runtime-calibration requires --allow-write; this starts a UPS runtime calibration",
                 ));
@@ -246,7 +264,7 @@ fn run() -> AppResult<()> {
             );
         }
         Command::AbortRuntimeCalibration => {
-            if !options.allow_write {
+            if !allow_write {
                 return Err(app_error(
                     "abort-runtime-calibration requires --allow-write; this aborts a UPS runtime calibration",
                 ));
@@ -267,7 +285,7 @@ fn run() -> AppResult<()> {
             println!("target={} current={current}", target_name(target));
         }
         Command::ShutdownAfterDelay { seconds } => {
-            if !options.allow_power_off {
+            if !allow_power_off {
                 return Err(app_error(
                     "shutdown-after-delay requires --allow-power-off; this may turn UPS output off",
                 ));
@@ -281,6 +299,7 @@ fn run() -> AppResult<()> {
                 target_name(target)
             );
         }
+        Command::Events { .. } => unreachable!("events is handled before opening the UPS device"),
     }
 
     Ok(())
@@ -351,6 +370,10 @@ fn parse_command(args: &[String]) -> AppResult<Command> {
         [command] if command == "self-test" => Ok(Command::SelfTest),
         [command] if command == "runtime-calibration" => Ok(Command::RuntimeCalibration),
         [command] if command == "abort-runtime-calibration" => Ok(Command::AbortRuntimeCalibration),
+        [command] if command == "events" => Ok(Command::Events { path: None }),
+        [command, path] if command == "events" => Ok(Command::Events {
+            path: Some(PathBuf::from(path)),
+        }),
         [command] if command == "shutdown-target" => Ok(Command::ShutdownTarget),
         [command, seconds] if command == "shutdown-after-delay" => {
             let seconds = seconds
@@ -362,12 +385,74 @@ fn parse_command(args: &[String]) -> AppResult<Command> {
             Ok(Command::ShutdownAfterDelay { seconds })
         }
         [] => Err(app_error(
-            "missing command; use list, settings, coverage, read, or write",
+            "missing command; use list, settings, coverage, events, read, or write",
         )),
         _ => Err(app_error(
-            "invalid command; use list, settings, coverage, read TARGET, write TARGET VALUE, read-setting NAME, write-setting NAME VALUE, test-status, self-test, runtime-calibration, abort-runtime-calibration, shutdown-target, or shutdown-after-delay SECONDS",
+            "invalid command; use list, settings, coverage, events [PATH], read TARGET, write TARGET VALUE, read-setting NAME, write-setting NAME VALUE, test-status, self-test, runtime-calibration, abort-runtime-calibration, shutdown-target, or shutdown-after-delay SECONDS",
         )),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn print_events(path: Option<PathBuf>) -> AppResult<()> {
+    let path = event_log_path(path)?;
+    let file = File::open(&path)?;
+
+    println!("event_log={}", path.display());
+    for line in BufReader::new(file).lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+
+        if let Some(event) = Event::parse_log_line(&line) {
+            println!(
+                "timestamp_secs={} id={} kind={} severity={} message={}",
+                event.timestamp_secs,
+                event.id(),
+                event.kind,
+                event.kind.severity(),
+                event.message
+            );
+        } else {
+            println!("malformed=true line={line}");
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn event_log_path(explicit: Option<PathBuf>) -> AppResult<PathBuf> {
+    if let Some(path) = explicit {
+        return Ok(path);
+    }
+
+    let config_path = default_agent_config_path();
+    let config = AgentConfig::from_optional_file(config_path.as_deref())?;
+    if let Some(path) = config.event_log {
+        return Ok(path);
+    }
+
+    let packaged_default = PathBuf::from("/var/log/openapc/events.log");
+    if packaged_default.exists() {
+        return Ok(packaged_default);
+    }
+
+    Err(app_error(
+        "no event log configured; pass openapc-upsctl events PATH or set [events] event_log",
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn default_agent_config_path() -> Option<PathBuf> {
+    [
+        "/etc/openapc/openapc.toml",
+        "/usr/local/etc/openapc/openapc.toml",
+    ]
+    .iter()
+    .find(|path| std::path::Path::new(path).exists())
+    .map(PathBuf::from)
 }
 
 #[cfg(target_os = "linux")]
@@ -579,8 +664,12 @@ fn print_usage() {
   openapc-upsctl [--device /dev/usb/hiddevN] --allow-write self-test
   openapc-upsctl [--device /dev/usb/hiddevN] --allow-write runtime-calibration
   openapc-upsctl [--device /dev/usb/hiddevN] --allow-write abort-runtime-calibration
+  openapc-upsctl events [PATH]
   openapc-upsctl [--device /dev/usb/hiddevN] shutdown-target
   openapc-upsctl [--device /dev/usb/hiddevN] --allow-power-off shutdown-after-delay SECONDS
+
+events reads PATH, the configured [events] event_log, or the packaged default
+/var/log/openapc/events.log. It does not open the UPS device.
 
 TARGET can be a HID usage code such as 0x00840057 or a PowerChute HID path
 such as 0x84:0x1c:0x84:0x57.
@@ -647,5 +736,14 @@ mod tests {
 
         let command = parse_command(&["abort-runtime-calibration".to_string()]).unwrap();
         assert!(matches!(command, Command::AbortRuntimeCalibration));
+
+        let command = parse_command(&["events".to_string()]).unwrap();
+        assert!(matches!(command, Command::Events { path: None }));
+
+        let command =
+            parse_command(&["events".to_string(), "/tmp/openapc-events.log".to_string()]).unwrap();
+        assert!(
+            matches!(command, Command::Events { path: Some(path) } if path == PathBuf::from("/tmp/openapc-events.log"))
+        );
     }
 }

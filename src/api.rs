@@ -82,7 +82,12 @@ fn api_router(state: Arc<ApiState>) -> Router {
     Router::new()
         .route("/api/v1/health", get(health))
         .route("/api/v1/config", get(config))
-        .route("/api/v1/events", get(list_events))
+        .route("/api/v1/events", get(list_events).delete(delete_all_events))
+        .route("/api/v1/events/read", post(mark_all_events_read))
+        .route(
+            "/api/v1/events/{id}",
+            delete(delete_event).put(update_event_read),
+        )
         .route("/api/v1/ups/snapshot", get(snapshot))
         .route("/api/v1/ups/history", get(history))
         .route("/api/v1/powerchute/settings", get(list_settings))
@@ -149,9 +154,8 @@ async fn list_events(
     Query(query): Query<EventsQuery>,
 ) -> Json<EventsResponse> {
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
-    let events = state
-        .shared_state
-        .event_history()
+    let history = state.shared_state.event_history();
+    let events = history
         .recent(500)
         .into_iter()
         .filter(|event| event_matches_query(event, &query))
@@ -163,6 +167,8 @@ async fn list_events(
             .cloned()
             .into_iter()
             .map(|event| EventResponse {
+                id: event.id(),
+                read: history.is_read(&event),
                 timestamp_secs: event.timestamp_secs,
                 kind: event.kind.to_string(),
                 severity: event.kind.severity().to_string(),
@@ -170,6 +176,87 @@ async fn list_events(
             })
             .collect(),
     })
+}
+
+async fn update_event_read(
+    State(state): State<Arc<ApiState>>,
+    Path(id): Path<String>,
+    Json(body): Json<EventReadRequest>,
+) -> Result<Json<EventActionResponse>, ApiError> {
+    let history = state.shared_state.event_history();
+    if !history.set_read(&id, body.read) {
+        return Err(event_not_found(&id));
+    }
+
+    Ok(Json(EventActionResponse {
+        id: Some(id),
+        read: Some(body.read),
+        deleted: None,
+        count: None,
+    }))
+}
+
+async fn mark_all_events_read(State(state): State<Arc<ApiState>>) -> Json<EventActionResponse> {
+    let count = state.shared_state.event_history().mark_all_read();
+    Json(EventActionResponse {
+        id: None,
+        read: Some(true),
+        deleted: None,
+        count: Some(count),
+    })
+}
+
+async fn delete_event(
+    State(state): State<Arc<ApiState>>,
+    Path(id): Path<String>,
+) -> Result<Json<EventActionResponse>, ApiError> {
+    let history = state.shared_state.event_history();
+    if !history.delete(&id) {
+        return Err(event_not_found(&id));
+    }
+
+    if let Some(path) = &state.config.event_log {
+        history.write_to_file(path).map_err(|err| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to rewrite event log {}: {err}", path.display()),
+            )
+        })?;
+    }
+
+    Ok(Json(EventActionResponse {
+        id: Some(id),
+        read: None,
+        deleted: Some(true),
+        count: None,
+    }))
+}
+
+async fn delete_all_events(
+    State(state): State<Arc<ApiState>>,
+) -> Result<Json<EventActionResponse>, ApiError> {
+    let history = state.shared_state.event_history();
+    let count = history.clear();
+
+    if let Some(path) = &state.config.event_log {
+        history.write_to_file(path).map_err(|err| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to rewrite event log {}: {err}", path.display()),
+            )
+        })?;
+    }
+
+    Ok(Json(EventActionResponse {
+        id: None,
+        read: None,
+        deleted: Some(true),
+        count: Some(count),
+    }))
+}
+
+fn event_not_found(id: &str) -> ApiError {
+    ApiError::new(StatusCode::NOT_FOUND, format!("unknown event: {id}"))
 }
 
 fn event_matches_query(event: &crate::events::Event, query: &EventsQuery) -> bool {
@@ -661,10 +748,25 @@ struct EventsResponse {
 
 #[derive(Debug, Serialize)]
 struct EventResponse {
+    id: String,
+    read: bool,
     timestamp_secs: u64,
     kind: String,
     severity: String,
     message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct EventReadRequest {
+    read: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct EventActionResponse {
+    id: Option<String>,
+    read: Option<bool>,
+    deleted: Option<bool>,
+    count: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -837,4 +939,97 @@ struct WebConfigResponse {
 
 fn display_path(path: Option<&PathBuf>) -> Option<String> {
     path.map(|path| path.display().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::{Event, EventKind};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[tokio::test]
+    async fn event_handlers_update_read_state_and_delete_persisted_events() {
+        let log_path = temp_event_log_path("event-handlers");
+        let _ = std::fs::remove_file(&log_path);
+
+        let mut config = AgentConfig::default();
+        config.event_log = Some(log_path.clone());
+        let shared_state = SharedAgentState::default();
+        let history = shared_state.event_history();
+        let first = test_event(1, EventKind::Info, "first");
+        let second = test_event(2, EventKind::OnBattery, "second");
+        let first_id = first.id();
+        let second_id = second.id();
+        history.push(first);
+        history.push(second);
+
+        let state = Arc::new(ApiState {
+            config,
+            shared_state,
+            token: Arc::from("test"),
+        });
+
+        let _ = update_event_read(
+            State(state.clone()),
+            Path(first_id.clone()),
+            Json(EventReadRequest { read: true }),
+        )
+        .await
+        .expect("mark event read");
+
+        let Json(events) = list_events(
+            State(state.clone()),
+            Query(EventsQuery {
+                limit: Some(500),
+                since_secs: None,
+                until_secs: None,
+                kind: None,
+                severity: None,
+            }),
+        )
+        .await;
+        let first_response = events
+            .events
+            .iter()
+            .find(|event| event.id == first_id)
+            .expect("first event");
+        assert!(first_response.read);
+
+        let _ = delete_event(State(state.clone()), Path(second_id.clone()))
+            .await
+            .expect("delete event");
+        assert!(!history
+            .recent(500)
+            .iter()
+            .any(|event| event.id() == second_id));
+
+        let contents = std::fs::read_to_string(&log_path).expect("rewritten event log");
+        assert!(contents.contains("[info] first"));
+        assert!(!contents.contains("[on_battery] second"));
+
+        let _ = delete_all_events(State(state))
+            .await
+            .expect("delete all events");
+        assert!(history.recent(500).is_empty());
+
+        let contents = std::fs::read_to_string(&log_path).expect("cleared event log");
+        assert!(contents.is_empty());
+        let _ = std::fs::remove_file(log_path);
+    }
+
+    fn test_event(timestamp_secs: u64, kind: EventKind, message: &str) -> Event {
+        Event {
+            timestamp_secs,
+            kind,
+            message: message.to_string(),
+        }
+    }
+
+    fn temp_event_log_path(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("openapc-{name}-{}-{nanos}.log", std::process::id()))
+    }
 }

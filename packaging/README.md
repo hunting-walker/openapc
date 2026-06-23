@@ -105,6 +105,24 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:6547/api/v1/ups/history
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:6547/api/v1/powerchute/settings
 ```
 
+Event read/delete operations are also exposed over the API:
+
+```bash
+EVENT_ID="..."
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"read":true}' \
+  "http://127.0.0.1:6547/api/v1/events/$EVENT_ID"
+curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:6547/api/v1/events/read
+curl -X DELETE -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:6547/api/v1/events/$EVENT_ID"
+curl -X DELETE -H "Authorization: Bearer $TOKEN" http://127.0.0.1:6547/api/v1/events
+```
+
+`openapc-upsctl events [PATH]` reads the configured event log or a supplied log
+path without opening the UPS device.
+
+Known issue: read/unread state is process-local and resets after agent restart.
+Deleted events are persisted by rewriting the configured event log.
+
 ## Uninstall
 
 ```bash

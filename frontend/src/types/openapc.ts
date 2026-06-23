@@ -25,6 +25,8 @@ export interface HistoryResponse {
 export type EventSeverity = 'success' | 'warning' | 'error' | 'neutral'
 
 export interface EventResponse {
+  id: string
+  read: boolean
   timestamp_secs: number
   kind: string
   severity: EventSeverity
@@ -33,6 +35,13 @@ export interface EventResponse {
 
 export interface EventsResponse {
   events: EventResponse[]
+}
+
+export interface EventActionResponse {
+  id: string | null
+  read: boolean | null
+  deleted: boolean | null
+  count: number | null
 }
 
 export interface HealthResponse {

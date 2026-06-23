@@ -174,6 +174,29 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:6547/api/v1/powerchute/s
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:6547/api/v1/ups/shutdown-target
 ```
 
+Event state endpoints update the web notification/event views. Event deletion
+also rewrites the configured event log when `[events] event_log` is set:
+
+```bash
+EVENT_ID="..."
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"read":true}' \
+  "http://127.0.0.1:6547/api/v1/events/$EVENT_ID"
+
+curl -X POST -H "Authorization: Bearer $TOKEN" \
+  http://127.0.0.1:6547/api/v1/events/read
+
+curl -X DELETE -H "Authorization: Bearer $TOKEN" \
+  "http://127.0.0.1:6547/api/v1/events/$EVENT_ID"
+
+curl -X DELETE -H "Authorization: Bearer $TOKEN" \
+  http://127.0.0.1:6547/api/v1/events
+```
+
+Known issue: event read/unread state is currently kept in the running agent
+process, so restarting the agent resets read state. Deleted events are
+persisted by rewriting the event log.
+
 Write endpoints are disabled unless `[web] allow_writes = true`:
 
 ```bash
@@ -218,6 +241,13 @@ Show the same PowerChute HID map with OpenAPC coverage metadata:
 
 ```bash
 sudo ./target/debug/openapc-upsctl coverage
+```
+
+Read the persistent event log without opening the UPS device:
+
+```bash
+./target/debug/openapc-upsctl events
+./target/debug/openapc-upsctl events /var/log/openapc/events.log
 ```
 
 For each mapped PowerChute HID point, this reports the target path, domain,

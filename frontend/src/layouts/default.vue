@@ -9,6 +9,7 @@ const {
   tokenDraft,
   apiBaseDraft,
   health,
+  unreadEventCount,
   loading,
   error,
   connect,
@@ -28,6 +29,7 @@ const links = computed<NavigationMenuItem[][]>(() => [[{
   label: 'Events',
   icon: 'i-lucide-bell-ring',
   to: '/events',
+  badge: unreadEventCount.value > 0 ? unreadEventCount.value.toString() : undefined,
   onSelect: () => {
     open.value = false
   }
@@ -35,9 +37,34 @@ const links = computed<NavigationMenuItem[][]>(() => [[{
   label: 'Settings',
   icon: 'i-lucide-sliders-horizontal',
   to: '/settings',
-  onSelect: () => {
-    open.value = false
-  }
+  defaultOpen: true,
+  type: 'trigger',
+  children: [{
+    label: 'General',
+    to: '/settings',
+    exact: true,
+    onSelect: () => {
+      open.value = false
+    }
+  }, {
+    label: 'Controls',
+    to: '/settings/controls',
+    onSelect: () => {
+      open.value = false
+    }
+  }, {
+    label: 'Browser',
+    to: '/settings/browser',
+    onSelect: () => {
+      open.value = false
+    }
+  }, {
+    label: 'Security',
+    to: '/settings/security',
+    onSelect: () => {
+      open.value = false
+    }
+  }]
 }, {
   label: 'Controls',
   icon: 'i-lucide-power',

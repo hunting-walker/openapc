@@ -3,7 +3,16 @@ import { useDashboard } from '../composables/useDashboard'
 import { useOpenApc } from '../composables/useOpenApc'
 
 const { isNotificationsSlideoverOpen } = useDashboard()
-const { displayedEvents, eventIcon, eventKindLabel, formatTime } = useOpenApc()
+const {
+  notificationEvents,
+  eventIcon,
+  eventKindLabel,
+  isEventRead,
+  markEventRead,
+  markAllEventsRead,
+  deleteEvent,
+  formatTime
+} = useOpenApc()
 </script>
 
 <template>
@@ -12,38 +21,67 @@ const { displayedEvents, eventIcon, eventKindLabel, formatTime } = useOpenApc()
     title="Notifications"
   >
     <template #body>
-      <RouterLink
-        v-for="event in displayedEvents.slice(0, 20)"
-        :key="`${event.timestamp_secs}-${event.kind}-${event.message}`"
-        to="/events"
+      <div class="mb-3 flex justify-end">
+        <UButton
+          icon="i-lucide-mail-open"
+          label="Mark all read"
+          color="neutral"
+          variant="ghost"
+          size="sm"
+          :disabled="notificationEvents.every(isEventRead)"
+          @click="markAllEventsRead"
+        />
+      </div>
+
+      <div
+        v-for="event in notificationEvents"
+        :key="event.id"
         class="px-3 py-2.5 rounded-md hover:bg-elevated/50 flex items-center gap-3 relative -mx-3 first:-mt-3 last:-mb-3"
+        :class="isEventRead(event) ? 'opacity-70' : ''"
       >
-        <UChip
-          color="error"
-          :show="event.severity === 'error' || event.severity === 'warning'"
-          inset
+        <RouterLink
+          to="/events"
+          class="min-w-0 flex flex-1 items-center gap-3"
+          @click="markEventRead(event)"
         >
-          <UAvatar :icon="eventIcon(event)" size="md" />
-        </UChip>
+          <UChip
+            color="primary"
+            :show="!isEventRead(event)"
+            inset
+          >
+            <UBadge :color="event.severity" variant="soft" size="lg" square>
+              <UIcon :name="eventIcon(event)" class="size-5" />
+            </UBadge>
+          </UChip>
 
-        <div class="text-sm flex-1">
-          <p class="flex items-center justify-between">
-            <span class="text-highlighted font-medium">{{ eventKindLabel(event.kind) }}</span>
+          <div class="min-w-0 flex-1 text-sm">
+            <p class="flex items-center justify-between gap-3">
+              <span class="truncate text-highlighted font-medium">{{ eventKindLabel(event.kind) }}</span>
 
-            <time
-              :datetime="new Date(event.timestamp_secs * 1000).toISOString()"
-              class="text-muted text-xs"
-              v-text="formatTime(event.timestamp_secs)"
-            />
-          </p>
+              <time
+                :datetime="new Date(event.timestamp_secs * 1000).toISOString()"
+                class="shrink-0 text-muted text-xs"
+                v-text="formatTime(event.timestamp_secs)"
+              />
+            </p>
 
-          <p class="text-dimmed">
-            {{ event.message }}
-          </p>
-        </div>
-      </RouterLink>
+            <p class="line-clamp-2 text-dimmed">
+              {{ event.message }}
+            </p>
+          </div>
+        </RouterLink>
 
-      <div v-if="displayedEvents.length === 0" class="px-3 py-2.5 rounded-md text-sm text-dimmed -mx-3">
+        <UButton
+          icon="i-lucide-trash-2"
+          color="neutral"
+          variant="ghost"
+          square
+          size="sm"
+          @click="deleteEvent(event)"
+        />
+      </div>
+
+      <div v-if="notificationEvents.length === 0" class="px-3 py-2.5 rounded-md text-sm text-dimmed -mx-3">
         No events recorded.
       </div>
     </template>

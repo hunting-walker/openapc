@@ -4,6 +4,7 @@ import { createSharedComposable } from '@vueuse/core'
 import { ApiError, OpenApcApi } from '../api'
 import type {
   ConfigResponse,
+  EventActionResponse,
   EventResponse,
   EventsResponse,
   HealthResponse,
@@ -25,6 +26,8 @@ export type EventFilter = 'all' | 'attention' | 'error' | 'warning' | 'success' 
 export type EventWindow = 'all' | '1h' | '6h' | '24h' | '7d'
 export type EventKindFilter = 'all' | 'power' | 'battery' | 'runtime' | 'shutdown' | 'communication' | 'info'
 export type UiColor = 'primary' | 'secondary' | 'success' | 'info' | 'warning' | 'error' | 'neutral'
+
+export type EventReadFilter = 'all' | 'unread' | 'read'
 
 interface SettingDomainMeta {
   label: string
@@ -223,6 +226,7 @@ const _useOpenApc = () => {
   const eventFilter = ref<EventFilter>('all')
   const eventWindow = ref<EventWindow>('24h')
   const eventKindFilter = ref<EventKindFilter>('all')
+  const eventReadFilter = ref<EventReadFilter>('all')
   const eventQuery = ref('')
   const shutdownSeconds = ref(120)
   const confirmPowerOff = ref(false)
@@ -236,14 +240,15 @@ const _useOpenApc = () => {
   })
   const canWrite = computed(() => config.value?.web.allow_writes ?? false)
   const canPowerOff = computed(() => config.value?.web.allow_power_off ?? false)
+  const unreadEventCount = computed(() => events.value.filter(event => !event.read).length)
   const refreshIntervalMs = computed(() => Math.max(5000, (config.value?.agent.poll_interval_secs ?? 5) * 1000))
   let refreshTimer: ReturnType<typeof window.setInterval> | null = null
 
   const metricCards = computed(() => [{
-    label: 'Line state',
-    value: lineStateLabel(snapshotLineState.value),
-    icon: snapshotLineState.value === 'online' ? 'i-lucide-plug' : 'i-lucide-battery-warning',
-    tone: lineStateTone(snapshotLineState.value)
+    label: 'Unread',
+    value: unreadEventCount.value.toString(),
+    icon: 'i-lucide-mail',
+    tone: unreadEventCount.value > 0 ? 'primary' as const : 'neutral' as const
   }, {
     label: 'Battery',
     value: formatPercent(snapshot.value?.battery_capacity_percent),
@@ -494,15 +499,18 @@ const _useOpenApc = () => {
 
   const filteredEvents = computed(() => {
     const query = eventQuery.value.trim().toLowerCase()
-    return events.value.filter((event) => {
+    return windowedEvents.value.filter((event) => {
       const matchesSeverity = eventFilter.value === 'all'
         || (eventFilter.value === 'attention' && (event.severity === 'error' || event.severity === 'warning'))
         || event.severity === eventFilter.value
       const matchesKind = eventKindMatchesFilter(event, eventKindFilter.value)
+      const matchesRead = eventReadFilter.value === 'all'
+        || (eventReadFilter.value === 'read' && event.read)
+        || (eventReadFilter.value === 'unread' && !event.read)
       const matchesQuery = !query
         || event.kind.toLowerCase().includes(query)
         || event.message.toLowerCase().includes(query)
-      return matchesSeverity && matchesKind && matchesQuery
+      return matchesSeverity && matchesKind && matchesRead && matchesQuery
     })
   })
 
@@ -537,13 +545,22 @@ const _useOpenApc = () => {
     }
   })
 
+  const windowedEvents = computed(() => {
+    if (eventSinceSecs.value == null) {
+      return events.value
+    }
+    return events.value.filter(event => event.timestamp_secs >= eventSinceSecs.value!)
+  })
+
   const eventStats = computed(() => {
-    const total = events.value.length
-    const errors = events.value.filter(event => event.severity === 'error').length
-    const warnings = events.value.filter(event => event.severity === 'warning').length
-    const last = events.value.length > 0 ? events.value[events.value.length - 1] : null
+    const total = windowedEvents.value.length
+    const unread = windowedEvents.value.filter(event => !event.read).length
+    const errors = windowedEvents.value.filter(event => event.severity === 'error').length
+    const warnings = windowedEvents.value.filter(event => event.severity === 'warning').length
+    const last = windowedEvents.value.length > 0 ? windowedEvents.value[windowedEvents.value.length - 1] : null
     return {
       total,
+      unread,
       attention: errors + warnings,
       errors,
       last: last ? formatTime(last.timestamp_secs) : '-'
@@ -551,6 +568,11 @@ const _useOpenApc = () => {
   })
 
   const displayedEvents = computed(() => [...filteredEvents.value].reverse())
+  const notificationEvents = computed(() => {
+    return [...events.value]
+      .reverse()
+      .slice(0, 20)
+  })
 
   onMounted(() => {
     if (connected.value) {
@@ -566,12 +588,6 @@ const _useOpenApc = () => {
   watch([connected, autoRefresh, refreshIntervalMs], () => {
     sessionStorage.setItem('openapc.autoRefresh', autoRefresh.value ? 'true' : 'false')
     startAutoRefresh()
-  })
-
-  watch([eventFilter, eventWindow], () => {
-    if (connected.value) {
-      void refreshEvents()
-    }
   })
 
   async function connect() {
@@ -687,12 +703,6 @@ const _useOpenApc = () => {
     eventsError.value = ''
     try {
       const params = new URLSearchParams({ limit: '500' })
-      if (eventSinceSecs.value != null) {
-        params.set('since_secs', String(eventSinceSecs.value))
-      }
-      if (eventFilter.value !== 'all' && eventFilter.value !== 'attention') {
-        params.set('severity', eventFilter.value)
-      }
       const response = await client.value.get<EventsResponse>(`/api/v1/events?${params}`)
       events.value = response.events
     } catch (err) {
@@ -802,6 +812,57 @@ const _useOpenApc = () => {
     loading.value = false
   }
 
+  function eventId(event: EventResponse): string {
+    return event.id
+  }
+
+  function isEventRead(event: EventResponse): boolean {
+    return event.read
+  }
+
+  async function markEventRead(event: EventResponse, read = true) {
+    eventsError.value = ''
+    try {
+      await client.value.put<EventActionResponse>(
+        `/api/v1/events/${encodeURIComponent(eventId(event))}`,
+        { read }
+      )
+      events.value = events.value.map(item => item.id === event.id ? { ...item, read } : item)
+    } catch (err) {
+      eventsError.value = errorMessage(err)
+    }
+  }
+
+  async function markAllEventsRead() {
+    eventsError.value = ''
+    try {
+      await client.value.post<EventActionResponse>('/api/v1/events/read')
+      events.value = events.value.map(event => ({ ...event, read: true }))
+    } catch (err) {
+      eventsError.value = errorMessage(err)
+    }
+  }
+
+  async function deleteEvent(event: EventResponse) {
+    eventsError.value = ''
+    try {
+      await client.value.delete<EventActionResponse>(`/api/v1/events/${encodeURIComponent(eventId(event))}`)
+      events.value = events.value.filter(item => item.id !== event.id)
+    } catch (err) {
+      eventsError.value = errorMessage(err)
+    }
+  }
+
+  async function deleteAllEvents() {
+    eventsError.value = ''
+    try {
+      await client.value.delete<EventActionResponse>('/api/v1/events')
+      events.value = []
+    } catch (err) {
+      eventsError.value = errorMessage(err)
+    }
+  }
+
   return {
     tokenDraft,
     apiBaseDraft,
@@ -829,6 +890,7 @@ const _useOpenApc = () => {
     eventFilter,
     eventWindow,
     eventKindFilter,
+    eventReadFilter,
     eventQuery,
     shutdownSeconds,
     confirmPowerOff,
@@ -837,6 +899,7 @@ const _useOpenApc = () => {
     snapshotLineState,
     canWrite,
     canPowerOff,
+    unreadEventCount,
     metricCards,
     dashboardStatus,
     healthTone,
@@ -851,6 +914,7 @@ const _useOpenApc = () => {
     apiBaseLabel,
     filteredSettings,
     displayedEvents,
+    notificationEvents,
     eventWindowLabel,
     eventStats,
     connect,
@@ -868,6 +932,12 @@ const _useOpenApc = () => {
     writeSetting,
     runTestCommand,
     scheduleOutputShutdown,
+    eventId,
+    isEventRead,
+    markEventRead,
+    markAllEventsRead,
+    deleteEvent,
+    deleteAllEvents,
     domainMeta,
     settingLabel,
     settingDescription,

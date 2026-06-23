@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
@@ -94,20 +95,41 @@ impl Event {
             message: message.to_string(),
         })
     }
+
+    pub fn id(&self) -> String {
+        event_id(self.timestamp_secs, &self.kind.to_string(), &self.message)
+    }
+
+    fn log_line(&self) -> String {
+        format!("{} [{}] {}\n", self.timestamp_secs, self.kind, self.message)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct EventHistory {
     events: Arc<RwLock<Vec<Event>>>,
+    read_event_ids: Arc<RwLock<HashSet<String>>>,
 }
 
 impl EventHistory {
     pub fn push(&self, event: Event) {
+        let mut removed_ids = Vec::new();
         if let Ok(mut guard) = self.events.write() {
             guard.push(event);
             let len = guard.len();
             if len > MAX_EVENT_HISTORY {
-                guard.drain(0..(len - MAX_EVENT_HISTORY));
+                removed_ids = guard
+                    .drain(0..(len - MAX_EVENT_HISTORY))
+                    .map(|event| event.id())
+                    .collect();
+            }
+        }
+
+        if !removed_ids.is_empty() {
+            if let Ok(mut guard) = self.read_event_ids.write() {
+                for id in removed_ids {
+                    guard.remove(&id);
+                }
             }
         }
     }
@@ -122,6 +144,92 @@ impl EventHistory {
                 guard[start..].to_vec()
             })
             .unwrap_or_default()
+    }
+
+    pub fn is_read(&self, event: &Event) -> bool {
+        self.read_event_ids
+            .read()
+            .map(|guard| guard.contains(&event.id()))
+            .unwrap_or(false)
+    }
+
+    pub fn set_read(&self, id: &str, read: bool) -> bool {
+        if !self.contains_id(id) {
+            return false;
+        }
+
+        if let Ok(mut guard) = self.read_event_ids.write() {
+            if read {
+                guard.insert(id.to_string());
+            } else {
+                guard.remove(id);
+            }
+        }
+        true
+    }
+
+    pub fn mark_all_read(&self) -> usize {
+        let ids = self
+            .events
+            .read()
+            .map(|guard| guard.iter().map(Event::id).collect::<Vec<_>>())
+            .unwrap_or_default();
+        if let Ok(mut guard) = self.read_event_ids.write() {
+            for id in &ids {
+                guard.insert(id.clone());
+            }
+        }
+        ids.len()
+    }
+
+    pub fn delete(&self, id: &str) -> bool {
+        let deleted = if let Ok(mut guard) = self.events.write() {
+            let before = guard.len();
+            guard.retain(|event| event.id() != id);
+            before != guard.len()
+        } else {
+            false
+        };
+
+        if deleted {
+            if let Ok(mut guard) = self.read_event_ids.write() {
+                guard.remove(id);
+            }
+        }
+
+        deleted
+    }
+
+    pub fn clear(&self) -> usize {
+        let count = if let Ok(mut guard) = self.events.write() {
+            let count = guard.len();
+            guard.clear();
+            count
+        } else {
+            0
+        };
+
+        if let Ok(mut guard) = self.read_event_ids.write() {
+            guard.clear();
+        }
+
+        count
+    }
+
+    fn contains_id(&self, id: &str) -> bool {
+        self.events
+            .read()
+            .map(|guard| guard.iter().any(|event| event.id() == id))
+            .unwrap_or(false)
+    }
+
+    pub fn write_to_file(&self, path: &Path) -> io::Result<()> {
+        let events = self.recent(MAX_EVENT_HISTORY);
+        let mut file = File::create(path)?;
+        for event in events {
+            file.write_all(event.log_line().as_bytes())?;
+        }
+        Ok(())
     }
 
     pub fn load_from_file(&self, path: &Path) -> io::Result<usize> {
@@ -140,6 +248,22 @@ impl EventHistory {
         }
         Ok(loaded)
     }
+}
+
+fn event_id(timestamp_secs: u64, kind: &str, message: &str) -> String {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in timestamp_secs
+        .to_string()
+        .bytes()
+        .chain([0])
+        .chain(kind.bytes())
+        .chain([0])
+        .chain(message.bytes())
+    {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{timestamp_secs}-{hash:016x}")
 }
 
 #[derive(Debug, Clone)]
@@ -166,10 +290,7 @@ impl EventLogger {
             history.push(event.clone());
         }
 
-        let line = format!(
-            "{} [{}] {}\n",
-            event.timestamp_secs, event.kind, event.message
-        );
+        let line = event.log_line();
         print!("{line}");
         io::stdout().flush()?;
 
@@ -189,21 +310,9 @@ mod tests {
     #[test]
     fn event_history_returns_recent_events_in_chronological_order() {
         let history = EventHistory::default();
-        history.push(Event {
-            timestamp_secs: 1,
-            kind: EventKind::Info,
-            message: "first".to_string(),
-        });
-        history.push(Event {
-            timestamp_secs: 2,
-            kind: EventKind::OnBattery,
-            message: "second".to_string(),
-        });
-        history.push(Event {
-            timestamp_secs: 3,
-            kind: EventKind::Online,
-            message: "third".to_string(),
-        });
+        history.push(test_event(1, EventKind::Info, "first"));
+        history.push(test_event(2, EventKind::OnBattery, "second"));
+        history.push(test_event(3, EventKind::Online, "third"));
 
         let events = history.recent(2);
         assert_eq!(events.len(), 2);
@@ -226,5 +335,55 @@ mod tests {
         assert_eq!(EventKind::OnBattery.severity(), "warning");
         assert_eq!(EventKind::LowBattery.severity(), "error");
         assert_eq!(EventKind::Info.severity(), "neutral");
+    }
+
+    #[test]
+    fn event_history_tracks_read_and_deleted_events() {
+        let history = EventHistory::default();
+        let first = test_event(1, EventKind::Info, "first");
+        let second = test_event(2, EventKind::OnBattery, "second");
+        let first_id = first.id();
+        let second_id = second.id();
+        history.push(first.clone());
+        history.push(second.clone());
+
+        assert!(!history.is_read(&first));
+        assert!(history.set_read(&first_id, true));
+        assert!(history.is_read(&first));
+        assert!(history.set_read(&first_id, false));
+        assert!(!history.is_read(&first));
+        assert!(!history.set_read("missing", true));
+
+        assert!(history.delete(&second_id));
+        assert!(!history.delete(&second_id));
+        assert_eq!(history.recent(10), vec![first]);
+    }
+
+    #[test]
+    fn event_history_rewrites_log_file_after_delete() {
+        let path =
+            std::env::temp_dir().join(format!("openapc-events-test-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        let history = EventHistory::default();
+        let first = test_event(1, EventKind::Info, "first");
+        let second = test_event(2, EventKind::OnBattery, "second");
+        history.push(first);
+        history.push(second.clone());
+        history.delete(&second.id());
+        history.write_to_file(&path).unwrap();
+
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("[info] first"));
+        assert!(!contents.contains("[on_battery] second"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    fn test_event(timestamp_secs: u64, kind: EventKind, message: &str) -> Event {
+        Event {
+            timestamp_secs,
+            kind,
+            message: message.to_string(),
+        }
     }
 }

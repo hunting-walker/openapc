@@ -8,18 +8,33 @@ const {
   loading,
   eventsError,
   eventStats,
+  unreadEventCount,
   eventQuery,
   eventWindow,
   eventFilter,
   eventKindFilter,
+  eventReadFilter,
   eventWindowLabel,
   displayedEvents,
   refreshEvents,
+  isEventRead,
+  markEventRead,
+  markAllEventsRead,
+  deleteEvent,
+  deleteAllEvents,
   eventIcon,
   eventKindLabel,
   eventBorderClass,
   formatTime
 } = useOpenApc()
+
+const eventReadItems = [{
+  label: 'All',
+  value: 'all'
+}, {
+  label: 'Unread',
+  value: 'unread'
+}]
 </script>
 
 <template>
@@ -31,6 +46,13 @@ const {
         </template>
 
         <template #right>
+          <UTabs
+            v-model="eventReadFilter"
+            :items="eventReadItems"
+            :content="false"
+            size="xs"
+          />
+
           <UTooltip text="Notifications" :shortcuts="['N']">
             <UButton
               color="neutral"
@@ -38,7 +60,9 @@ const {
               square
               @click="isNotificationsSlideoverOpen = true"
             >
-              <UIcon name="i-lucide-bell" class="size-5 shrink-0" />
+              <UChip color="primary" inset :show="unreadEventCount > 0">
+                <UIcon name="i-lucide-bell" class="size-5 shrink-0" />
+              </UChip>
             </UButton>
           </UTooltip>
 
@@ -125,8 +149,8 @@ const {
             </p>
           </UPageCard>
           <UPageCard
-            icon="i-lucide-triangle-alert"
-            title="Attention"
+            icon="i-lucide-mail"
+            title="Unread"
             variant="subtle"
             :ui="{
               container: 'gap-y-1.5',
@@ -137,7 +161,7 @@ const {
             class="lg:rounded-none"
           >
             <p class="text-2xl font-semibold text-highlighted">
-              {{ eventStats.attention }}
+              {{ eventStats.unread }}
             </p>
           </UPageCard>
           <UPageCard
@@ -191,9 +215,24 @@ const {
                   {{ displayedEvents.length }} shown · {{ eventWindowLabel }}
                 </p>
               </div>
-              <UBadge color="neutral" variant="subtle">
-                {{ connected ? 'connected' : 'offline' }}
-              </UBadge>
+              <div class="flex flex-wrap items-center gap-2">
+                <UButton
+                  icon="i-lucide-mail-open"
+                  label="Mark all read"
+                  color="neutral"
+                  variant="ghost"
+                  :disabled="eventStats.unread === 0"
+                  @click="markAllEventsRead"
+                />
+                <UButton
+                  icon="i-lucide-trash-2"
+                  label="Delete all"
+                  color="error"
+                  variant="ghost"
+                  :disabled="eventStats.total === 0"
+                  @click="deleteAllEvents"
+                />
+              </div>
             </div>
           </template>
 
@@ -210,9 +249,9 @@ const {
           <div v-else class="divide-y divide-default">
             <article
               v-for="event in displayedEvents"
-              :key="`${event.timestamp_secs}-${event.kind}-${event.message}`"
-              class="grid grid-cols-[auto_minmax(0,1fr)] gap-4 border-l-2 p-4 transition-colors"
-              :class="eventBorderClass(event)"
+              :key="event.id"
+              class="grid grid-cols-[auto_minmax(0,1fr)_auto] gap-4 border-l-2 p-4 transition-colors"
+              :class="[eventBorderClass(event), isEventRead(event) ? 'opacity-70' : '']"
             >
               <UBadge :color="event.severity" variant="soft" size="lg" square>
                 <UIcon :name="eventIcon(event)" class="size-5" />
@@ -222,6 +261,9 @@ const {
                   <h3 class="font-semibold text-highlighted">
                     {{ eventKindLabel(event.kind) }}
                   </h3>
+                  <UBadge v-if="!isEventRead(event)" color="primary" variant="subtle">
+                    unread
+                  </UBadge>
                   <UBadge :color="event.severity" variant="subtle">
                     {{ event.severity }}
                   </UBadge>
@@ -232,6 +274,26 @@ const {
                 <p class="mt-1 text-sm text-toned break-words">
                   {{ event.message }}
                 </p>
+              </div>
+              <div class="flex items-start gap-1">
+                <UTooltip :text="isEventRead(event) ? 'Mark unread' : 'Mark read'">
+                  <UButton
+                    :icon="isEventRead(event) ? 'i-lucide-mail' : 'i-lucide-mail-open'"
+                    color="neutral"
+                    variant="ghost"
+                    square
+                    @click="markEventRead(event, !isEventRead(event))"
+                  />
+                </UTooltip>
+                <UTooltip text="Delete">
+                  <UButton
+                    icon="i-lucide-trash-2"
+                    color="error"
+                    variant="ghost"
+                    square
+                    @click="deleteEvent(event)"
+                  />
+                </UTooltip>
               </div>
             </article>
           </div>
