@@ -504,9 +504,7 @@ async fn shutdown_target(
         collection,
         usage_code,
     };
-    let current = driver
-        .read_hid_path(collection, usage_code)
-        .map_err(ApiError::from_app_error)?;
+    let current = driver.read_hid_path(collection, usage_code).ok();
 
     Ok(Json(ShutdownTargetResponse {
         target: target.display(),
@@ -537,10 +535,8 @@ async fn create_output_shutdown(
     let written = powerchute::shutdown_write_value(target, body.seconds);
     driver
         .write_hid_path(collection, usage_code, written)
-        .map_err(ApiError::from_app_error)?;
-    let current = driver
-        .read_hid_path(collection, usage_code)
-        .map_err(ApiError::from_app_error)?;
+        .map_err(control_command_error)?;
+    let current = driver.read_hid_path(collection, usage_code).ok();
 
     Ok(Json(OutputShutdownResponse {
         target: target.display(),
@@ -570,20 +566,20 @@ async fn abort_runtime_calibration(
     let target = powerchute::HID_PATH_TEST;
     driver
         .write_hid_path(target.collection, target.usage_code, 0)
-        .map_err(ApiError::from_app_error)?;
+        .map_err(control_command_error)?;
     driver
         .write_hid_path(target.collection, target.usage_code, 3)
-        .map_err(ApiError::from_app_error)?;
+        .map_err(control_command_error)?;
     let current = driver
         .read_hid_path(target.collection, target.usage_code)
-        .map_err(ApiError::from_app_error)?;
+        .ok();
 
     Ok(Json(TestCommandResponse {
         command: "abort-runtime-calibration".to_string(),
         target: target.display(),
         written: 3,
         current,
-        status: powerchute::describe_test_status(current),
+        status: test_command_status(current),
     }))
 }
 
@@ -597,22 +593,41 @@ async fn run_test_command(
     let target = powerchute::HID_PATH_TEST;
     driver
         .write_hid_path(target.collection, target.usage_code, 0)
-        .map_err(ApiError::from_app_error)?;
+        .map_err(control_command_error)?;
     tokio::time::sleep(Duration::from_secs(2)).await;
     driver
         .write_hid_path(target.collection, target.usage_code, command_value)
-        .map_err(ApiError::from_app_error)?;
+        .map_err(control_command_error)?;
     let current = driver
         .read_hid_path(target.collection, target.usage_code)
-        .map_err(ApiError::from_app_error)?;
+        .ok();
 
     Ok(Json(TestCommandResponse {
         command: command.to_string(),
         target: target.display(),
         written: command_value,
         current,
-        status: powerchute::describe_test_status(current),
+        status: test_command_status(current),
     }))
+}
+
+fn test_command_status(current: Option<i32>) -> String {
+    current
+        .map(powerchute::describe_test_status)
+        .unwrap_or_else(|| "command-written; status-read-unavailable".to_string())
+}
+
+fn control_command_error(err: Box<dyn std::error::Error + Send + Sync>) -> ApiError {
+    let message = err.to_string();
+    let status =
+        if message.contains("is not available") || message.contains("no PowerChute-compatible") {
+            StatusCode::NOT_FOUND
+        } else if message.contains("Permission denied") || message.contains("permission denied") {
+            StatusCode::FORBIDDEN
+        } else {
+            StatusCode::BAD_GATEWAY
+        };
+    ApiError::new(status, message)
 }
 
 fn setting_response(
@@ -1427,7 +1442,7 @@ struct SettingWriteResponse {
 #[derive(Debug, Serialize)]
 struct ShutdownTargetResponse {
     target: String,
-    current: i32,
+    current: Option<i32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1440,7 +1455,7 @@ struct OutputShutdownResponse {
     target: String,
     delay_secs: i32,
     written: i32,
-    current: i32,
+    current: Option<i32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1448,7 +1463,7 @@ struct TestCommandResponse {
     command: String,
     target: String,
     written: i32,
-    current: i32,
+    current: Option<i32>,
     status: String,
 }
 

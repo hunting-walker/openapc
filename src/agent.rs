@@ -10,6 +10,9 @@ use crate::shutdown::{self, PlannedCommand, ShutdownOperation, ShutdownRequest};
 use crate::ups::{LineState, MicroLinkUpsDriver, MockUpsDriver, UpsDriver, UpsSnapshot};
 use crate::AppResult;
 
+const HISTORY_RETENTION_SECS: u64 = 24 * 60 * 60;
+const HISTORY_MAX_POINTS: usize = 100_000;
+
 #[derive(Debug, Clone)]
 pub struct LatestSnapshot {
     pub driver_name: String,
@@ -80,7 +83,6 @@ impl SharedAgentState {
             *guard = Some(latest);
         }
 
-        // Store history (keep last 360 points = 30 minutes at 5s intervals)
         let history_point = HistorySnapshot {
             timestamp_secs: timestamp,
             battery_capacity_percent: snapshot.battery_capacity_percent,
@@ -90,10 +92,11 @@ impl SharedAgentState {
         };
         if let Ok(mut guard) = self.history.write() {
             guard.push(history_point);
-            // Keep only the last 360 points (30 minutes at 5s poll)
-            let len = guard.len();
-            if len > 360 {
-                guard.drain(0..(len - 360));
+            let cutoff = timestamp.saturating_sub(HISTORY_RETENTION_SECS);
+            guard.retain(|point| point.timestamp_secs >= cutoff);
+            if guard.len() > HISTORY_MAX_POINTS {
+                let remove = guard.len() - HISTORY_MAX_POINTS;
+                guard.drain(0..remove);
             }
         }
     }

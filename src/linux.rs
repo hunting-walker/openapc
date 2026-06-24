@@ -892,24 +892,18 @@ impl HiddevStandardUpsDriver {
     }
 
     pub fn write_hid_path(&self, collection: u32, usage_code: u32, value: i32) -> AppResult<()> {
-        let location = self.find_hid_path(collection, usage_code)?;
+        let location = self.find_hid_path_for_write(collection, usage_code)?;
         self.write_location(location, value)
     }
 
     pub fn powerchute_shutdown_target(&self) -> AppResult<(u32, u32)> {
-        if self
-            .read_hid_path(
-                PC_PATH_APC_SHUTDOWN_AFTER_DELAY.0,
-                PC_PATH_APC_SHUTDOWN_AFTER_DELAY.1,
-            )
-            .is_ok()
-            && self
-                .read_hid_path(
-                    PC_PATH_POWERSUMMARY_DELAY_BEFORE_SHUTDOWN.0,
-                    PC_PATH_POWERSUMMARY_DELAY_BEFORE_SHUTDOWN.1,
-                )
-                .is_ok()
-        {
+        if self.has_writable_hid_path(
+            PC_PATH_APC_SHUTDOWN_AFTER_DELAY.0,
+            PC_PATH_APC_SHUTDOWN_AFTER_DELAY.1,
+        ) && self.has_writable_hid_path(
+            PC_PATH_POWERSUMMARY_DELAY_BEFORE_SHUTDOWN.0,
+            PC_PATH_POWERSUMMARY_DELAY_BEFORE_SHUTDOWN.1,
+        ) {
             return Ok(PC_PATH_POWERSUMMARY_DELAY_BEFORE_SHUTDOWN);
         }
 
@@ -920,7 +914,7 @@ impl HiddevStandardUpsDriver {
             PC_PATH_APCGENERAL_DELAY_BEFORE_SHUTDOWN,
             PC_PATH_OUTPUT_DELAY_BEFORE_SHUTDOWN,
         ] {
-            if self.read_hid_path(target.0, target.1).is_ok() {
+            if self.has_writable_hid_path(target.0, target.1) {
                 return Ok(target);
             }
         }
@@ -956,6 +950,35 @@ impl HiddevStandardUpsDriver {
                         || usage.physical == collection
                         || usage.logical == collection)
             })
+            .ok_or_else(|| {
+                app_error(format!(
+                    "hiddev path {}:{} is not available",
+                    hid_usage_pair(collection),
+                    hid_usage_pair(usage_code)
+                ))
+            })
+    }
+
+    fn has_writable_hid_path(&self, collection: u32, usage_code: u32) -> bool {
+        self.find_hid_path_for_write(collection, usage_code).is_ok()
+    }
+
+    fn find_hid_path_for_write(
+        &self,
+        collection: u32,
+        usage_code: u32,
+    ) -> AppResult<&HiddevUsageLocation> {
+        self.usages
+            .iter()
+            .filter(|usage| hid_location_matches_path(usage, collection, usage_code))
+            .find(|usage| usage.report_type == HID_REPORT_TYPE_OUTPUT)
+            .or_else(|| {
+                self.usages
+                    .iter()
+                    .filter(|usage| hid_location_matches_path(usage, collection, usage_code))
+                    .find(|usage| usage.report_type == HID_REPORT_TYPE_FEATURE)
+            })
+            .or_else(|| self.find_hid_path(collection, usage_code).ok())
             .ok_or_else(|| {
                 app_error(format!(
                     "hiddev path {}:{} is not available",
@@ -1232,7 +1255,11 @@ fn hiddev_device_info(path: &Path) -> io::Result<HiddevDeviceInfo> {
 
 fn enumerate_hiddev_usages(fd: RawFd) -> AppResult<Vec<HiddevUsageLocation>> {
     let mut usages = Vec::new();
-    for report_type in [HID_REPORT_TYPE_INPUT, HID_REPORT_TYPE_FEATURE] {
+    for report_type in [
+        HID_REPORT_TYPE_INPUT,
+        HID_REPORT_TYPE_FEATURE,
+        HID_REPORT_TYPE_OUTPUT,
+    ] {
         let mut report = HiddevReportInfo {
             report_type,
             report_id: HID_REPORT_ID_FIRST,
@@ -1301,6 +1328,17 @@ fn enumerate_hiddev_usages(fd: RawFd) -> AppResult<Vec<HiddevUsageLocation>> {
 
 fn hid_usage_pair(usage: u32) -> String {
     format!("0x{:x}:0x{:x}", usage >> 16, usage & 0xffff)
+}
+
+fn hid_location_matches_path(
+    location: &HiddevUsageLocation,
+    collection: u32,
+    usage_code: u32,
+) -> bool {
+    location.usage_code == usage_code
+        && (location.application == collection
+            || location.physical == collection
+            || location.logical == collection)
 }
 
 fn usage_ref_for_location(location: &HiddevUsageLocation) -> HiddevUsageRef {

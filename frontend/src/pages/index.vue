@@ -364,6 +364,7 @@ function isChartSeriesKey(value: unknown): value is ChartSeriesKey {
                 :split-two-mode="chartSplitTwoMode"
                 :split-three-layout="chartSplitThreeLayout"
                 :series-order="chartSeriesOrder"
+                :sample-interval-secs="config?.agent.poll_interval_secs ?? 5"
               />
               <div v-else class="h-96 grid place-items-center text-sm text-muted">
                 Waiting for history samples.

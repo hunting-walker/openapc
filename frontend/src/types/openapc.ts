@@ -163,20 +163,20 @@ export interface SettingWriteResponse {
 
 export interface ShutdownTargetResponse {
   target: string
-  current: number
+  current: number | null
 }
 
 export interface OutputShutdownResponse {
   target: string
   delay_secs: number
   written: number
-  current: number
+  current: number | null
 }
 
 export interface TestCommandResponse {
   command: string
   target: string
   written: number
-  current: number
+  current: number | null
   status: string
 }

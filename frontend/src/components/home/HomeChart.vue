@@ -18,6 +18,7 @@ interface SeriesMeta {
 
 type DataRecord = {
   date: Date
+  timestamp: number
   battery: number | null
   load: number | null
   runtime: number | null
@@ -31,11 +32,13 @@ const props = withDefaults(defineProps<{
   splitTwoMode?: ChartSplitTwoMode
   splitThreeLayout?: ChartSplitThreeLayout
   seriesOrder?: ChartSeriesKey[]
+  sampleIntervalSecs?: number
 }>(), {
   panelCount: 1,
   splitTwoMode: 'single-combined',
   splitThreeLayout: 'large-small',
-  seriesOrder: () => ['battery', 'load', 'runtime']
+  seriesOrder: () => ['battery', 'load', 'runtime'],
+  sampleIntervalSecs: 5
 })
 
 const { width } = useElementSize(cardRef)
@@ -61,12 +64,55 @@ const seriesMeta: Record<ChartSeriesKey, SeriesMeta> = {
   }
 }
 
-const data = computed<DataRecord[]>(() => props.history.map(point => ({
-  date: new Date(point.timestamp_secs * 1000),
-  battery: point.battery_capacity_percent,
-  load: point.load_percent,
-  runtime: point.runtime_remaining_secs == null ? null : Math.round(point.runtime_remaining_secs / 60)
-})))
+const sortedHistory = computed(() => {
+  return [...props.history].sort((left, right) => left.timestamp_secs - right.timestamp_secs)
+})
+
+const medianSampleInterval = computed(() => {
+  const intervals = sortedHistory.value
+    .slice(1)
+    .map((point, index) => point.timestamp_secs - sortedHistory.value[index].timestamp_secs)
+    .filter(interval => interval > 0)
+    .sort((left, right) => left - right)
+
+  if (intervals.length === 0) {
+    return 0
+  }
+
+  return intervals[Math.floor(intervals.length / 2)]
+})
+
+const data = computed<DataRecord[]>(() => {
+  const points: DataRecord[] = []
+  const sampleInterval = Number(props.sampleIntervalSecs) > 0
+    ? Number(props.sampleIntervalSecs)
+    : medianSampleInterval.value
+  const gapThreshold = sampleInterval > 0 ? Math.max(sampleInterval * 3, 60) : 0
+
+  for (const point of sortedHistory.value) {
+    const previous = points[points.length - 1]
+    if (previous && gapThreshold > 0 && point.timestamp_secs - previous.timestamp > gapThreshold) {
+      const gapTimestamp = Math.floor((previous.timestamp + point.timestamp_secs) / 2)
+      points.push({
+        date: new Date(gapTimestamp * 1000),
+        timestamp: gapTimestamp,
+        battery: null,
+        load: null,
+        runtime: null
+      })
+    }
+
+    points.push({
+      date: new Date(point.timestamp_secs * 1000),
+      timestamp: point.timestamp_secs,
+      battery: point.battery_capacity_percent,
+      load: point.load_percent,
+      runtime: point.runtime_remaining_secs == null ? null : Math.round(point.runtime_remaining_secs / 60)
+    })
+  }
+
+  return points
+})
 
 const visibleSeries = computed(() => {
   return props.seriesOrder.map(key => seriesMeta[key])
@@ -110,14 +156,14 @@ const chartClass = (index: number) => {
 
 const latest = computed(() => data.value[data.value.length - 1])
 
-const x = (_: DataRecord, i: number) => i
+const x = (d: DataRecord) => d.timestamp
 
-const xTicks = (i: number) => {
-  if (i === 0 || i === data.value.length - 1 || !data.value[i]) {
+const xTicks = (value: number) => {
+  if (!Number.isFinite(value)) {
     return ''
   }
 
-  return format(data.value[i].date, 'HH:mm')
+  return format(new Date(value * 1000), 'HH:mm')
 }
 
 const valueAccessor = (series: SeriesMeta) => {

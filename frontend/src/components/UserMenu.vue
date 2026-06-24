@@ -9,7 +9,7 @@ defineProps<{
   collapsed?: boolean
 }>()
 
-const colorMode = useColorMode()
+const colorMode = useColorMode({ emitAuto: true })
 const appConfig = useAppTheme()
 const { connected, health, disconnect } = useOpenApc()
 
@@ -75,6 +75,16 @@ const items = computed<DropdownMenuItem[][]>(() => ([[{
   label: 'Appearance',
   icon: 'i-lucide-sun-moon',
   children: [{
+    label: 'Auto',
+    icon: 'i-lucide-monitor-cog',
+    type: 'checkbox',
+    checked: colorMode.value === 'auto',
+    onSelect(e: Event) {
+      e.preventDefault()
+
+      colorMode.value = 'auto'
+    }
+  }, {
     label: 'Light',
     icon: 'i-lucide-sun',
     type: 'checkbox',
@@ -89,13 +99,10 @@ const items = computed<DropdownMenuItem[][]>(() => ([[{
     icon: 'i-lucide-moon',
     type: 'checkbox',
     checked: colorMode.value === 'dark',
-    onUpdateChecked(checked: boolean) {
-      if (checked) {
-        colorMode.value = 'dark'
-      }
-    },
     onSelect(e: Event) {
       e.preventDefault()
+
+      colorMode.value = 'dark'
     }
   }]
 }], [{
