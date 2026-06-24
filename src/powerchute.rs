@@ -61,6 +61,16 @@ pub struct PowerChuteValueRange {
     pub maximum: i32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeCalibrationTestState {
+    Idle,
+    Running,
+    Finished,
+    Aborted,
+    Failed,
+    Unknown,
+}
+
 pub const HID_PATH_TEST: HidPath = HidPath::from_parts(0x84, 0x12, 0x84, 0x58);
 pub const HID_PATH_APC_SHUTDOWN_AFTER_DELAY: HidPath =
     HidPath::from_parts(0xff86, 0x05, 0xff86, 0x7c);
@@ -497,6 +507,24 @@ pub fn describe_test_status(value: i32) -> String {
     parts.join(",")
 }
 
+pub fn classify_runtime_calibration_status(value: i32) -> RuntimeCalibrationTestState {
+    match value {
+        0 | 9 => RuntimeCalibrationTestState::Idle,
+        1 | 2 => RuntimeCalibrationTestState::Unknown,
+        3 => RuntimeCalibrationTestState::Aborted,
+        4 => RuntimeCalibrationTestState::Finished,
+        5 | 6 | 11 => RuntimeCalibrationTestState::Failed,
+        10 => RuntimeCalibrationTestState::Unknown,
+        7 => RuntimeCalibrationTestState::Aborted,
+        8 => RuntimeCalibrationTestState::Running,
+        _ if value & 0x08 != 0 && value & 0x02 != 0 => RuntimeCalibrationTestState::Running,
+        _ if value & 0x08 != 0 && value & 0x10 != 0 => RuntimeCalibrationTestState::Aborted,
+        _ if value & 0x08 != 0 && value & 0x20 != 0 => RuntimeCalibrationTestState::Finished,
+        _ if value & 0x08 != 0 => RuntimeCalibrationTestState::Unknown,
+        _ => RuntimeCalibrationTestState::Unknown,
+    }
+}
+
 pub fn shutdown_write_value(path: HidPath, seconds: i32) -> i32 {
     if path == HID_PATH_APC_SHUTDOWN_AFTER_DELAY {
         1
@@ -594,6 +622,34 @@ mod tests {
         assert_eq!(
             describe_test_status(0x42),
             "in-progress-or-warning,unknown-bits=0x40"
+        );
+    }
+
+    #[test]
+    fn classifies_runtime_calibration_test_status() {
+        assert_eq!(
+            classify_runtime_calibration_status(0),
+            RuntimeCalibrationTestState::Idle
+        );
+        assert_eq!(
+            classify_runtime_calibration_status(2),
+            RuntimeCalibrationTestState::Unknown
+        );
+        assert_eq!(
+            classify_runtime_calibration_status(8),
+            RuntimeCalibrationTestState::Running
+        );
+        assert_eq!(
+            classify_runtime_calibration_status(0x0a),
+            RuntimeCalibrationTestState::Unknown
+        );
+        assert_eq!(
+            classify_runtime_calibration_status(0x02),
+            RuntimeCalibrationTestState::Unknown
+        );
+        assert_eq!(
+            classify_runtime_calibration_status(0x28),
+            RuntimeCalibrationTestState::Finished
         );
     }
 

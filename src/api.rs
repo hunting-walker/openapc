@@ -13,8 +13,12 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::agent::SharedAgentState;
+use crate::agent::{
+    RuntimeCalibrationStatusKind, SharedAgentState, SharedRuntimeCalibrationStatus,
+    SharedShutdownStatus, ShutdownStatusKind,
+};
 use crate::config::AgentConfig;
+use crate::events::{Event, EventKind};
 use crate::{app_error, powerchute, AppResult};
 
 #[derive(Clone)]
@@ -374,10 +378,16 @@ async fn snapshot(State(state): State<Arc<ApiState>>) -> Result<Json<SnapshotRes
         )
     })?;
 
+    refresh_runtime_calibration_status(&state);
+
     Ok(Json(SnapshotResponse {
         driver: latest.driver_name,
         timestamp_secs: latest.timestamp_secs,
         snapshot: latest.snapshot,
+        shutdown_status: ShutdownStatusResponse::from_shared(state.shared_state.shutdown_status()),
+        runtime_calibration_status: RuntimeCalibrationStatusResponse::from_shared(
+            state.shared_state.runtime_calibration_status(),
+        ),
     }))
 }
 
@@ -549,13 +559,16 @@ async fn create_output_shutdown(
 async fn create_self_test(
     State(state): State<Arc<ApiState>>,
 ) -> Result<Json<TestCommandResponse>, ApiError> {
-    run_test_command(&state.config(), 1, "self-test").await
+    Ok(Json(run_test_command(&state, 1, "self-test").await?))
 }
 
 async fn create_runtime_calibration(
     State(state): State<Arc<ApiState>>,
 ) -> Result<Json<TestCommandResponse>, ApiError> {
-    run_test_command(&state.config(), 2, "runtime-calibration").await
+    let response = run_test_command(&state, 2, "runtime-calibration").await?;
+    let current = response.current;
+    set_runtime_calibration_running(&state, current);
+    Ok(Json(response))
 }
 
 async fn abort_runtime_calibration(
@@ -574,6 +587,14 @@ async fn abort_runtime_calibration(
         .read_hid_path(target.collection, target.usage_code)
         .ok();
 
+    set_runtime_calibration_terminal(
+        &state,
+        RuntimeCalibrationStatusKind::Aborted,
+        current,
+        "UPS runtime calibration was aborted",
+        EventKind::RuntimeCalibrationAborted,
+    );
+
     Ok(Json(TestCommandResponse {
         command: "abort-runtime-calibration".to_string(),
         target: target.display(),
@@ -584,12 +605,13 @@ async fn abort_runtime_calibration(
 }
 
 async fn run_test_command(
-    config: &AgentConfig,
+    state: &ApiState,
     command_value: i32,
     command: &str,
-) -> Result<Json<TestCommandResponse>, ApiError> {
-    require_api_writes(config)?;
-    let driver = open_powerchute_driver(config).map_err(ApiError::from_app_error)?;
+) -> Result<TestCommandResponse, ApiError> {
+    let config = state.config();
+    require_api_writes(&config)?;
+    let driver = open_powerchute_driver(&config).map_err(ApiError::from_app_error)?;
     let target = powerchute::HID_PATH_TEST;
     driver
         .write_hid_path(target.collection, target.usage_code, 0)
@@ -602,19 +624,224 @@ async fn run_test_command(
         .read_hid_path(target.collection, target.usage_code)
         .ok();
 
-    Ok(Json(TestCommandResponse {
+    Ok(TestCommandResponse {
         command: command.to_string(),
         target: target.display(),
         written: command_value,
         current,
         status: test_command_status(current),
-    }))
+    })
 }
 
 fn test_command_status(current: Option<i32>) -> String {
     current
         .map(powerchute::describe_test_status)
         .unwrap_or_else(|| "command-written; status-read-unavailable".to_string())
+}
+
+fn refresh_runtime_calibration_status(state: &ApiState) {
+    let config = state.config();
+    let Ok(driver) = open_powerchute_driver(&config) else {
+        return;
+    };
+    let target = powerchute::HID_PATH_TEST;
+    let Ok(value) = driver.read_hid_path(target.collection, target.usage_code) else {
+        return;
+    };
+
+    update_runtime_calibration_from_ups(state, value);
+}
+
+fn update_runtime_calibration_from_ups(state: &ApiState, value: i32) {
+    let observed = powerchute::classify_runtime_calibration_status(value);
+    let previous = state.shared_state.runtime_calibration_status();
+    let now = now_secs();
+    let status = Some(powerchute::describe_test_status(value));
+
+    match observed {
+        powerchute::RuntimeCalibrationTestState::Running => {
+            let started_at_secs = previous.started_at_secs.unwrap_or(now);
+            let was_running = previous.kind == RuntimeCalibrationStatusKind::Running;
+            state
+                .shared_state
+                .set_runtime_calibration_status(SharedRuntimeCalibrationStatus {
+                    kind: RuntimeCalibrationStatusKind::Running,
+                    started_at_secs: Some(started_at_secs),
+                    finished_at_secs: None,
+                    updated_at_secs: Some(now),
+                    status_value: Some(value),
+                    status,
+                });
+            if !was_running {
+                log_api_event(
+                    state,
+                    Event::new(
+                        EventKind::RuntimeCalibrationStarted,
+                        "UPS runtime calibration started",
+                    ),
+                );
+            }
+        }
+        powerchute::RuntimeCalibrationTestState::Finished => {
+            if previous.kind == RuntimeCalibrationStatusKind::Running {
+                set_runtime_calibration_terminal(
+                    state,
+                    RuntimeCalibrationStatusKind::Finished,
+                    Some(value),
+                    "UPS runtime calibration finished",
+                    EventKind::RuntimeCalibrationFinished,
+                );
+            } else {
+                state
+                    .shared_state
+                    .set_runtime_calibration_status(SharedRuntimeCalibrationStatus {
+                        kind: RuntimeCalibrationStatusKind::Finished,
+                        started_at_secs: previous.started_at_secs,
+                        finished_at_secs: previous.finished_at_secs.or(Some(now)),
+                        updated_at_secs: Some(now),
+                        status_value: Some(value),
+                        status,
+                    });
+            }
+        }
+        powerchute::RuntimeCalibrationTestState::Aborted => {
+            if previous.kind == RuntimeCalibrationStatusKind::Running {
+                set_runtime_calibration_terminal(
+                    state,
+                    RuntimeCalibrationStatusKind::Aborted,
+                    Some(value),
+                    "UPS runtime calibration was aborted",
+                    EventKind::RuntimeCalibrationAborted,
+                );
+            } else {
+                state
+                    .shared_state
+                    .set_runtime_calibration_status(SharedRuntimeCalibrationStatus {
+                        kind: RuntimeCalibrationStatusKind::Aborted,
+                        started_at_secs: previous.started_at_secs,
+                        finished_at_secs: previous.finished_at_secs.or(Some(now)),
+                        updated_at_secs: Some(now),
+                        status_value: Some(value),
+                        status,
+                    });
+            }
+        }
+        powerchute::RuntimeCalibrationTestState::Failed => {
+            if previous.kind == RuntimeCalibrationStatusKind::Running {
+                set_runtime_calibration_terminal(
+                    state,
+                    RuntimeCalibrationStatusKind::Failed,
+                    Some(value),
+                    "UPS runtime calibration failed",
+                    EventKind::RuntimeCalibrationFailed,
+                );
+            } else {
+                state
+                    .shared_state
+                    .set_runtime_calibration_status(SharedRuntimeCalibrationStatus {
+                        kind: RuntimeCalibrationStatusKind::Failed,
+                        started_at_secs: previous.started_at_secs,
+                        finished_at_secs: previous.finished_at_secs.or(Some(now)),
+                        updated_at_secs: Some(now),
+                        status_value: Some(value),
+                        status,
+                    });
+            }
+        }
+        powerchute::RuntimeCalibrationTestState::Idle => {
+            if previous.kind == RuntimeCalibrationStatusKind::Running {
+                set_runtime_calibration_terminal(
+                    state,
+                    RuntimeCalibrationStatusKind::Finished,
+                    Some(value),
+                    "UPS runtime calibration finished",
+                    EventKind::RuntimeCalibrationFinished,
+                );
+            } else if previous.kind == RuntimeCalibrationStatusKind::Idle {
+                state
+                    .shared_state
+                    .set_runtime_calibration_status(SharedRuntimeCalibrationStatus {
+                        kind: RuntimeCalibrationStatusKind::Idle,
+                        started_at_secs: None,
+                        finished_at_secs: None,
+                        updated_at_secs: Some(now),
+                        status_value: Some(value),
+                        status,
+                    });
+            }
+        }
+        powerchute::RuntimeCalibrationTestState::Unknown => {
+            state
+                .shared_state
+                .set_runtime_calibration_status(SharedRuntimeCalibrationStatus {
+                    kind: previous.kind,
+                    started_at_secs: previous.started_at_secs,
+                    finished_at_secs: previous.finished_at_secs,
+                    updated_at_secs: Some(now),
+                    status_value: Some(value),
+                    status,
+                });
+        }
+    }
+}
+
+fn set_runtime_calibration_running(state: &ApiState, current: Option<i32>) {
+    let now = now_secs();
+    state
+        .shared_state
+        .set_runtime_calibration_status(SharedRuntimeCalibrationStatus {
+            kind: RuntimeCalibrationStatusKind::Running,
+            started_at_secs: Some(now),
+            finished_at_secs: None,
+            updated_at_secs: Some(now),
+            status_value: current,
+            status: current.map(powerchute::describe_test_status),
+        });
+    log_api_event(
+        state,
+        Event::new(
+            EventKind::RuntimeCalibrationStarted,
+            "UPS runtime calibration started",
+        ),
+    );
+}
+
+fn set_runtime_calibration_terminal(
+    state: &ApiState,
+    kind: RuntimeCalibrationStatusKind,
+    current: Option<i32>,
+    message: &'static str,
+    event_kind: EventKind,
+) {
+    let previous = state.shared_state.runtime_calibration_status();
+    let now = now_secs();
+    state
+        .shared_state
+        .set_runtime_calibration_status(SharedRuntimeCalibrationStatus {
+            kind,
+            started_at_secs: previous.started_at_secs,
+            finished_at_secs: Some(now),
+            updated_at_secs: Some(now),
+            status_value: current,
+            status: current.map(powerchute::describe_test_status),
+        });
+    log_api_event(state, Event::new(event_kind, message));
+}
+
+fn log_api_event(state: &ApiState, event: Event) {
+    let history = state.shared_state.event_history();
+    let config = state.config();
+    let logger = crate::events::EventLogger::new(config.event_log).with_history(history);
+    if let Err(err) = logger.log(&event) {
+        eprintln!("openapc-api: failed to write event log: {err}");
+    }
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
 }
 
 fn control_command_error(err: Box<dyn std::error::Error + Send + Sync>) -> ApiError {
@@ -1292,6 +1519,8 @@ struct SnapshotResponse {
     driver: String,
     timestamp_secs: u64,
     snapshot: crate::ups::UpsSnapshot,
+    shutdown_status: ShutdownStatusResponse,
+    runtime_calibration_status: RuntimeCalibrationStatusResponse,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1343,6 +1572,58 @@ struct HistoryPoint {
     runtime_remaining_secs: Option<u64>,
     load_percent: Option<u8>,
     line_state: crate::ups::LineState,
+}
+
+#[derive(Debug, Serialize)]
+struct ShutdownStatusResponse {
+    kind: &'static str,
+    scheduled_at_secs: Option<u64>,
+    due_at_secs: Option<u64>,
+    total_delay_secs: Option<u64>,
+}
+
+impl ShutdownStatusResponse {
+    fn from_shared(status: SharedShutdownStatus) -> Self {
+        Self {
+            kind: match status.kind {
+                ShutdownStatusKind::Idle => "idle",
+                ShutdownStatusKind::Pending => "pending",
+                ShutdownStatusKind::Started => "started",
+            },
+            scheduled_at_secs: status.scheduled_at_secs,
+            due_at_secs: status.due_at_secs,
+            total_delay_secs: status.total_delay_secs,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct RuntimeCalibrationStatusResponse {
+    kind: &'static str,
+    started_at_secs: Option<u64>,
+    finished_at_secs: Option<u64>,
+    updated_at_secs: Option<u64>,
+    status_value: Option<i32>,
+    status: Option<String>,
+}
+
+impl RuntimeCalibrationStatusResponse {
+    fn from_shared(status: SharedRuntimeCalibrationStatus) -> Self {
+        Self {
+            kind: match status.kind {
+                RuntimeCalibrationStatusKind::Idle => "idle",
+                RuntimeCalibrationStatusKind::Running => "running",
+                RuntimeCalibrationStatusKind::Finished => "finished",
+                RuntimeCalibrationStatusKind::Aborted => "aborted",
+                RuntimeCalibrationStatusKind::Failed => "failed",
+            },
+            started_at_secs: status.started_at_secs,
+            finished_at_secs: status.finished_at_secs,
+            updated_at_secs: status.updated_at_secs,
+            status_value: status.status_value,
+            status: status.status,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]

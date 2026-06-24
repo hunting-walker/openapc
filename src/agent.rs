@@ -29,11 +29,71 @@ pub struct HistorySnapshot {
     pub line_state: LineState,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownStatusKind {
+    Idle,
+    Pending,
+    Started,
+}
+
+#[derive(Debug, Clone)]
+pub struct SharedShutdownStatus {
+    pub kind: ShutdownStatusKind,
+    pub scheduled_at_secs: Option<u64>,
+    pub due_at_secs: Option<u64>,
+    pub total_delay_secs: Option<u64>,
+}
+
+impl Default for SharedShutdownStatus {
+    fn default() -> Self {
+        Self {
+            kind: ShutdownStatusKind::Idle,
+            scheduled_at_secs: None,
+            due_at_secs: None,
+            total_delay_secs: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeCalibrationStatusKind {
+    Idle,
+    Running,
+    Finished,
+    Aborted,
+    Failed,
+}
+
+#[derive(Debug, Clone)]
+pub struct SharedRuntimeCalibrationStatus {
+    pub kind: RuntimeCalibrationStatusKind,
+    pub started_at_secs: Option<u64>,
+    pub finished_at_secs: Option<u64>,
+    pub updated_at_secs: Option<u64>,
+    pub status_value: Option<i32>,
+    pub status: Option<String>,
+}
+
+impl Default for SharedRuntimeCalibrationStatus {
+    fn default() -> Self {
+        Self {
+            kind: RuntimeCalibrationStatusKind::Idle,
+            started_at_secs: None,
+            finished_at_secs: None,
+            updated_at_secs: None,
+            status_value: None,
+            status: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SharedAgentState {
     config: Arc<RwLock<AgentConfig>>,
     latest_snapshot: Arc<RwLock<Option<LatestSnapshot>>>,
     history: Arc<RwLock<Vec<HistorySnapshot>>>,
+    shutdown_status: Arc<RwLock<SharedShutdownStatus>>,
+    runtime_calibration_status: Arc<RwLock<SharedRuntimeCalibrationStatus>>,
     energy: Arc<RwLock<EnergyAccumulator>>,
     event_history: EventHistory,
 }
@@ -44,6 +104,10 @@ impl SharedAgentState {
             config: Arc::new(RwLock::new(config)),
             latest_snapshot: Arc::new(RwLock::new(None)),
             history: Arc::new(RwLock::new(Vec::new())),
+            shutdown_status: Arc::new(RwLock::new(SharedShutdownStatus::default())),
+            runtime_calibration_status: Arc::new(RwLock::new(
+                SharedRuntimeCalibrationStatus::default(),
+            )),
             energy: Arc::new(RwLock::new(EnergyAccumulator::default())),
             event_history: EventHistory::default(),
         }
@@ -145,6 +209,34 @@ impl SharedAgentState {
             .ok()
             .map(|guard| guard.clone())
             .unwrap_or_default()
+    }
+
+    pub fn shutdown_status(&self) -> SharedShutdownStatus {
+        self.shutdown_status
+            .read()
+            .ok()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    fn set_shutdown_status(&self, status: SharedShutdownStatus) {
+        if let Ok(mut guard) = self.shutdown_status.write() {
+            *guard = status;
+        }
+    }
+
+    pub fn runtime_calibration_status(&self) -> SharedRuntimeCalibrationStatus {
+        self.runtime_calibration_status
+            .read()
+            .ok()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_runtime_calibration_status(&self, status: SharedRuntimeCalibrationStatus) {
+        if let Ok(mut guard) = self.runtime_calibration_status.write() {
+            *guard = status;
+        }
     }
 
     pub fn event_history(&self) -> EventHistory {
@@ -571,6 +663,8 @@ pub fn run_agent<D: UpsDriver>(
 
 #[derive(Debug, Clone, Copy)]
 struct PendingShutdown {
+    scheduled_at_secs: u64,
+    due_at_secs: u64,
     due_at: Instant,
     total_delay_secs: u64,
 }
@@ -654,6 +748,7 @@ fn run_agent_with_state<D: UpsDriver>(
             &mut driver,
             &snapshot,
             &mut shutdown_state,
+            shared_state.as_ref(),
         )?;
 
         previous = Some(snapshot);
@@ -682,6 +777,7 @@ fn update_shutdown_state<D: UpsDriver>(
     driver: &mut D,
     snapshot: &UpsSnapshot,
     state: &mut ShutdownState,
+    shared_state: Option<&SharedAgentState>,
 ) -> AppResult<()> {
     match *state {
         ShutdownState::Pending(_) if snapshot.line_state == LineState::Online => {
@@ -690,6 +786,7 @@ fn update_shutdown_state<D: UpsDriver>(
                 "shutdown cancelled because UPS input power is online",
             ))?;
             *state = ShutdownState::Idle;
+            publish_shutdown_state(shared_state, *state);
         }
         _ => {}
     }
@@ -697,17 +794,22 @@ fn update_shutdown_state<D: UpsDriver>(
     match *state {
         ShutdownState::Idle if should_shutdown(config, snapshot) => {
             *state = ShutdownState::Pending(schedule_shutdown(config, logger)?);
+            publish_shutdown_state(shared_state, *state);
         }
         ShutdownState::Pending(plan) if Instant::now() >= plan.due_at => {
             if should_shutdown(config, snapshot) {
                 match start_shutdown(config, logger, driver) {
-                    Ok(()) => *state = ShutdownState::Started,
+                    Ok(()) => {
+                        *state = ShutdownState::Started;
+                        publish_shutdown_state(shared_state, *state);
+                    }
                     Err(err) => {
                         logger.log(&Event::new(
                             EventKind::Info,
                             format!("shutdown execution failed; will retry if thresholds remain low: {err}"),
                         ))?;
                         *state = ShutdownState::Idle;
+                        publish_shutdown_state(shared_state, *state);
                     }
                 }
             } else {
@@ -719,12 +821,35 @@ fn update_shutdown_state<D: UpsDriver>(
                     ),
                 ))?;
                 *state = ShutdownState::Idle;
+                publish_shutdown_state(shared_state, *state);
             }
         }
         _ => {}
     }
 
     Ok(())
+}
+
+fn publish_shutdown_state(shared_state: Option<&SharedAgentState>, state: ShutdownState) {
+    let Some(shared_state) = shared_state else {
+        return;
+    };
+    let status = match state {
+        ShutdownState::Idle => SharedShutdownStatus::default(),
+        ShutdownState::Pending(plan) => SharedShutdownStatus {
+            kind: ShutdownStatusKind::Pending,
+            scheduled_at_secs: Some(plan.scheduled_at_secs),
+            due_at_secs: Some(plan.due_at_secs),
+            total_delay_secs: Some(plan.total_delay_secs),
+        },
+        ShutdownState::Started => SharedShutdownStatus {
+            kind: ShutdownStatusKind::Started,
+            scheduled_at_secs: None,
+            due_at_secs: None,
+            total_delay_secs: None,
+        },
+    };
+    shared_state.set_shutdown_status(status);
 }
 
 fn emit_state_events(
@@ -895,7 +1020,10 @@ fn schedule_shutdown(config: &AgentConfig, logger: &EventLogger) -> AppResult<Pe
         ),
     ))?;
 
+    let scheduled_at_secs = now_secs();
     Ok(PendingShutdown {
+        scheduled_at_secs,
+        due_at_secs: scheduled_at_secs.saturating_add(total_delay_secs),
         due_at: Instant::now() + Duration::from_secs(total_delay_secs),
         total_delay_secs,
     })

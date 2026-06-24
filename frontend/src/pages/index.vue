@@ -12,7 +12,6 @@ type ChartSplitThreeLayout = 'large-small' | 'stacked'
 const { isNotificationsSlideoverOpen } = useDashboard()
 const {
   loading,
-  error,
   actionResult,
   autoRefresh,
   health,
@@ -22,6 +21,7 @@ const {
   history,
   metricCards,
   dashboardStatus,
+  dashboardBanners,
   healthTone,
   settingsStats,
   powerSettings,
@@ -204,17 +204,24 @@ function isChartSeriesKey(value: unknown): value is ChartSeriesKey {
           <UCheckbox v-model="autoRefresh" label="Live refresh" />
         </template>
       </UDashboardToolbar>
+
+      <div v-if="dashboardBanners.length" class="border-b border-default px-4 py-3 sm:px-6">
+        <div class="grid gap-2">
+          <UAlert
+            v-for="banner in dashboardBanners"
+            :key="banner.key"
+            :color="banner.tone"
+            variant="soft"
+            :icon="banner.icon"
+            :title="banner.title"
+            :description="banner.detail"
+          />
+        </div>
+      </div>
     </template>
 
     <template #body>
       <div class="space-y-6">
-        <UAlert
-          v-if="error"
-          color="error"
-          variant="soft"
-          icon="i-lucide-circle-alert"
-          :title="error"
-        />
         <UAlert
           v-if="actionResult"
           color="success"

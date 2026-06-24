@@ -20,6 +20,10 @@ pub enum EventKind {
     CommunicationLost,
     ShutdownScheduled,
     ShutdownStarted,
+    RuntimeCalibrationStarted,
+    RuntimeCalibrationFinished,
+    RuntimeCalibrationAborted,
+    RuntimeCalibrationFailed,
     Info,
 }
 
@@ -34,6 +38,10 @@ impl fmt::Display for EventKind {
             EventKind::CommunicationLost => "communication_lost",
             EventKind::ShutdownScheduled => "shutdown_scheduled",
             EventKind::ShutdownStarted => "shutdown_started",
+            EventKind::RuntimeCalibrationStarted => "runtime_calibration_started",
+            EventKind::RuntimeCalibrationFinished => "runtime_calibration_finished",
+            EventKind::RuntimeCalibrationAborted => "runtime_calibration_aborted",
+            EventKind::RuntimeCalibrationFailed => "runtime_calibration_failed",
             EventKind::Info => "info",
         })
     }
@@ -50,6 +58,10 @@ impl EventKind {
             "communication_lost" => Some(Self::CommunicationLost),
             "shutdown_scheduled" => Some(Self::ShutdownScheduled),
             "shutdown_started" => Some(Self::ShutdownStarted),
+            "runtime_calibration_started" => Some(Self::RuntimeCalibrationStarted),
+            "runtime_calibration_finished" => Some(Self::RuntimeCalibrationFinished),
+            "runtime_calibration_aborted" => Some(Self::RuntimeCalibrationAborted),
+            "runtime_calibration_failed" => Some(Self::RuntimeCalibrationFailed),
             "info" => Some(Self::Info),
             _ => None,
         }
@@ -57,14 +69,17 @@ impl EventKind {
 
     pub fn severity(&self) -> &'static str {
         match self {
-            EventKind::Online => "success",
-            EventKind::OnBattery | EventKind::OutputLoadHigh | EventKind::ShutdownScheduled => {
-                "warning"
-            }
+            EventKind::Online | EventKind::RuntimeCalibrationFinished => "success",
+            EventKind::OnBattery
+            | EventKind::OutputLoadHigh
+            | EventKind::ShutdownScheduled
+            | EventKind::RuntimeCalibrationStarted
+            | EventKind::RuntimeCalibrationAborted => "warning",
             EventKind::LowBattery
             | EventKind::RuntimeLow
             | EventKind::CommunicationLost
-            | EventKind::ShutdownStarted => "error",
+            | EventKind::ShutdownStarted
+            | EventKind::RuntimeCalibrationFailed => "error",
             EventKind::Info => "neutral",
         }
     }

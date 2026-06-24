@@ -59,10 +59,32 @@ export interface HealthResponse {
   latest_snapshot_timestamp_secs: number | null
 }
 
+export type ShutdownStatusKind = 'idle' | 'pending' | 'started'
+
+export interface ShutdownStatusResponse {
+  kind: ShutdownStatusKind
+  scheduled_at_secs: number | null
+  due_at_secs: number | null
+  total_delay_secs: number | null
+}
+
+export type RuntimeCalibrationStatusKind = 'idle' | 'running' | 'finished' | 'aborted' | 'failed'
+
+export interface RuntimeCalibrationStatusResponse {
+  kind: RuntimeCalibrationStatusKind
+  started_at_secs: number | null
+  finished_at_secs: number | null
+  updated_at_secs: number | null
+  status_value: number | null
+  status: string | null
+}
+
 export interface SnapshotResponse {
   driver: string
   timestamp_secs: number
   snapshot: UpsSnapshot
+  shutdown_status: ShutdownStatusResponse
+  runtime_calibration_status: RuntimeCalibrationStatusResponse
 }
 
 export interface ConfigResponse {

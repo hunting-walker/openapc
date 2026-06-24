@@ -44,6 +44,14 @@ interface SettingNameMeta {
   description: string
 }
 
+interface DashboardBanner {
+  key: string
+  title: string
+  detail: string
+  icon: string
+  tone: UiColor
+}
+
 export interface AllowedSettingValue {
   value: string
   label: string
@@ -206,6 +214,7 @@ const _useOpenApc = () => {
   const targetError = ref('')
   const actionResult = ref('')
   const lastRefreshAt = ref<number | null>(null)
+  const nowMs = ref(Date.now())
   const autoRefresh = ref(sessionStorage.getItem('openapc.autoRefresh') !== 'false')
 
   const health = ref<HealthResponse | null>(null)
@@ -245,6 +254,7 @@ const _useOpenApc = () => {
   const unreadEventCount = computed(() => events.value.filter(event => !event.read).length)
   const refreshIntervalMs = computed(() => Math.max(5000, (config.value?.agent.poll_interval_secs ?? 5) * 1000))
   let refreshTimer: ReturnType<typeof window.setInterval> | null = null
+  let clockTimer: ReturnType<typeof window.setInterval> | null = null
 
   const metricCards = computed(() => [{
     label: 'Unread',
@@ -366,6 +376,134 @@ const _useOpenApc = () => {
   })
 
   const healthTone = computed<UiColor>(() => health.value?.status === 'ok' ? 'success' : 'warning')
+
+  const shutdownStatus = computed(() => snapshotResponse.value?.shutdown_status ?? null)
+  const runtimeCalibrationStatus = computed(() => snapshotResponse.value?.runtime_calibration_status ?? null)
+
+  const shutdownRemainingSecs = computed(() => {
+    const status = shutdownStatus.value
+    if (status?.kind !== 'pending' || status.due_at_secs == null) {
+      return null
+    }
+
+    return Math.max(0, status.due_at_secs - Math.floor(nowMs.value / 1000))
+  })
+
+  const dashboardBanners = computed<DashboardBanner[]>(() => {
+    const banners: DashboardBanner[] = []
+
+    if (!connected.value) {
+      banners.push({
+        key: 'api-disconnected',
+        title: 'API disconnected',
+        detail: 'No bearer token is configured for this browser session.',
+        icon: 'i-lucide-plug-zap',
+        tone: 'warning'
+      })
+    } else if (error.value) {
+      banners.push({
+        key: 'api-error',
+        title: 'Agent connection problem',
+        detail: error.value,
+        icon: 'i-lucide-wifi-off',
+        tone: 'error'
+      })
+    }
+
+    if (snapshotLineState.value === 'unknown' && snapshot.value) {
+      banners.push({
+        key: 'ups-communication',
+        title: 'UPS communication lost',
+        detail: snapshot.value.raw_status ?? 'The agent cannot read a current UPS sample.',
+        icon: 'i-lucide-cable',
+        tone: 'error'
+      })
+    } else if (snapshotLineState.value === 'on_battery') {
+      banners.push({
+        key: 'on-battery',
+        title: 'UPS on battery',
+        detail: `${formatDuration(snapshot.value?.runtime_remaining_secs)} remaining at ${formatPercent(snapshot.value?.load_percent)} load.`,
+        icon: 'i-lucide-battery-warning',
+        tone: isLowBattery.value || isLowRuntime.value ? 'error' : 'warning'
+      })
+    }
+
+    if (snapshotLineState.value !== 'on_battery' && isLowBattery.value) {
+      banners.push({
+        key: 'low-battery',
+        title: 'Low battery',
+        detail: `${formatPercent(snapshot.value?.battery_capacity_percent)} is at or below the configured threshold.`,
+        icon: 'i-lucide-battery-low',
+        tone: 'error'
+      })
+    }
+
+    if (snapshotLineState.value !== 'on_battery' && isLowRuntime.value) {
+      banners.push({
+        key: 'low-runtime',
+        title: 'Low runtime',
+        detail: `${formatDuration(snapshot.value?.runtime_remaining_secs)} is at or below the configured threshold.`,
+        icon: 'i-lucide-clock-alert',
+        tone: 'error'
+      })
+    }
+
+    if (isHighOutputLoad.value) {
+      banners.push({
+        key: 'high-load',
+        title: 'Output load high',
+        detail: `${formatPercent(snapshot.value?.load_percent)} is above the configured event threshold.`,
+        icon: 'i-lucide-gauge',
+        tone: 'error'
+      })
+    }
+
+    if (runtimeCalibrationStatus.value?.kind === 'running') {
+      banners.push({
+        key: 'runtime-calibration-running',
+        title: 'Runtime calibration running',
+        detail: 'The UPS may discharge the battery while utility power is online.',
+        icon: 'i-lucide-battery-charging',
+        tone: 'warning'
+      })
+    } else if (runtimeCalibrationStatus.value?.kind === 'failed') {
+      banners.push({
+        key: 'runtime-calibration-failed',
+        title: 'Runtime calibration failed',
+        detail: runtimeCalibrationStatus.value.status ?? 'The UPS reported a runtime calibration failure.',
+        icon: 'i-lucide-circle-alert',
+        tone: 'error'
+      })
+    } else if (runtimeCalibrationStatus.value?.kind === 'aborted') {
+      banners.push({
+        key: 'runtime-calibration-aborted',
+        title: 'Runtime calibration aborted',
+        detail: runtimeCalibrationStatus.value.status ?? 'The UPS reported that runtime calibration was aborted.',
+        icon: 'i-lucide-ban',
+        tone: 'warning'
+      })
+    }
+
+    if (shutdownStatus.value?.kind === 'pending') {
+      banners.push({
+        key: 'shutdown-pending',
+        title: 'Shutdown scheduled',
+        detail: `${formatDuration(shutdownRemainingSecs.value)} remaining before shutdown starts.`,
+        icon: 'i-lucide-timer',
+        tone: 'error'
+      })
+    } else if (shutdownStatus.value?.kind === 'started') {
+      banners.push({
+        key: 'shutdown-started',
+        title: 'Shutdown started',
+        detail: 'OpenAPC has started the configured shutdown sequence.',
+        icon: 'i-lucide-power',
+        tone: 'error'
+      })
+    }
+
+    return banners
+  })
 
   const settingsStats = computed(() => {
     const available = settings.value.filter(setting => setting.available).length
@@ -610,6 +748,7 @@ const _useOpenApc = () => {
   })
 
   onMounted(() => {
+    startStatusClock()
     if (connected.value) {
       void refreshAll()
     }
@@ -617,6 +756,7 @@ const _useOpenApc = () => {
   })
 
   onBeforeUnmount(() => {
+    stopStatusClock()
     stopAutoRefresh()
   })
 
@@ -679,6 +819,7 @@ const _useOpenApc = () => {
       syncGeneralConfigDrafts()
       history.value = nextHistory
       lastRefreshAt.value = Date.now()
+      nowMs.value = Date.now()
     } catch (err) {
       error.value = errorMessage(err)
       if (err instanceof ApiError && err.status === 401) {
@@ -713,6 +854,23 @@ const _useOpenApc = () => {
 
     window.clearInterval(refreshTimer)
     refreshTimer = null
+  }
+
+  function startStatusClock() {
+    stopStatusClock()
+    nowMs.value = Date.now()
+    clockTimer = window.setInterval(() => {
+      nowMs.value = Date.now()
+    }, 1000)
+  }
+
+  function stopStatusClock() {
+    if (clockTimer == null) {
+      return
+    }
+
+    window.clearInterval(clockTimer)
+    clockTimer = null
   }
 
   async function refreshSettings() {
@@ -1052,6 +1210,7 @@ const _useOpenApc = () => {
     unreadEventCount,
     metricCards,
     dashboardStatus,
+    dashboardBanners,
     healthTone,
     settingsStats,
     hasActiveSettingsFilters,
@@ -1344,6 +1503,14 @@ function eventIcon(event: EventResponse): string {
       return 'i-lucide-calendar-clock'
     case 'shutdown_started':
       return 'i-lucide-power'
+    case 'runtime_calibration_started':
+      return 'i-lucide-battery-charging'
+    case 'runtime_calibration_finished':
+      return 'i-lucide-circle-check'
+    case 'runtime_calibration_aborted':
+      return 'i-lucide-ban'
+    case 'runtime_calibration_failed':
+      return 'i-lucide-circle-alert'
     default:
       return 'i-lucide-info'
   }
@@ -1356,7 +1523,7 @@ function eventKindMatchesFilter(event: EventResponse, filter: EventKindFilter): 
     case 'battery':
       return event.kind === 'low_battery'
     case 'runtime':
-      return event.kind === 'runtime_low'
+      return event.kind === 'runtime_low' || event.kind.startsWith('runtime_calibration_')
     case 'load':
       return event.kind === 'output_load_high'
     case 'shutdown':
