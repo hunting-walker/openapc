@@ -219,8 +219,7 @@ function isChartSeriesKey(value: unknown): value is ChartSeriesKey {
             :title="banner.title"
             :description="banner.detail"
             :ui="{
-              wrapper: 'items-center',
-              icon: 'size-5 shrink-0'
+              icon: 'self-center size-5 shrink-0'
             }"
           />
         </div>
