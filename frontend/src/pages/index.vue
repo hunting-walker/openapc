@@ -205,8 +205,11 @@ function isChartSeriesKey(value: unknown): value is ChartSeriesKey {
         </template>
       </UDashboardToolbar>
 
-      <div v-if="dashboardBanners.length" class="border-b border-default px-4 py-3 sm:px-6">
-        <div class="grid gap-2">
+    </template>
+
+    <template #body>
+      <div class="space-y-6">
+        <div v-if="dashboardBanners.length" class="grid gap-2">
           <UAlert
             v-for="banner in dashboardBanners"
             :key="banner.key"
@@ -215,13 +218,13 @@ function isChartSeriesKey(value: unknown): value is ChartSeriesKey {
             :icon="banner.icon"
             :title="banner.title"
             :description="banner.detail"
+            :ui="{
+              wrapper: 'items-center',
+              icon: 'size-5 shrink-0'
+            }"
           />
         </div>
-      </div>
-    </template>
 
-    <template #body>
-      <div class="space-y-6">
         <UAlert
           v-if="actionResult"
           color="success"
