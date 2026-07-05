@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 
 use crate::{app_error, AppResult};
 
+pub const DEFAULT_HISTORY_RETENTION_HOURS: u64 = 24;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpsDriverKind {
     Mock,
@@ -42,6 +44,8 @@ pub struct AgentConfig {
     pub ups_turn_off_on_shutdown: bool,
     pub ups_turn_off_delay_secs: u64,
     pub event_log: Option<PathBuf>,
+    pub history_log: Option<PathBuf>,
+    pub history_retention_hours: u64,
     pub mock_state_file: Option<PathBuf>,
     pub serial_port: Option<PathBuf>,
     pub serial_baud_rate: Option<u32>,
@@ -70,6 +74,8 @@ impl Default for AgentConfig {
             ups_turn_off_on_shutdown: false,
             ups_turn_off_delay_secs: 120,
             event_log: None,
+            history_log: None,
+            history_retention_hours: DEFAULT_HISTORY_RETENTION_HOURS,
             mock_state_file: None,
             serial_port: None,
             serial_baud_rate: None,
@@ -156,6 +162,11 @@ impl AgentConfig {
                 "agent.poll_interval_secs must be greater than zero",
             ));
         }
+        if self.history_retention_hours == 0 {
+            return Err(app_error(
+                "history.retention_hours must be greater than zero",
+            ));
+        }
 
         if self.web_enabled {
             self.web_bind.parse::<SocketAddr>().map_err(|err| {
@@ -212,6 +223,28 @@ impl AgentConfig {
             | "ups_turn_off_delay_secs"
             | "ups_power_off_delay_secs" => self.ups_turn_off_delay_secs = parse_u64(value)?,
             "events.event_log" | "event_log" | "log_file" => self.event_log = non_empty_path(value),
+            "history.log"
+            | "history.log_file"
+            | "history.history_log"
+            | "history_log"
+            | "telemetry.log"
+            | "telemetry.log_file"
+            | "telemetry.history_log"
+            | "telemetry_log" => self.history_log = non_empty_path(value),
+            "history.retention_hours"
+            | "history.history_retention_hours"
+            | "history_retention_hours"
+            | "telemetry.retention_hours"
+            | "telemetry.history_retention_hours"
+            | "telemetry_retention_hours" => self.history_retention_hours = parse_u64(value)?,
+            "history.retention_secs"
+            | "history.history_retention_secs"
+            | "history_retention_secs"
+            | "telemetry.retention_secs"
+            | "telemetry.history_retention_secs"
+            | "telemetry_retention_secs" => {
+                self.history_retention_hours = parse_u64(value)?.div_ceil(60 * 60)
+            }
             "ups.mock_state_file" | "mock_state_file" | "mock_state" => {
                 self.mock_state_file = non_empty_path(value)
             }
@@ -270,6 +303,20 @@ impl AgentConfig {
         }
 
         Ok(())
+    }
+
+    pub fn telemetry_history_log(&self) -> Option<PathBuf> {
+        self.history_log.clone().or_else(|| {
+            self.event_log.as_ref().map(|path| {
+                path.parent()
+                    .map(|parent| parent.join("history.jsonl"))
+                    .unwrap_or_else(|| PathBuf::from("history.jsonl"))
+            })
+        })
+    }
+
+    pub fn history_retention_secs(&self) -> u64 {
+        self.history_retention_hours.saturating_mul(60 * 60)
     }
 }
 
@@ -413,6 +460,10 @@ mod tests {
             [notify]
             all = true
 
+            [history]
+            log_file = "/tmp/openapc-history.jsonl"
+            retention_hours = 48
+
             [web]
             enabled = true
             bind = "127.0.0.1:6547"
@@ -445,6 +496,16 @@ mod tests {
             config.web_token_file,
             Some(PathBuf::from("/etc/openapc/api.token"))
         );
+        assert_eq!(
+            config.history_log,
+            Some(PathBuf::from("/tmp/openapc-history.jsonl"))
+        );
+        assert_eq!(
+            config.telemetry_history_log(),
+            Some(PathBuf::from("/tmp/openapc-history.jsonl"))
+        );
+        assert_eq!(config.history_retention_hours, 48);
+        assert_eq!(config.history_retention_secs(), 48 * 60 * 60);
         assert!(config.web_allow_writes);
         assert!(!config.web_allow_power_off);
     }
@@ -503,6 +564,12 @@ mod tests {
             [notify]
             all = true
 
+            [events]
+            event_log = "/tmp/openapc/events.log"
+
+            [history]
+            retention_hours = 72
+
             [web]
             enabled = true
             bind = "127.0.0.1:6547"
@@ -541,6 +608,11 @@ mod tests {
             config.web_token_file,
             Some(PathBuf::from("/etc/openapc/api.token"))
         );
+        assert_eq!(
+            config.telemetry_history_log(),
+            Some(PathBuf::from("/tmp/openapc/history.jsonl"))
+        );
+        assert_eq!(config.history_retention_hours, 72);
         assert!(config.web_allow_writes);
         assert!(!config.web_allow_power_off);
     }
@@ -556,6 +628,19 @@ mod tests {
         .unwrap_err();
 
         assert!(err.to_string().contains("poll_interval_secs"));
+    }
+
+    #[test]
+    fn rejects_zero_history_retention() {
+        let err = AgentConfig::from_toml_str(
+            r#"
+            [history]
+            retention_hours = 0
+            "#,
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("history.retention_hours"));
     }
 
     #[test]

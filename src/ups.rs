@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::microlink::{
     descriptor_bpi_value, descriptor_string_value, descriptor_unsigned_value,
@@ -14,7 +14,7 @@ use crate::microlink::{
 };
 use crate::{app_error, AppResult};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LineState {
     Online,

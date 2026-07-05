@@ -114,6 +114,32 @@ const filteredHistory = computed<HistoryPoint[]>(() => {
   return points.filter(point => point.timestamp_secs >= cutoff)
 })
 
+const chartHistoryDiagnostics = computed(() => {
+  const points = [...filteredHistory.value].sort((left, right) => left.timestamp_secs - right.timestamp_secs)
+  if (points.length < 2) {
+    return 'Need two samples for chart diagnostics'
+  }
+
+  const intervals = points
+    .slice(1)
+    .map((point, index) => point.timestamp_secs - points[index].timestamp_secs)
+    .filter(interval => interval > 0)
+  const pollInterval = Number(config.value?.agent.poll_interval_secs ?? 5)
+  const gapThreshold = pollInterval > 0 ? pollInterval * 3 : 0
+  const gapCount = gapThreshold > 0
+    ? intervals.filter(interval => interval > gapThreshold).length
+    : 0
+  const maxGap = intervals.length > 0 ? Math.max(...intervals) : 0
+  const span = points[points.length - 1].timestamp_secs - points[0].timestamp_secs
+
+  return [
+    `span ${formatCompactDuration(span)}`,
+    `max gap ${formatCompactDuration(maxGap)}`,
+    `${formatCount(gapCount + 1, 'segment')}`,
+    formatValueCounts(points)
+  ].join(' · ')
+})
+
 const chartWindowLabel = computed(() => {
   return chartWindowItems.find(item => item.value === chartWindow.value)?.label ?? 'Selected range'
 })
@@ -144,6 +170,38 @@ function setChartSeries(index: number, value: unknown) {
 
 function isChartSeriesKey(value: unknown): value is ChartSeriesKey {
   return value === 'battery' || value === 'load' || value === 'runtime'
+}
+
+function formatCompactDuration(seconds: number) {
+  if (seconds < 60) {
+    return `${seconds}s`
+  }
+  if (seconds < 3600) {
+    return `${Math.floor(seconds / 60)}m ${seconds % 60}s`
+  }
+
+  const hours = Math.floor(seconds / 3600)
+  const minutes = Math.floor((seconds % 3600) / 60)
+  return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`
+}
+
+function formatCount(value: number, label: string) {
+  return `${value} ${label}${value === 1 ? '' : 's'}`
+}
+
+function formatValueCounts(points: HistoryPoint[]) {
+  return [
+    `Battery ${formatCount(uniqueValueCount(points, point => point.battery_capacity_percent), 'value')}`,
+    `Load ${formatCount(uniqueValueCount(points, point => point.load_percent), 'value')}`,
+    `Runtime ${formatCount(uniqueValueCount(points, point => point.runtime_remaining_secs), 'value')}`
+  ].join(' · ')
+}
+
+function uniqueValueCount(points: HistoryPoint[], valueForPoint: (point: HistoryPoint) => number | null) {
+  return new Set(points
+    .map(valueForPoint)
+    .filter(value => value != null)
+  ).size
 }
 </script>
 
@@ -329,6 +387,9 @@ function isChartSeriesKey(value: unknown): value is ChartSeriesKey {
                     <p class="font-semibold text-highlighted">Telemetry history</p>
                     <p class="mt-1 text-sm text-muted">
                       {{ filteredHistory.length }} shown · {{ chartWindowLabel }}
+                    </p>
+                    <p v-if="filteredHistory.length > 1" class="mt-1 text-xs text-muted">
+                      {{ chartHistoryDiagnostics }}
                     </p>
                   </div>
                   <div class="flex flex-wrap items-center gap-2">

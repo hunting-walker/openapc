@@ -778,7 +778,7 @@ impl HiddevStandardUpsDriver {
             .write(true)
             .custom_flags(O_NOCTTY)
             .open(path)?;
-        let _ = unsafe { ioctl(file.as_raw_fd(), HIDIOCINITREPORT) };
+        refresh_hiddev_reports(&file)?;
         let usages = enumerate_hiddev_usages(file.as_raw_fd())?;
 
         Ok(Self {
@@ -1037,6 +1037,7 @@ impl UpsDriver for HiddevStandardUpsDriver {
     }
 
     fn snapshot(&mut self) -> AppResult<UpsSnapshot> {
+        refresh_hiddev_reports(&self.file)?;
         let ac_present = self.read_usage(HID_USAGE_BATTERY_AC_PRESENT);
         let discharging = self.read_usage(HID_USAGE_BATTERY_DISCHARGING);
         if hiddev_state_read_should_reopen(&ac_present, &discharging) {
@@ -1046,6 +1047,7 @@ impl UpsDriver for HiddevStandardUpsDriver {
                     "hiddev UPS state read failed ({first_error}); reconnect failed: {err}"
                 ))
             })?;
+            refresh_hiddev_reports(&self.file)?;
             return self.snapshot_from_state_reads(
                 self.read_usage(HID_USAGE_BATTERY_AC_PRESENT),
                 self.read_usage(HID_USAGE_BATTERY_DISCHARGING),
@@ -1350,6 +1352,11 @@ fn usage_ref_for_location(location: &HiddevUsageLocation) -> HiddevUsageRef {
         usage_code: location.usage_code,
         value: 0,
     }
+}
+
+fn refresh_hiddev_reports(file: &File) -> AppResult<()> {
+    cvt(unsafe { ioctl(file.as_raw_fd(), HIDIOCINITREPORT) })?;
+    Ok(())
 }
 
 fn hiddev_usb_sysfs_value(path: &Path, name: &str) -> Option<String> {

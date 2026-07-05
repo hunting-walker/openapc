@@ -33,6 +33,14 @@ poll_interval_secs = 5
 # startup.
 event_log = "/var/log/openapc/events.log"
 
+[history]
+# Persistent telemetry history for dashboard charts. The web API restores this
+# file on startup so browser downtime or agent restarts do not collapse the
+# chart to endpoint-only lines.
+log_file = "/var/log/openapc/history.jsonl"
+# Retain dashboard telemetry history for this many hours.
+retention_hours = 24
+
 [notify]
 all = false
 

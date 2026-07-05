@@ -1150,6 +1150,18 @@ const GENERAL_CONFIG_SETTINGS: &[GeneralConfigSetting] = &[
         step: Some(1),
     },
     GeneralConfigSetting {
+        name: "history.retention_hours",
+        section: "history",
+        key: "retention_hours",
+        label: "Telemetry retention",
+        description: "How long OpenAPC keeps dashboard telemetry history in memory and on disk.",
+        value_kind: "integer",
+        unit: Some("h"),
+        minimum: Some(1),
+        maximum: None,
+        step: Some(1),
+    },
+    GeneralConfigSetting {
         name: "ups.low_runtime_secs",
         section: "ups",
         key: "low_runtime_secs",
@@ -1261,6 +1273,7 @@ fn general_config_value(
 ) -> ParsedGeneralConfigValue {
     let value = match setting.name {
         "agent.poll_interval_secs" => config.poll_interval_secs.to_string(),
+        "history.retention_hours" => config.history_retention_hours.to_string(),
         "ups.low_runtime_secs" => config.low_runtime_secs.to_string(),
         "ups.low_battery_percent" => config.low_battery_percent.to_string(),
         "ups.output_load_threshold_percent" => config.output_load_threshold_percent.to_string(),
@@ -1295,6 +1308,14 @@ fn apply_general_config_value(
         "ups.low_runtime_secs" => {
             let parsed = parse_general_u64(setting, value)?;
             config.low_runtime_secs = parsed;
+            Ok(parsed_general_value(setting, parsed.to_string()))
+        }
+        "history.retention_hours" => {
+            let parsed = parse_general_u64(setting, value)?;
+            if parsed == 0 {
+                return Err("history.retention_hours must be greater than zero".to_string());
+            }
+            config.history_retention_hours = parsed;
             Ok(parsed_general_value(setting, parsed.to_string()))
         }
         "ups.low_battery_percent" => {
@@ -1751,6 +1772,7 @@ struct TestCommandResponse {
 #[derive(Debug, Serialize)]
 struct ConfigResponse {
     agent: AgentConfigResponse,
+    history: HistoryConfigResponse,
     ups: UpsConfigResponse,
     shutdown: ShutdownConfigResponse,
     notify: NotifyConfigResponse,
@@ -1762,6 +1784,10 @@ impl ConfigResponse {
         Self {
             agent: AgentConfigResponse {
                 poll_interval_secs: config.poll_interval_secs,
+            },
+            history: HistoryConfigResponse {
+                retention_hours: config.history_retention_hours,
+                log_file: display_path(config.telemetry_history_log().as_ref()),
             },
             ups: UpsConfigResponse {
                 driver: config.ups_driver.as_str().to_string(),
@@ -1800,6 +1826,12 @@ impl ConfigResponse {
 #[derive(Debug, Serialize)]
 struct AgentConfigResponse {
     poll_interval_secs: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct HistoryConfigResponse {
+    retention_hours: u64,
+    log_file: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1983,6 +2015,24 @@ mod tests {
         assert_eq!(response.name, "ups.output_load_threshold_percent");
         assert_eq!(response.value, "95");
         assert_eq!(shared_state.config().output_load_threshold_percent, 95);
+
+        let Json(response) = write_general_config_setting(
+            State(Arc::new(ApiState {
+                config_path: None,
+                shared_state: shared_state.clone(),
+                token: Arc::from("test"),
+            })),
+            Path("history.retention_hours".to_string()),
+            Json(WriteSettingRequest {
+                value: "168".to_string(),
+            }),
+        )
+        .await
+        .expect("write history retention");
+
+        assert_eq!(response.name, "history.retention_hours");
+        assert_eq!(response.value, "168");
+        assert_eq!(shared_state.config().history_retention_hours, 168);
 
         let Json(response) = write_general_config_setting(
             State(Arc::new(ApiState {

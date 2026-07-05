@@ -22,6 +22,7 @@ type DataRecord = {
   battery: number | null
   load: number | null
   runtime: number | null
+  gap: boolean
 }
 
 const cardRef = useTemplateRef<HTMLElement | null>('cardRef')
@@ -82,33 +83,62 @@ const medianSampleInterval = computed(() => {
   return intervals[Math.floor(intervals.length / 2)]
 })
 
-const data = computed<DataRecord[]>(() => {
-  const points: DataRecord[] = []
-  const sampleInterval = Number(props.sampleIntervalSecs) > 0
+const sampleInterval = computed(() => {
+  return Number(props.sampleIntervalSecs) > 0
     ? Number(props.sampleIntervalSecs)
     : medianSampleInterval.value
-  const gapThreshold = sampleInterval > 0 ? Math.max(sampleInterval * 3, 60) : 0
+})
 
-  for (const point of sortedHistory.value) {
+const gapThreshold = computed(() => {
+  return sampleInterval.value > 0 ? sampleInterval.value * 3 : 0
+})
+
+const rawData = computed<DataRecord[]>(() => {
+  return sortedHistory.value.map(point => ({
+    date: new Date(point.timestamp_secs * 1000),
+    timestamp: point.timestamp_secs,
+    battery: point.battery_capacity_percent,
+    load: point.load_percent,
+    runtime: point.runtime_remaining_secs == null ? null : Math.round(point.runtime_remaining_secs / 60),
+    gap: false
+  }))
+})
+
+const hasTelemetryGaps = computed(() => {
+  const records = rawData.value
+  const threshold = gapThreshold.value
+  if (records.length < 2 || threshold <= 0) {
+    return false
+  }
+
+  return records.some((record, index) => {
+    return index > 0 && record.timestamp - records[index - 1].timestamp > threshold
+  })
+})
+
+const data = computed<DataRecord[]>(() => {
+  const records = rawData.value
+  const threshold = gapThreshold.value
+  if (records.length < 2 || threshold <= 0) {
+    return records
+  }
+
+  const points: DataRecord[] = []
+  for (const record of records) {
     const previous = points[points.length - 1]
-    if (previous && gapThreshold > 0 && point.timestamp_secs - previous.timestamp > gapThreshold) {
-      const gapTimestamp = Math.floor((previous.timestamp + point.timestamp_secs) / 2)
+    if (previous && record.timestamp - previous.timestamp > threshold) {
+      const gapTimestamp = Math.floor((previous.timestamp + record.timestamp) / 2)
       points.push({
         date: new Date(gapTimestamp * 1000),
         timestamp: gapTimestamp,
         battery: null,
         load: null,
-        runtime: null
+        runtime: null,
+        gap: true
       })
     }
 
-    points.push({
-      date: new Date(point.timestamp_secs * 1000),
-      timestamp: point.timestamp_secs,
-      battery: point.battery_capacity_percent,
-      load: point.load_percent,
-      runtime: point.runtime_remaining_secs == null ? null : Math.round(point.runtime_remaining_secs / 60)
-    })
+    points.push(record)
   }
 
   return points
@@ -154,7 +184,7 @@ const chartClass = (index: number) => {
   return 'h-96'
 }
 
-const latest = computed(() => data.value[data.value.length - 1])
+const latest = computed(() => rawData.value[rawData.value.length - 1])
 
 const x = (d: DataRecord) => d.timestamp
 
@@ -167,7 +197,11 @@ const xTicks = (value: number) => {
 }
 
 const valueAccessor = (series: SeriesMeta) => {
-  return (d: DataRecord) => d[series.key] ?? undefined
+  return (d: DataRecord) => d.gap ? undefined : d[series.key] ?? undefined
+}
+
+const canRenderArea = (series: SeriesMeta) => {
+  return !hasTelemetryGaps.value && rawData.value.every(record => record[series.key] != null)
 }
 
 const latestValue = (series: SeriesMeta) => {
@@ -212,9 +246,13 @@ const tooltipFor = (seriesList: SeriesMeta[]) => {
         :width="normalizedPanelCount === 1 ? width : undefined"
       >
         <template v-for="series in seriesList" :key="series.key">
-          <VisLine :x="x" :y="valueAccessor(series)" :color="series.color" />
+          <VisLine
+            :x="x"
+            :y="valueAccessor(series)"
+            :color="series.color"
+          />
           <VisArea
-            v-if="seriesList.length === 1"
+            v-if="seriesList.length === 1 && canRenderArea(series)"
             :x="x"
             :y="valueAccessor(series)"
             :color="series.color"

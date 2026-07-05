@@ -1,5 +1,7 @@
-use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -10,8 +12,8 @@ use crate::shutdown::{self, PlannedCommand, ShutdownOperation, ShutdownRequest};
 use crate::ups::{LineState, MicroLinkUpsDriver, MockUpsDriver, UpsDriver, UpsSnapshot};
 use crate::AppResult;
 
-const HISTORY_RETENTION_SECS: u64 = 24 * 60 * 60;
 const HISTORY_MAX_POINTS: usize = 100_000;
+const HISTORY_LOG_REWRITE_INTERVAL_SECS: u64 = 10 * 60;
 const LOW_THRESHOLD_CONFIRMATION_SAMPLES: u8 = 2;
 
 #[derive(Debug, Clone)]
@@ -21,7 +23,7 @@ pub struct LatestSnapshot {
     pub snapshot: UpsSnapshot,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct HistorySnapshot {
     pub timestamp_secs: u64,
     pub battery_capacity_percent: Option<u8>,
@@ -96,6 +98,8 @@ pub struct SharedAgentState {
     shutdown_status: Arc<RwLock<SharedShutdownStatus>>,
     runtime_calibration_status: Arc<RwLock<SharedRuntimeCalibrationStatus>>,
     energy: Arc<RwLock<EnergyAccumulator>>,
+    history_file_lock: Arc<Mutex<()>>,
+    history_log_last_rewrite_secs: Arc<RwLock<u64>>,
     event_history: EventHistory,
 }
 
@@ -110,6 +114,8 @@ impl SharedAgentState {
                 SharedRuntimeCalibrationStatus::default(),
             )),
             energy: Arc::new(RwLock::new(EnergyAccumulator::default())),
+            history_file_lock: Arc::new(Mutex::new(())),
+            history_log_last_rewrite_secs: Arc::new(RwLock::new(0)),
             event_history: EventHistory::default(),
         }
     }
@@ -124,11 +130,14 @@ impl SharedAgentState {
 
     pub fn replace_config(&self, config: AgentConfig) -> AppResult<()> {
         config.validate()?;
-        let mut guard = self
-            .config
-            .write()
-            .map_err(|_| crate::app_error("shared agent config lock is poisoned"))?;
-        *guard = config;
+        {
+            let mut guard = self
+                .config
+                .write()
+                .map_err(|_| crate::app_error("shared agent config lock is poisoned"))?;
+            *guard = config.clone();
+        }
+        self.trim_history(now_secs(), config.history_retention_secs());
         Ok(())
     }
 
@@ -155,13 +164,18 @@ impl SharedAgentState {
             load_percent: snapshot.load_percent,
             line_state: snapshot.line_state,
         };
+        let config = self.config();
         if let Ok(mut guard) = self.history.write() {
-            guard.push(history_point);
-            let cutoff = timestamp.saturating_sub(HISTORY_RETENTION_SECS);
-            guard.retain(|point| point.timestamp_secs >= cutoff);
-            if guard.len() > HISTORY_MAX_POINTS {
-                let remove = guard.len() - HISTORY_MAX_POINTS;
-                guard.drain(0..remove);
+            guard.push(history_point.clone());
+            retain_recent_history(&mut guard, timestamp, config.history_retention_secs());
+        }
+
+        if let Some(path) = config.telemetry_history_log() {
+            if let Err(err) = self.persist_history_sample(&path, &history_point, timestamp) {
+                eprintln!(
+                    "openapc-agent: failed to write telemetry history {}: {err}",
+                    path.display()
+                );
             }
         }
     }
@@ -212,6 +226,49 @@ impl SharedAgentState {
             .unwrap_or_default()
     }
 
+    pub fn load_history_from_file(&self, path: &Path) -> io::Result<usize> {
+        let _guard = self.lock_history_file()?;
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(err) => return Err(err),
+        };
+
+        let now = now_secs();
+        let cutoff = now.saturating_sub(self.config().history_retention_secs());
+        let mut points = Vec::new();
+        for line in BufReader::new(file).lines() {
+            let line = line?;
+            if let Ok(point) = serde_json::from_str::<HistorySnapshot>(&line) {
+                if point.timestamp_secs >= cutoff {
+                    points.push(point);
+                }
+            }
+        }
+
+        points.sort_by_key(|point| point.timestamp_secs);
+        if points.len() > HISTORY_MAX_POINTS {
+            let remove = points.len() - HISTORY_MAX_POINTS;
+            points.drain(0..remove);
+        }
+        let loaded = points.len();
+
+        if let Ok(mut guard) = self.history.write() {
+            *guard = points;
+        }
+        if let Ok(mut guard) = self.history_log_last_rewrite_secs.write() {
+            *guard = now_secs();
+        }
+        self.write_history_to_file_locked(path)?;
+        Ok(loaded)
+    }
+
+    fn trim_history(&self, timestamp_secs: u64, retention_secs: u64) {
+        if let Ok(mut guard) = self.history.write() {
+            retain_recent_history(&mut guard, timestamp_secs, retention_secs);
+        }
+    }
+
     pub fn shutdown_status(&self) -> SharedShutdownStatus {
         self.shutdown_status
             .read()
@@ -242,6 +299,92 @@ impl SharedAgentState {
 
     pub fn event_history(&self) -> EventHistory {
         self.event_history.clone()
+    }
+
+    fn persist_history_sample(
+        &self,
+        path: &Path,
+        point: &HistorySnapshot,
+        timestamp_secs: u64,
+    ) -> io::Result<()> {
+        let _guard = self.lock_history_file()?;
+        append_history_point_to_file(path, point)?;
+
+        let should_rewrite = self
+            .history_log_last_rewrite_secs
+            .read()
+            .map(|guard| timestamp_secs.saturating_sub(*guard) >= HISTORY_LOG_REWRITE_INTERVAL_SECS)
+            .unwrap_or(false);
+        if should_rewrite {
+            self.write_history_to_file_locked(path)?;
+            if let Ok(mut guard) = self.history_log_last_rewrite_secs.write() {
+                *guard = timestamp_secs;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn write_history_to_file_locked(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+
+        let temp_path = history_rewrite_temp_path(path);
+        let mut file = File::create(&temp_path)?;
+        for point in self.history() {
+            serde_json::to_writer(&mut file, &point).map_err(io::Error::other)?;
+            file.write_all(b"\n")?;
+        }
+        file.flush()?;
+        file.sync_all()?;
+        fs::rename(&temp_path, path).inspect_err(|_| {
+            let _ = fs::remove_file(&temp_path);
+        })
+    }
+
+    fn lock_history_file(&self) -> io::Result<std::sync::MutexGuard<'_, ()>> {
+        self.history_file_lock
+            .lock()
+            .map_err(|_| io::Error::other("telemetry history lock is poisoned"))
+    }
+}
+
+fn append_history_point_to_file(path: &Path, point: &HistorySnapshot) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    serde_json::to_writer(&mut file, point).map_err(io::Error::other)?;
+    file.write_all(b"\n")
+}
+
+fn history_rewrite_temp_path(path: &Path) -> PathBuf {
+    let mut temp = path.to_path_buf();
+    let extension = temp
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| format!("{value}.tmp"))
+        .unwrap_or_else(|| "tmp".to_string());
+    temp.set_extension(extension);
+    temp
+}
+
+fn retain_recent_history(
+    history: &mut Vec<HistorySnapshot>,
+    timestamp_secs: u64,
+    retention_secs: u64,
+) {
+    let cutoff = timestamp_secs.saturating_sub(retention_secs);
+    history.retain(|point| point.timestamp_secs >= cutoff);
+    if history.len() > HISTORY_MAX_POINTS {
+        let remove = history.len() - HISTORY_MAX_POINTS;
+        history.drain(0..remove);
     }
 }
 
@@ -482,6 +625,14 @@ pub fn run_from_options(options: AgentOptions) -> AppResult<()> {
         if let Err(err) = event_history.load_from_file(path) {
             eprintln!(
                 "openapc-agent: failed to load event history from {}: {err}",
+                path.display()
+            );
+        }
+    }
+    if let Some(path) = config.telemetry_history_log() {
+        if let Err(err) = shared_state.load_history_from_file(&path) {
+            eprintln!(
+                "openapc-agent: failed to load telemetry history from {}: {err}",
                 path.display()
             );
         }
@@ -1605,6 +1756,83 @@ mod tests {
     }
 
     #[test]
+    fn shared_state_persists_and_restores_telemetry_history() {
+        let path = temp_history_log_path("telemetry-history");
+        let _ = std::fs::remove_file(&path);
+
+        let shared_state = SharedAgentState::new(AgentConfig {
+            history_log: Some(path.clone()),
+            ..AgentConfig::default()
+        });
+        shared_state.set_snapshot(
+            "mock",
+            &UpsSnapshot {
+                battery_capacity_percent: Some(91),
+                runtime_remaining_secs: Some(1200),
+                load_percent: Some(20),
+                ..UpsSnapshot::default()
+            },
+        );
+        shared_state.set_snapshot(
+            "mock",
+            &UpsSnapshot {
+                battery_capacity_percent: Some(90),
+                runtime_remaining_secs: Some(1180),
+                load_percent: Some(21),
+                ..UpsSnapshot::default()
+            },
+        );
+
+        let restored = SharedAgentState::new(AgentConfig::default());
+        let loaded = restored
+            .load_history_from_file(&path)
+            .expect("load telemetry history");
+        let history = restored.history();
+
+        assert_eq!(loaded, 2);
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].battery_capacity_percent, Some(91));
+        assert_eq!(history[1].battery_capacity_percent, Some(90));
+        assert_eq!(history[1].runtime_remaining_secs, Some(1180));
+        assert_eq!(history[1].load_percent, Some(21));
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn telemetry_history_retention_trims_old_points() {
+        let mut history = vec![
+            HistorySnapshot {
+                timestamp_secs: 10,
+                battery_capacity_percent: Some(100),
+                runtime_remaining_secs: Some(1200),
+                load_percent: Some(20),
+                line_state: LineState::Online,
+            },
+            HistorySnapshot {
+                timestamp_secs: 50,
+                battery_capacity_percent: Some(100),
+                runtime_remaining_secs: Some(1200),
+                load_percent: Some(21),
+                line_state: LineState::Online,
+            },
+            HistorySnapshot {
+                timestamp_secs: 100,
+                battery_capacity_percent: Some(100),
+                runtime_remaining_secs: Some(1200),
+                load_percent: Some(22),
+                line_state: LineState::Online,
+            },
+        ];
+
+        retain_recent_history(&mut history, 100, 60);
+
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].timestamp_secs, 50);
+        assert_eq!(history[1].timestamp_secs, 100);
+    }
+
+    #[test]
     fn communication_lost_event_fires_only_on_line_state_transition() {
         let history = EventHistory::default();
         let logger = EventLogger::new(None).with_history(history.clone());
@@ -1667,6 +1895,14 @@ mod tests {
         let events = history.recent(10);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, EventKind::Online);
+    }
+
+    fn temp_history_log_path(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("openapc-{name}-{nanos}.jsonl"))
     }
 
     #[test]

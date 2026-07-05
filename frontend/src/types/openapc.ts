@@ -91,6 +91,10 @@ export interface ConfigResponse {
   agent: {
     poll_interval_secs: number
   }
+  history: {
+    retention_hours: number
+    log_file: string | null
+  }
   ups: {
     driver: string
     low_runtime_secs: number

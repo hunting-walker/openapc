@@ -150,6 +150,12 @@ poll_interval_secs = 5
 # startup.
 event_log = "/var/log/openapc/events.log"
 
+[history]
+# Persistent telemetry history used by dashboard charts.
+log_file = "/var/log/openapc/history.jsonl"
+# Retain dashboard telemetry history for this many hours.
+retention_hours = 24
+
 [web]
 enabled = true
 bind = "127.0.0.1:6547"
@@ -428,6 +434,9 @@ sudo ln -sf /etc/nginx/sites-available/openapc /etc/nginx/sites-enabled/openapc
 sudo nginx -t
 sudo systemctl reload nginx
 ```
+
+The `.deb` updates the agent and CLI tools only. Re-run `frontend/deploy.sh`
+after frontend changes so nginx serves the new dashboard assets.
 
 When cloudflared runs in Docker bridge mode, keep `openapc-agent` bound to
 `127.0.0.1:6547`, point the Cloudflare Tunnel origin at nginx on the host

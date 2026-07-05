@@ -255,6 +255,7 @@ const _useOpenApc = () => {
   const refreshIntervalMs = computed(() => Math.max(5000, (config.value?.agent.poll_interval_secs ?? 5) * 1000))
   let refreshTimer: ReturnType<typeof window.setInterval> | null = null
   let clockTimer: ReturnType<typeof window.setInterval> | null = null
+  let lastBrowserResumeRefreshAt = 0
 
   const metricCards = computed(() => [{
     label: 'Unread',
@@ -753,9 +754,15 @@ const _useOpenApc = () => {
       void refreshAll()
     }
     startAutoRefresh()
+    window.addEventListener('focus', refreshAfterBrowserResume)
+    window.addEventListener('pageshow', refreshAfterBrowserResume)
+    document.addEventListener('visibilitychange', refreshAfterBrowserResume)
   })
 
   onBeforeUnmount(() => {
+    window.removeEventListener('focus', refreshAfterBrowserResume)
+    window.removeEventListener('pageshow', refreshAfterBrowserResume)
+    document.removeEventListener('visibilitychange', refreshAfterBrowserResume)
     stopStatusClock()
     stopAutoRefresh()
   })
@@ -854,6 +861,23 @@ const _useOpenApc = () => {
 
     window.clearInterval(refreshTimer)
     refreshTimer = null
+  }
+
+  function refreshAfterBrowserResume() {
+    if (document.visibilityState === 'hidden') {
+      return
+    }
+    if (!connected.value || !autoRefresh.value || loading.value) {
+      return
+    }
+
+    const now = Date.now()
+    if (now - lastBrowserResumeRefreshAt < 1000) {
+      return
+    }
+
+    lastBrowserResumeRefreshAt = now
+    void refreshAll()
   }
 
   function startStatusClock() {

@@ -32,8 +32,8 @@ sudo packaging/install.sh
 The installer places binaries under `/usr/local/bin`, installs the systemd unit
 under `/etc/systemd/system`, creates `/etc/openapc/openapc.toml` if missing, and
 generates `/etc/openapc/api.token` if missing. It also creates
-`/var/log/openapc` for the default persistent event log. Existing config and
-token files are preserved.
+`/var/log/openapc` for the default persistent event and telemetry logs.
+Existing config and token files are preserved.
 
 The local REST API is enabled in the packaged example config on PowerChute's
 familiar local port:
@@ -58,8 +58,10 @@ handling are verified:
 execute = false
 ```
 
-The packaged config writes agent events to `/var/log/openapc/events.log`; the
-REST API restores recent events from that file after an agent restart.
+The packaged config writes agent events to `/var/log/openapc/events.log` and
+dashboard telemetry history to `/var/log/openapc/history.jsonl`; the REST API
+restores both after an agent restart. Dashboard telemetry retention defaults to
+24 hours and can be changed with `[history] retention_hours`.
 
 Probe the detected USB UPS:
 
@@ -188,9 +190,11 @@ sudo apt install ./target/deb/openapc_0.1.0_amd64.deb
 The `.deb` installs binaries to `/usr/bin`, the config file to
 `/etc/openapc/openapc.toml`, and the unit file to
 `/usr/lib/systemd/system/openapc-agent.service`. It does not auto-enable or
-auto-start the service. The package marks `/etc/openapc/openapc.toml` as a
-conffile, and `postinst` creates `/etc/openapc/api.token` with mode `0600` if it
-does not already exist.
+auto-start a stopped service. If `openapc-agent.service` is already running
+during an upgrade, `postinst` restarts it so the new binary and restored
+telemetry history logic take effect. The package marks
+`/etc/openapc/openapc.toml` as a conffile, and `postinst` creates
+`/etc/openapc/api.token` with mode `0600` if it does not already exist.
 
 ## Enabling Real Shutdown
 
