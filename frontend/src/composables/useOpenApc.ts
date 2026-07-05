@@ -804,6 +804,39 @@ const _useOpenApc = () => {
     stopAutoRefresh()
   }
 
+  async function refreshLiveData() {
+    loading.value = true
+    error.value = ''
+    eventsError.value = ''
+    targetError.value = ''
+
+    try {
+      const [nextHealth, nextSnapshot, nextConfig, nextHistory] = await Promise.all([
+        client.value.get<HealthResponse>('/api/v1/health'),
+        client.value.get<SnapshotResponse>('/api/v1/ups/snapshot'),
+        client.value.get<ConfigResponse>('/api/v1/config'),
+        client.value.get<HistoryResponse>('/api/v1/ups/history')
+      ])
+      health.value = nextHealth
+      snapshotResponse.value = nextSnapshot
+      config.value = nextConfig
+      history.value = nextHistory
+      lastRefreshAt.value = Date.now()
+      nowMs.value = Date.now()
+    } catch (err) {
+      error.value = errorMessage(err)
+      if (err instanceof ApiError && err.status === 401) {
+        disconnect()
+      }
+    }
+
+    loading.value = false
+
+    if (connected.value) {
+      void Promise.all([refreshShutdownTarget(), refreshEvents()])
+    }
+  }
+
   async function refreshAll() {
     loading.value = true
     error.value = ''
@@ -849,7 +882,7 @@ const _useOpenApc = () => {
 
     refreshTimer = window.setInterval(() => {
       if (!loading.value) {
-        void refreshAll()
+        void refreshLiveData()
       }
     }, refreshIntervalMs.value)
   }
@@ -877,7 +910,7 @@ const _useOpenApc = () => {
     }
 
     lastBrowserResumeRefreshAt = now
-    void refreshAll()
+    void refreshLiveData()
   }
 
   function startStatusClock() {
