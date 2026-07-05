@@ -12,6 +12,7 @@ use crate::AppResult;
 
 const HISTORY_RETENTION_SECS: u64 = 24 * 60 * 60;
 const HISTORY_MAX_POINTS: usize = 100_000;
+const LOW_THRESHOLD_CONFIRMATION_SAMPLES: u8 = 2;
 
 #[derive(Debug, Clone)]
 pub struct LatestSnapshot {
@@ -688,6 +689,8 @@ fn run_agent_with_state<D: UpsDriver>(
     let mut shutdown_state = ShutdownState::Idle;
     let mut previous: Option<UpsSnapshot> = None;
     let mut previous_line_state: Option<LineState> = None;
+    let mut low_battery_state = LowThresholdState::default();
+    let mut low_runtime_state = LowThresholdState::default();
 
     logger.log(&Event::new(
         EventKind::Info,
@@ -732,6 +735,15 @@ fn run_agent_with_state<D: UpsDriver>(
             shared_state.set_snapshot(driver.name(), &snapshot);
         }
 
+        let low_battery = low_battery_state.observe(
+            snapshot.battery_capacity_percent,
+            current_config.low_battery_percent,
+        );
+        let low_runtime = low_runtime_state.observe(
+            snapshot.runtime_remaining_secs,
+            current_config.low_runtime_secs,
+        );
+
         emit_state_events(
             &current_config,
             &logger,
@@ -739,6 +751,8 @@ fn run_agent_with_state<D: UpsDriver>(
             &current_notify_target,
             previous.as_ref(),
             &mut previous_line_state,
+            low_battery,
+            low_runtime,
             &snapshot,
         )?;
 
@@ -747,6 +761,8 @@ fn run_agent_with_state<D: UpsDriver>(
             &logger,
             &mut driver,
             &snapshot,
+            low_battery,
+            low_runtime,
             &mut shutdown_state,
             shared_state.as_ref(),
         )?;
@@ -776,6 +792,8 @@ fn update_shutdown_state<D: UpsDriver>(
     logger: &EventLogger,
     driver: &mut D,
     snapshot: &UpsSnapshot,
+    low_battery: LowThresholdObservation,
+    low_runtime: LowThresholdObservation,
     state: &mut ShutdownState,
     shared_state: Option<&SharedAgentState>,
 ) -> AppResult<()> {
@@ -792,12 +810,12 @@ fn update_shutdown_state<D: UpsDriver>(
     }
 
     match *state {
-        ShutdownState::Idle if should_shutdown(config, snapshot) => {
+        ShutdownState::Idle if should_shutdown(snapshot, low_battery, low_runtime) => {
             *state = ShutdownState::Pending(schedule_shutdown(config, logger)?);
             publish_shutdown_state(shared_state, *state);
         }
         ShutdownState::Pending(plan) if Instant::now() >= plan.due_at => {
-            if should_shutdown(config, snapshot) {
+            if should_shutdown(snapshot, low_battery, low_runtime) {
                 match start_shutdown(config, logger, driver) {
                     Ok(()) => {
                         *state = ShutdownState::Started;
@@ -859,6 +877,8 @@ fn emit_state_events(
     notify_target: &NotifyTarget,
     previous: Option<&UpsSnapshot>,
     previous_line_state: &mut Option<LineState>,
+    low_battery: LowThresholdObservation,
+    low_runtime: LowThresholdObservation,
     current: &UpsSnapshot,
 ) -> AppResult<()> {
     emit_line_state_event(
@@ -870,11 +890,7 @@ fn emit_state_events(
         "UPS line state is unknown",
     )?;
 
-    if crossed_percent_threshold(
-        previous.and_then(|snapshot| snapshot.battery_capacity_percent),
-        current.battery_capacity_percent,
-        config.low_battery_percent,
-    ) {
+    if low_battery.crossed_low {
         logger.log(&Event::new(
             EventKind::LowBattery,
             format!(
@@ -884,11 +900,7 @@ fn emit_state_events(
         ))?;
     }
 
-    if crossed_runtime_threshold(
-        previous.and_then(|snapshot| snapshot.runtime_remaining_secs),
-        current.runtime_remaining_secs,
-        config.low_runtime_secs,
-    ) {
+    if low_runtime.crossed_low {
         logger.log(&Event::new(
             EventKind::RuntimeLow,
             format!(
@@ -914,6 +926,46 @@ fn emit_state_events(
     }
 
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct LowThresholdState {
+    consecutive_low_samples: u8,
+    confirmed_low: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct LowThresholdObservation {
+    crossed_low: bool,
+    confirmed_low: bool,
+}
+
+impl LowThresholdState {
+    fn observe<T: Ord>(&mut self, current: Option<T>, threshold: T) -> LowThresholdObservation {
+        let Some(current) = current else {
+            self.consecutive_low_samples = 0;
+            self.confirmed_low = false;
+            return LowThresholdObservation::default();
+        };
+
+        if current > threshold {
+            self.consecutive_low_samples = 0;
+            self.confirmed_low = false;
+            return LowThresholdObservation::default();
+        }
+
+        let was_confirmed = self.confirmed_low;
+        self.consecutive_low_samples = self
+            .consecutive_low_samples
+            .saturating_add(1)
+            .min(LOW_THRESHOLD_CONFIRMATION_SAMPLES);
+        self.confirmed_low = self.consecutive_low_samples >= LOW_THRESHOLD_CONFIRMATION_SAMPLES;
+
+        LowThresholdObservation {
+            crossed_low: !was_confirmed && self.confirmed_low,
+            confirmed_low: self.confirmed_low,
+        }
+    }
 }
 
 fn emit_line_state_event(
@@ -951,26 +1003,6 @@ fn emit_line_state_event(
     Ok(())
 }
 
-fn crossed_percent_threshold(previous: Option<u8>, current: Option<u8>, threshold: u8) -> bool {
-    let Some(current) = current else {
-        return false;
-    };
-    if current > threshold {
-        return false;
-    }
-    previous.map(|value| value > threshold).unwrap_or(true)
-}
-
-fn crossed_runtime_threshold(previous: Option<u64>, current: Option<u64>, threshold: u64) -> bool {
-    let Some(current) = current else {
-        return false;
-    };
-    if current > threshold {
-        return false;
-    }
-    previous.map(|value| value > threshold).unwrap_or(true)
-}
-
 fn crossed_upper_percent_threshold(
     previous: Option<u8>,
     current: Option<u8>,
@@ -985,21 +1017,16 @@ fn crossed_upper_percent_threshold(
     previous.map(|value| value <= threshold).unwrap_or(true)
 }
 
-fn should_shutdown(config: &AgentConfig, snapshot: &UpsSnapshot) -> bool {
+fn should_shutdown(
+    snapshot: &UpsSnapshot,
+    low_battery: LowThresholdObservation,
+    low_runtime: LowThresholdObservation,
+) -> bool {
     if snapshot.line_state != LineState::OnBattery {
         return false;
     }
 
-    let battery_low = snapshot
-        .battery_capacity_percent
-        .map(|percent| percent <= config.low_battery_percent)
-        .unwrap_or(false);
-    let runtime_low = snapshot
-        .runtime_remaining_secs
-        .map(|seconds| seconds <= config.low_runtime_secs)
-        .unwrap_or(false);
-
-    battery_low || runtime_low
+    low_battery.confirmed_low || low_runtime.confirmed_low
 }
 
 fn schedule_shutdown(config: &AgentConfig, logger: &EventLogger) -> AppResult<PendingShutdown> {
@@ -1154,19 +1181,90 @@ mod tests {
     use super::*;
 
     #[test]
-    fn percent_threshold_fires_only_when_crossed_or_initially_low() {
-        assert!(crossed_percent_threshold(None, Some(10), 15));
-        assert!(crossed_percent_threshold(Some(20), Some(10), 15));
-        assert!(!crossed_percent_threshold(Some(10), Some(9), 15));
-        assert!(!crossed_percent_threshold(Some(20), Some(30), 15));
+    fn low_threshold_requires_consecutive_low_samples() {
+        let mut state = LowThresholdState::default();
+
+        assert_eq!(
+            state.observe(Some(90), 15),
+            LowThresholdObservation::default()
+        );
+        assert_eq!(
+            state.observe(Some(0), 15),
+            LowThresholdObservation {
+                crossed_low: false,
+                confirmed_low: false,
+            }
+        );
+        assert_eq!(
+            state.observe(Some(0), 15),
+            LowThresholdObservation {
+                crossed_low: true,
+                confirmed_low: true,
+            }
+        );
+        assert_eq!(
+            state.observe(Some(0), 15),
+            LowThresholdObservation {
+                crossed_low: false,
+                confirmed_low: true,
+            }
+        );
+        assert_eq!(
+            state.observe(Some(20), 15),
+            LowThresholdObservation::default()
+        );
     }
 
     #[test]
-    fn runtime_threshold_fires_only_when_crossed_or_initially_low() {
-        assert!(crossed_runtime_threshold(None, Some(60), 120));
-        assert!(crossed_runtime_threshold(Some(180), Some(60), 120));
-        assert!(!crossed_runtime_threshold(Some(60), Some(30), 120));
-        assert!(!crossed_runtime_threshold(Some(180), Some(240), 120));
+    fn low_threshold_confirmation_resets_on_missing_sample() {
+        let mut state = LowThresholdState::default();
+
+        assert_eq!(
+            state.observe(Some(0), 15),
+            LowThresholdObservation {
+                crossed_low: false,
+                confirmed_low: false,
+            }
+        );
+        assert_eq!(state.observe(None, 15), LowThresholdObservation::default());
+        assert_eq!(
+            state.observe(Some(0), 15),
+            LowThresholdObservation {
+                crossed_low: false,
+                confirmed_low: false,
+            }
+        );
+        assert_eq!(
+            state.observe(Some(0), 15),
+            LowThresholdObservation {
+                crossed_low: true,
+                confirmed_low: true,
+            }
+        );
+    }
+
+    #[test]
+    fn low_threshold_works_for_runtime_values() {
+        let mut state = LowThresholdState::default();
+
+        assert_eq!(
+            state.observe(Some(60_u64), 120_u64),
+            LowThresholdObservation {
+                crossed_low: false,
+                confirmed_low: false,
+            }
+        );
+        assert_eq!(
+            state.observe(Some(60_u64), 120_u64),
+            LowThresholdObservation {
+                crossed_low: true,
+                confirmed_low: true,
+            }
+        );
+        assert_eq!(
+            state.observe(Some(180_u64), 120_u64),
+            LowThresholdObservation::default()
+        );
     }
 
     #[test]
@@ -1176,6 +1274,241 @@ mod tests {
         assert!(!crossed_upper_percent_threshold(Some(101), Some(101), 100));
         assert!(!crossed_upper_percent_threshold(Some(99), Some(100), 100));
         assert!(!crossed_upper_percent_threshold(Some(95), Some(99), 100));
+    }
+
+    #[test]
+    fn low_battery_event_ignores_single_zero_capacity_sample() {
+        let config = AgentConfig::default();
+        let history = EventHistory::default();
+        let logger = EventLogger::new(None).with_history(history.clone());
+        let notifier = Notifier::disabled();
+        let target = NotifyTarget::Users(Vec::new());
+        let mut previous_line_state = Some(LineState::Online);
+        let previous = UpsSnapshot {
+            battery_capacity_percent: Some(95),
+            ..UpsSnapshot::default()
+        };
+        let current = UpsSnapshot {
+            battery_capacity_percent: Some(0),
+            ..UpsSnapshot::default()
+        };
+        let mut threshold_state = LowThresholdState::default();
+        let low_battery = threshold_state.observe(
+            previous.battery_capacity_percent,
+            config.low_battery_percent,
+        );
+        assert!(!low_battery.confirmed_low);
+        let low_battery =
+            threshold_state.observe(current.battery_capacity_percent, config.low_battery_percent);
+
+        emit_state_events(
+            &config,
+            &logger,
+            &notifier,
+            &target,
+            Some(&previous),
+            &mut previous_line_state,
+            low_battery,
+            LowThresholdObservation::default(),
+            &current,
+        )
+        .expect("state events");
+
+        assert!(history
+            .recent(10)
+            .iter()
+            .all(|event| event.kind != EventKind::LowBattery));
+    }
+
+    #[test]
+    fn low_battery_event_fires_after_confirmed_low_capacity() {
+        let config = AgentConfig::default();
+        let history = EventHistory::default();
+        let logger = EventLogger::new(None).with_history(history.clone());
+        let notifier = Notifier::disabled();
+        let target = NotifyTarget::Users(Vec::new());
+        let mut previous_line_state = Some(LineState::Online);
+        let previous = UpsSnapshot {
+            battery_capacity_percent: Some(0),
+            ..UpsSnapshot::default()
+        };
+        let current = UpsSnapshot {
+            battery_capacity_percent: Some(0),
+            ..UpsSnapshot::default()
+        };
+        let mut threshold_state = LowThresholdState::default();
+        assert!(
+            !threshold_state
+                .observe(
+                    previous.battery_capacity_percent,
+                    config.low_battery_percent
+                )
+                .confirmed_low
+        );
+        let low_battery =
+            threshold_state.observe(current.battery_capacity_percent, config.low_battery_percent);
+
+        emit_state_events(
+            &config,
+            &logger,
+            &notifier,
+            &target,
+            Some(&previous),
+            &mut previous_line_state,
+            low_battery,
+            LowThresholdObservation::default(),
+            &current,
+        )
+        .expect("state events");
+
+        let events = history.recent(10);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, EventKind::LowBattery);
+        assert_eq!(events[0].message, "UPS battery capacity is 0%");
+    }
+
+    #[test]
+    fn runtime_event_ignores_single_zero_runtime_sample() {
+        let config = AgentConfig::default();
+        let history = EventHistory::default();
+        let logger = EventLogger::new(None).with_history(history.clone());
+        let notifier = Notifier::disabled();
+        let target = NotifyTarget::Users(Vec::new());
+        let mut previous_line_state = Some(LineState::Online);
+        let previous = UpsSnapshot {
+            runtime_remaining_secs: Some(1200),
+            ..UpsSnapshot::default()
+        };
+        let current = UpsSnapshot {
+            runtime_remaining_secs: Some(0),
+            ..UpsSnapshot::default()
+        };
+        let mut threshold_state = LowThresholdState::default();
+        let low_runtime =
+            threshold_state.observe(previous.runtime_remaining_secs, config.low_runtime_secs);
+        assert!(!low_runtime.confirmed_low);
+        let low_runtime =
+            threshold_state.observe(current.runtime_remaining_secs, config.low_runtime_secs);
+
+        emit_state_events(
+            &config,
+            &logger,
+            &notifier,
+            &target,
+            Some(&previous),
+            &mut previous_line_state,
+            LowThresholdObservation::default(),
+            low_runtime,
+            &current,
+        )
+        .expect("state events");
+
+        assert!(history
+            .recent(10)
+            .iter()
+            .all(|event| event.kind != EventKind::RuntimeLow));
+    }
+
+    #[test]
+    fn runtime_event_fires_after_confirmed_low_runtime() {
+        let config = AgentConfig::default();
+        let history = EventHistory::default();
+        let logger = EventLogger::new(None).with_history(history.clone());
+        let notifier = Notifier::disabled();
+        let target = NotifyTarget::Users(Vec::new());
+        let mut previous_line_state = Some(LineState::Online);
+        let previous = UpsSnapshot {
+            runtime_remaining_secs: Some(0),
+            ..UpsSnapshot::default()
+        };
+        let current = UpsSnapshot {
+            runtime_remaining_secs: Some(0),
+            ..UpsSnapshot::default()
+        };
+        let mut threshold_state = LowThresholdState::default();
+        assert!(
+            !threshold_state
+                .observe(previous.runtime_remaining_secs, config.low_runtime_secs)
+                .confirmed_low
+        );
+        let low_runtime =
+            threshold_state.observe(current.runtime_remaining_secs, config.low_runtime_secs);
+
+        emit_state_events(
+            &config,
+            &logger,
+            &notifier,
+            &target,
+            Some(&previous),
+            &mut previous_line_state,
+            LowThresholdObservation::default(),
+            low_runtime,
+            &current,
+        )
+        .expect("state events");
+
+        let events = history.recent(10);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, EventKind::RuntimeLow);
+        assert_eq!(events[0].message, "UPS runtime remaining is 0 seconds");
+    }
+
+    #[test]
+    fn shutdown_requires_confirmed_low_battery_capacity() {
+        let config = AgentConfig::default();
+        let snapshot = UpsSnapshot {
+            line_state: LineState::OnBattery,
+            battery_capacity_percent: Some(0),
+            runtime_remaining_secs: Some(config.low_runtime_secs + 1),
+            ..UpsSnapshot::default()
+        };
+        let mut threshold_state = LowThresholdState::default();
+        let low_battery = threshold_state.observe(
+            snapshot.battery_capacity_percent,
+            config.low_battery_percent,
+        );
+        assert!(!should_shutdown(
+            &snapshot,
+            low_battery,
+            LowThresholdObservation::default()
+        ));
+
+        let low_battery = threshold_state.observe(
+            snapshot.battery_capacity_percent,
+            config.low_battery_percent,
+        );
+        assert!(should_shutdown(
+            &snapshot,
+            low_battery,
+            LowThresholdObservation::default()
+        ));
+    }
+
+    #[test]
+    fn shutdown_requires_confirmed_low_runtime() {
+        let config = AgentConfig::default();
+        let snapshot = UpsSnapshot {
+            line_state: LineState::OnBattery,
+            battery_capacity_percent: Some(config.low_battery_percent + 1),
+            runtime_remaining_secs: Some(0),
+            ..UpsSnapshot::default()
+        };
+        let mut threshold_state = LowThresholdState::default();
+        let low_runtime =
+            threshold_state.observe(snapshot.runtime_remaining_secs, config.low_runtime_secs);
+        assert!(!should_shutdown(
+            &snapshot,
+            LowThresholdObservation::default(),
+            low_runtime
+        ));
+
+        let low_runtime =
+            threshold_state.observe(snapshot.runtime_remaining_secs, config.low_runtime_secs);
+        assert!(should_shutdown(
+            &snapshot,
+            LowThresholdObservation::default(),
+            low_runtime
+        ));
     }
 
     #[test]
