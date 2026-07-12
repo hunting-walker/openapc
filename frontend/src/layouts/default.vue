@@ -76,12 +76,16 @@ const links = computed<NavigationMenuItem[][]>(() => [[{
     }
   }
 }, {
-  label: health.value?.status === 'ok'
-    ? 'Backend connected'
-    : connected.value
-      ? 'Backend pending'
-      : 'Backend offline',
-  icon: health.value?.status === 'ok' ? 'i-lucide-circle-check' : 'i-lucide-circle-dot-dashed',
+  label: health.value?.status === 'healthy'
+    ? 'Monitoring healthy'
+    : health.value?.status === 'degraded'
+      ? 'UPS communication degraded'
+      : health.value?.status === 'stale'
+        ? 'UPS telemetry stale'
+        : connected.value
+          ? 'Backend pending'
+          : 'Backend offline',
+  icon: health.value?.status === 'healthy' ? 'i-lucide-circle-check' : 'i-lucide-circle-dot-dashed',
   disabled: true
 }]])
 

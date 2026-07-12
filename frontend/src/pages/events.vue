@@ -5,6 +5,7 @@ import { useOpenApc } from '../composables/useOpenApc'
 const { isNotificationsSlideoverOpen } = useDashboard()
 const {
   connected,
+  canWrite,
   loading,
   eventsError,
   eventStats,
@@ -222,7 +223,7 @@ const eventReadItems = [{
                   label="Mark all read"
                   color="neutral"
                   variant="ghost"
-                  :disabled="eventStats.unread === 0"
+                  :disabled="!canWrite || eventStats.unread === 0"
                   @click="markAllEventsRead"
                 />
                 <UButton
@@ -230,7 +231,7 @@ const eventReadItems = [{
                   label="Delete all"
                   color="error"
                   variant="ghost"
-                  :disabled="eventStats.total === 0"
+                  :disabled="!canWrite || eventStats.total === 0"
                   @click="deleteAllEvents"
                 />
               </div>
@@ -288,6 +289,7 @@ const eventReadItems = [{
                     color="neutral"
                     variant="ghost"
                     square
+                    :disabled="!canWrite"
                     @click="markEventRead(event, !isEventRead(event))"
                   />
                 </UTooltip>
@@ -297,6 +299,7 @@ const eventReadItems = [{
                     color="error"
                     variant="ghost"
                     square
+                    :disabled="!canWrite"
                     @click="deleteEvent(event)"
                   />
                 </UTooltip>

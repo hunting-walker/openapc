@@ -54,9 +54,13 @@ export interface HealthResponse {
   service: string
   version: string
   api_version: string
-  status: string
+  status: 'starting' | 'healthy' | 'degraded' | 'stale'
   driver: string | null
+  line_state: LineState | null
   latest_snapshot_timestamp_secs: number | null
+  last_successful_snapshot_timestamp_secs: number | null
+  snapshot_age_secs: number | null
+  stale_after_secs: number
 }
 
 export type ShutdownStatusKind = 'idle' | 'pending' | 'started'

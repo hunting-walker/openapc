@@ -18,9 +18,19 @@ const app = computed(() => ({
 }))
 
 const items = computed<DropdownMenuItem[][]>(() => {
+  const healthy = health.value?.status === 'healthy'
+  const statusLabel = health.value?.status === 'degraded'
+    ? 'UPS communication degraded'
+    : health.value?.status === 'stale'
+      ? 'UPS telemetry stale'
+      : health.value?.status === 'starting'
+        ? 'Agent starting'
+        : healthy
+          ? 'Monitoring healthy'
+          : 'Backend offline'
   return [[{
-    label: health.value?.status === 'ok' ? 'Backend connected' : 'Backend offline',
-    icon: health.value?.status === 'ok' ? 'i-lucide-circle-check' : 'i-lucide-circle-dot-dashed',
+    label: statusLabel,
+    icon: healthy ? 'i-lucide-circle-check' : 'i-lucide-circle-dot-dashed',
     disabled: true
   }, {
     label: health.value?.version ? `Agent ${health.value.version}` : apiBaseLabel.value,

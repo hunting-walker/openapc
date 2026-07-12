@@ -94,6 +94,7 @@ impl Default for SharedRuntimeCalibrationStatus {
 pub struct SharedAgentState {
     config: Arc<RwLock<AgentConfig>>,
     latest_snapshot: Arc<RwLock<Option<LatestSnapshot>>>,
+    last_successful_snapshot_timestamp_secs: Arc<RwLock<Option<u64>>>,
     history: Arc<RwLock<Vec<HistorySnapshot>>>,
     shutdown_status: Arc<RwLock<SharedShutdownStatus>>,
     runtime_calibration_status: Arc<RwLock<SharedRuntimeCalibrationStatus>>,
@@ -108,6 +109,7 @@ impl SharedAgentState {
         Self {
             config: Arc::new(RwLock::new(config)),
             latest_snapshot: Arc::new(RwLock::new(None)),
+            last_successful_snapshot_timestamp_secs: Arc::new(RwLock::new(None)),
             history: Arc::new(RwLock::new(Vec::new())),
             shutdown_status: Arc::new(RwLock::new(SharedShutdownStatus::default())),
             runtime_calibration_status: Arc::new(RwLock::new(
@@ -142,6 +144,15 @@ impl SharedAgentState {
     }
 
     pub fn set_snapshot(&self, driver_name: &str, snapshot: &UpsSnapshot) {
+        self.set_snapshot_with_health(driver_name, snapshot, true);
+    }
+
+    fn set_snapshot_with_health(
+        &self,
+        driver_name: &str,
+        snapshot: &UpsSnapshot,
+        successful: bool,
+    ) {
         let timestamp = now_secs();
         let mut snapshot = snapshot.clone();
         if let Ok(mut energy) = self.energy.write() {
@@ -155,6 +166,11 @@ impl SharedAgentState {
         };
         if let Ok(mut guard) = self.latest_snapshot.write() {
             *guard = Some(latest);
+        }
+        if successful {
+            if let Ok(mut guard) = self.last_successful_snapshot_timestamp_secs.write() {
+                *guard = Some(timestamp);
+            }
         }
 
         let history_point = HistorySnapshot {
@@ -192,7 +208,7 @@ impl SharedAgentState {
         snapshot.load_percent = None;
         snapshot.energy_kwh = None;
         snapshot.raw_status = Some(message.to_string());
-        self.set_snapshot(driver_name, &snapshot);
+        self.set_snapshot_with_health(driver_name, &snapshot, false);
     }
 
     pub fn reset_energy(&self) -> f64 {
@@ -216,6 +232,13 @@ impl SharedAgentState {
             .read()
             .ok()
             .and_then(|guard| guard.clone())
+    }
+
+    pub fn last_successful_snapshot_timestamp_secs(&self) -> Option<u64> {
+        self.last_successful_snapshot_timestamp_secs
+            .read()
+            .ok()
+            .and_then(|guard| *guard)
     }
 
     pub fn history(&self) -> Vec<HistorySnapshot> {
@@ -628,6 +651,12 @@ pub fn run_from_options(options: AgentOptions) -> AppResult<()> {
                 path.display()
             );
         }
+        if let Err(err) = event_history.load_read_state_from_file(path) {
+            eprintln!(
+                "openapc-agent: failed to load event read state for {}: {err}",
+                path.display()
+            );
+        }
     }
     if let Some(path) = config.telemetry_history_log() {
         if let Err(err) = shared_state.load_history_from_file(&path) {
@@ -894,16 +923,21 @@ fn run_agent_with_state<D: UpsDriver>(
             snapshot.runtime_remaining_secs,
             current_config.low_runtime_secs,
         );
+        let thresholds = LowThresholdObservations {
+            battery: low_battery,
+            runtime: low_runtime,
+        };
 
         emit_state_events(
-            &current_config,
-            &logger,
-            &notifier,
-            &current_notify_target,
+            &StateEventContext {
+                config: &current_config,
+                logger: &logger,
+                notifier: &notifier,
+                notify_target: &current_notify_target,
+            },
             previous.as_ref(),
             &mut previous_line_state,
-            low_battery,
-            low_runtime,
+            thresholds,
             &snapshot,
         )?;
 
@@ -912,8 +946,7 @@ fn run_agent_with_state<D: UpsDriver>(
             &logger,
             &mut driver,
             &snapshot,
-            low_battery,
-            low_runtime,
+            thresholds,
             &mut shutdown_state,
             shared_state.as_ref(),
         )?;
@@ -943,8 +976,7 @@ fn update_shutdown_state<D: UpsDriver>(
     logger: &EventLogger,
     driver: &mut D,
     snapshot: &UpsSnapshot,
-    low_battery: LowThresholdObservation,
-    low_runtime: LowThresholdObservation,
+    thresholds: LowThresholdObservations,
     state: &mut ShutdownState,
     shared_state: Option<&SharedAgentState>,
 ) -> AppResult<()> {
@@ -961,12 +993,14 @@ fn update_shutdown_state<D: UpsDriver>(
     }
 
     match *state {
-        ShutdownState::Idle if should_shutdown(snapshot, low_battery, low_runtime) => {
+        ShutdownState::Idle
+            if should_shutdown(snapshot, thresholds.battery, thresholds.runtime) =>
+        {
             *state = ShutdownState::Pending(schedule_shutdown(config, logger)?);
             publish_shutdown_state(shared_state, *state);
         }
         ShutdownState::Pending(plan) if Instant::now() >= plan.due_at => {
-            if should_shutdown(snapshot, low_battery, low_runtime) {
+            if should_shutdown(snapshot, thresholds.battery, thresholds.runtime) {
                 match start_shutdown(config, logger, driver) {
                     Ok(()) => {
                         *state = ShutdownState::Started;
@@ -1021,28 +1055,31 @@ fn publish_shutdown_state(shared_state: Option<&SharedAgentState>, state: Shutdo
     shared_state.set_shutdown_status(status);
 }
 
+struct StateEventContext<'a> {
+    config: &'a AgentConfig,
+    logger: &'a EventLogger,
+    notifier: &'a Notifier,
+    notify_target: &'a NotifyTarget,
+}
+
 fn emit_state_events(
-    config: &AgentConfig,
-    logger: &EventLogger,
-    notifier: &Notifier,
-    notify_target: &NotifyTarget,
+    context: &StateEventContext<'_>,
     previous: Option<&UpsSnapshot>,
     previous_line_state: &mut Option<LineState>,
-    low_battery: LowThresholdObservation,
-    low_runtime: LowThresholdObservation,
+    thresholds: LowThresholdObservations,
     current: &UpsSnapshot,
 ) -> AppResult<()> {
     emit_line_state_event(
-        logger,
-        notifier,
-        notify_target,
+        context.logger,
+        context.notifier,
+        context.notify_target,
         previous_line_state,
         current.line_state,
         "UPS line state is unknown",
     )?;
 
-    if low_battery.crossed_low {
-        logger.log(&Event::new(
+    if thresholds.battery.crossed_low {
+        context.logger.log(&Event::new(
             EventKind::LowBattery,
             format!(
                 "UPS battery capacity is {}%",
@@ -1051,8 +1088,8 @@ fn emit_state_events(
         ))?;
     }
 
-    if low_runtime.crossed_low {
-        logger.log(&Event::new(
+    if thresholds.runtime.crossed_low {
+        context.logger.log(&Event::new(
             EventKind::RuntimeLow,
             format!(
                 "UPS runtime remaining is {} seconds",
@@ -1064,14 +1101,14 @@ fn emit_state_events(
     if crossed_upper_percent_threshold(
         previous.and_then(|snapshot| snapshot.load_percent),
         current.load_percent,
-        config.output_load_threshold_percent,
+        context.config.output_load_threshold_percent,
     ) {
-        logger.log(&Event::new(
+        context.logger.log(&Event::new(
             EventKind::OutputLoadHigh,
             format!(
                 "UPS output load is {}%; event threshold is >{}%",
                 current.load_percent.unwrap_or(0),
-                config.output_load_threshold_percent
+                context.config.output_load_threshold_percent
             ),
         ))?;
     }
@@ -1089,6 +1126,12 @@ struct LowThresholdState {
 struct LowThresholdObservation {
     crossed_low: bool,
     confirmed_low: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct LowThresholdObservations {
+    battery: LowThresholdObservation,
+    runtime: LowThresholdObservation,
 }
 
 impl LowThresholdState {
@@ -1453,14 +1496,18 @@ mod tests {
             threshold_state.observe(current.battery_capacity_percent, config.low_battery_percent);
 
         emit_state_events(
-            &config,
-            &logger,
-            &notifier,
-            &target,
+            &StateEventContext {
+                config: &config,
+                logger: &logger,
+                notifier: &notifier,
+                notify_target: &target,
+            },
             Some(&previous),
             &mut previous_line_state,
-            low_battery,
-            LowThresholdObservation::default(),
+            LowThresholdObservations {
+                battery: low_battery,
+                ..LowThresholdObservations::default()
+            },
             &current,
         )
         .expect("state events");
@@ -1500,14 +1547,18 @@ mod tests {
             threshold_state.observe(current.battery_capacity_percent, config.low_battery_percent);
 
         emit_state_events(
-            &config,
-            &logger,
-            &notifier,
-            &target,
+            &StateEventContext {
+                config: &config,
+                logger: &logger,
+                notifier: &notifier,
+                notify_target: &target,
+            },
             Some(&previous),
             &mut previous_line_state,
-            low_battery,
-            LowThresholdObservation::default(),
+            LowThresholdObservations {
+                battery: low_battery,
+                ..LowThresholdObservations::default()
+            },
             &current,
         )
         .expect("state events");
@@ -1542,14 +1593,18 @@ mod tests {
             threshold_state.observe(current.runtime_remaining_secs, config.low_runtime_secs);
 
         emit_state_events(
-            &config,
-            &logger,
-            &notifier,
-            &target,
+            &StateEventContext {
+                config: &config,
+                logger: &logger,
+                notifier: &notifier,
+                notify_target: &target,
+            },
             Some(&previous),
             &mut previous_line_state,
-            LowThresholdObservation::default(),
-            low_runtime,
+            LowThresholdObservations {
+                runtime: low_runtime,
+                ..LowThresholdObservations::default()
+            },
             &current,
         )
         .expect("state events");
@@ -1586,14 +1641,18 @@ mod tests {
             threshold_state.observe(current.runtime_remaining_secs, config.low_runtime_secs);
 
         emit_state_events(
-            &config,
-            &logger,
-            &notifier,
-            &target,
+            &StateEventContext {
+                config: &config,
+                logger: &logger,
+                notifier: &notifier,
+                notify_target: &target,
+            },
             Some(&previous),
             &mut previous_line_state,
-            LowThresholdObservation::default(),
-            low_runtime,
+            LowThresholdObservations {
+                runtime: low_runtime,
+                ..LowThresholdObservations::default()
+            },
             &current,
         )
         .expect("state events");

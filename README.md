@@ -195,7 +195,9 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:6547/api/v1/ups/shutdown
 ```
 
 Event state endpoints update the web notification/event views. Event deletion
-also rewrites the configured event log when `[events] event_log` is set:
+also rewrites the configured event log when `[events] event_log` is set. These
+operations require `[web] allow_writes = true`. Read state is persisted beside
+the event log in an `events.log.state.json` sidecar file:
 
 ```bash
 EVENT_ID="..."
@@ -229,6 +231,11 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
 curl -X DELETE -H "Authorization: Bearer $TOKEN" \
   http://127.0.0.1:6547/api/v1/ups/runtime-calibrations/current
 ```
+
+`/api/v1/health` reports `starting`, `healthy`, `degraded`, or `stale`. It also
+includes the current line state, snapshot age, and the last successful UPS
+sample timestamp so service availability can be distinguished from UPS
+communication health.
 
 UPS output shutdown is separately disabled unless `[web] allow_power_off = true`:
 

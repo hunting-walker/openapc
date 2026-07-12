@@ -17,6 +17,13 @@ The Vite dev server proxies `/api` requests to `http://127.0.0.1:6547`.
 pnpm run build
 ```
 
+Run frontend tests and type checking:
+
+```bash
+pnpm run test
+pnpm run typecheck
+```
+
 The production output is written to `dist/`.
 
 ## nginx Deployment

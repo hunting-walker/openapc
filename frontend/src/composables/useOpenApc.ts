@@ -2,6 +2,23 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { createSharedComposable } from '@vueuse/core'
 
 import { ApiError, OpenApcApi } from '../api'
+import {
+  errorMessage,
+  eventBorderClass,
+  eventIcon,
+  eventKindLabel,
+  eventKindMatchesFilter,
+  formatDuration,
+  formatEnergyKwh,
+  formatPercent,
+  formatTime,
+  formatVoltage,
+  lineStateFromRawStatus,
+  lineStateLabel,
+  lineStateTone,
+  normalizeLineState
+} from '../utils/openapc'
+import type { EventKindFilter } from '../utils/openapc'
 import type {
   ConfigResponse,
   EventActionResponse,
@@ -28,7 +45,6 @@ export type SettingFilter = 'all' | 'available' | 'writable' | 'command' | 'unav
 export type SettingSort = 'name' | 'domain' | 'access' | 'value'
 export type EventFilter = 'all' | 'attention' | 'error' | 'warning' | 'success' | 'neutral'
 export type EventWindow = 'all' | '1h' | '6h' | '24h' | '7d'
-export type EventKindFilter = 'all' | 'power' | 'battery' | 'runtime' | 'load' | 'shutdown' | 'communication' | 'info'
 export type UiColor = 'primary' | 'secondary' | 'success' | 'info' | 'warning' | 'error' | 'neutral'
 
 export type EventReadFilter = 'all' | 'unread' | 'read'
@@ -253,8 +269,8 @@ const _useOpenApc = () => {
   const canPowerOff = computed(() => config.value?.web.allow_power_off ?? false)
   const unreadEventCount = computed(() => events.value.filter(event => !event.read).length)
   const refreshIntervalMs = computed(() => Math.max(5000, (config.value?.agent.poll_interval_secs ?? 5) * 1000))
-  let refreshTimer: ReturnType<typeof window.setInterval> | null = null
-  let clockTimer: ReturnType<typeof window.setInterval> | null = null
+  let refreshTimer: number | null = null
+  let clockTimer: number | null = null
   let lastBrowserResumeRefreshAt = 0
 
   const metricCards = computed(() => [{
@@ -313,7 +329,7 @@ const _useOpenApc = () => {
     if (!currentSnapshot) {
       return {
         label: 'No snapshot',
-        detail: health.value?.status === 'ok'
+        detail: health.value != null
           ? 'Agent is reachable; waiting for the next UPS sample.'
           : 'Connect to an OpenAPC agent to load live UPS telemetry.',
         icon: 'i-lucide-radar',
@@ -376,7 +392,15 @@ const _useOpenApc = () => {
     }
   })
 
-  const healthTone = computed<UiColor>(() => health.value?.status === 'ok' ? 'success' : 'warning')
+  const healthTone = computed<UiColor>(() => {
+    if (health.value?.status === 'healthy') {
+      return 'success'
+    }
+    if (health.value?.status === 'degraded') {
+      return 'error'
+    }
+    return 'warning'
+  })
 
   const shutdownStatus = computed(() => snapshotResponse.value?.shutdown_status ?? null)
   const runtimeCalibrationStatus = computed(() => snapshotResponse.value?.runtime_calibration_status ?? null)
@@ -408,6 +432,16 @@ const _useOpenApc = () => {
         detail: error.value,
         icon: 'i-lucide-wifi-off',
         tone: 'error'
+      })
+    }
+
+    if (health.value?.status === 'stale') {
+      banners.push({
+        key: 'telemetry-stale',
+        title: 'UPS telemetry is stale',
+        detail: `No new agent snapshot has arrived for ${formatDuration(health.value.snapshot_age_secs)}.`,
+        icon: 'i-lucide-clock-alert',
+        tone: 'warning'
       })
     }
 
@@ -1145,6 +1179,9 @@ const _useOpenApc = () => {
   }
 
   async function scheduleOutputShutdown() {
+    if (!canPowerOff.value || !confirmPowerOff.value) {
+      return
+    }
     actionResult.value = ''
     error.value = ''
     loading.value = true
@@ -1184,6 +1221,9 @@ const _useOpenApc = () => {
   }
 
   async function markEventRead(event: EventResponse, read = true) {
+    if (!canWrite.value) {
+      return
+    }
     eventsError.value = ''
     try {
       await client.value.put<EventActionResponse>(
@@ -1197,6 +1237,9 @@ const _useOpenApc = () => {
   }
 
   async function markAllEventsRead() {
+    if (!canWrite.value) {
+      return
+    }
     eventsError.value = ''
     try {
       await client.value.post<EventActionResponse>('/api/v1/events/read')
@@ -1207,6 +1250,9 @@ const _useOpenApc = () => {
   }
 
   async function deleteEvent(event: EventResponse) {
+    if (!canWrite.value) {
+      return
+    }
     eventsError.value = ''
     try {
       await client.value.delete<EventActionResponse>(`/api/v1/events/${encodeURIComponent(eventId(event))}`)
@@ -1217,6 +1263,9 @@ const _useOpenApc = () => {
   }
 
   async function deleteAllEvents() {
+    if (!canWrite.value) {
+      return
+    }
     eventsError.value = ''
     try {
       await client.value.delete<EventActionResponse>('/api/v1/events')
@@ -1333,10 +1382,6 @@ const _useOpenApc = () => {
 }
 
 export const useOpenApc = createSharedComposable(_useOpenApc)
-
-function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err)
-}
 
 function domainMeta(domain: string): SettingDomainMeta {
   if (domain === 'all') {
@@ -1483,166 +1528,4 @@ function humanizeSettingName(value: string): string {
     .replace(/-/g, ' ')
     .toLowerCase()
     .replace(/\b\w/g, match => match.toUpperCase())
-}
-
-function normalizeLineState(value: string | undefined): LineState {
-  switch (value?.trim().toLowerCase().replace('-', '_')) {
-    case 'online':
-    case 'line':
-    case 'utility':
-      return 'online'
-    case 'on_battery':
-    case 'battery':
-    case 'battery_power':
-      return 'on_battery'
-    default:
-      return 'unknown'
-  }
-}
-
-function lineStateFromRawStatus(value: string | null | undefined): LineState {
-  const status = value?.toLowerCase() ?? ''
-  if (/\bdischarging=1\b/.test(status) || /\bac_present=0\b/.test(status)) {
-    return 'on_battery'
-  }
-  if (/\bac_present=1\b/.test(status) || /\bdischarging=0\b/.test(status)) {
-    return 'online'
-  }
-  return 'unknown'
-}
-
-function lineStateLabel(value: UpsSnapshot['line_state'] | undefined): string {
-  switch (normalizeLineState(value)) {
-    case 'online':
-      return 'Online'
-    case 'on_battery':
-      return 'On battery'
-    case 'unknown':
-      return 'Unknown'
-    default:
-      return '-'
-  }
-}
-
-function lineStateTone(value: UpsSnapshot['line_state'] | undefined): UiColor {
-  const state = normalizeLineState(value)
-  if (state === 'online') {
-    return 'success'
-  }
-  if (state === 'on_battery') {
-    return 'warning'
-  }
-  return 'error'
-}
-
-function eventKindLabel(value: string): string {
-  return value
-    .split('_')
-    .map(part => part.charAt(0).toUpperCase() + part.slice(1))
-    .join(' ')
-}
-
-function eventIcon(event: EventResponse): string {
-  switch (event.kind) {
-    case 'online':
-      return 'i-lucide-plug'
-    case 'on_battery':
-      return 'i-lucide-battery-warning'
-    case 'low_battery':
-      return 'i-lucide-battery-low'
-    case 'runtime_low':
-      return 'i-lucide-clock-alert'
-    case 'output_load_high':
-      return 'i-lucide-gauge'
-    case 'communication_lost':
-      return 'i-lucide-wifi-off'
-    case 'shutdown_scheduled':
-      return 'i-lucide-calendar-clock'
-    case 'shutdown_started':
-      return 'i-lucide-power'
-    case 'runtime_calibration_started':
-      return 'i-lucide-battery-charging'
-    case 'runtime_calibration_finished':
-      return 'i-lucide-circle-check'
-    case 'runtime_calibration_aborted':
-      return 'i-lucide-ban'
-    case 'runtime_calibration_failed':
-      return 'i-lucide-circle-alert'
-    default:
-      return 'i-lucide-info'
-  }
-}
-
-function eventKindMatchesFilter(event: EventResponse, filter: EventKindFilter): boolean {
-  switch (filter) {
-    case 'power':
-      return event.kind === 'online' || event.kind === 'on_battery'
-    case 'battery':
-      return event.kind === 'low_battery'
-    case 'runtime':
-      return event.kind === 'runtime_low' || event.kind.startsWith('runtime_calibration_')
-    case 'load':
-      return event.kind === 'output_load_high'
-    case 'shutdown':
-      return event.kind === 'shutdown_scheduled' || event.kind === 'shutdown_started'
-    case 'communication':
-      return event.kind === 'communication_lost'
-    case 'info':
-      return event.kind === 'info'
-    default:
-      return true
-  }
-}
-
-function eventBorderClass(event: EventResponse): string {
-  switch (event.severity) {
-    case 'error':
-      return 'border-error bg-error/5'
-    case 'warning':
-      return 'border-warning bg-warning/5'
-    case 'success':
-      return 'border-success bg-success/5'
-    default:
-      return 'border-transparent hover:border-primary hover:bg-primary/5'
-  }
-}
-
-function formatPercent(value: number | null | undefined): string {
-  return value == null ? '-' : `${value}%`
-}
-
-function formatVoltage(value: number | null | undefined): string {
-  if (value == null || !Number.isFinite(value)) {
-    return '-'
-  }
-  const formatted = value.toLocaleString(undefined, {
-    maximumFractionDigits: value < 100 ? 1 : 0
-  })
-  return `${formatted} V`
-}
-
-function formatEnergyKwh(value: number | null | undefined): string {
-  if (value == null || !Number.isFinite(value)) {
-    return '-'
-  }
-  return `${value.toLocaleString(undefined, {
-    minimumFractionDigits: value < 10 ? 2 : 1,
-    maximumFractionDigits: value < 10 ? 2 : 1
-  })} kWh`
-}
-
-function formatDuration(value: number | null | undefined): string {
-  if (value == null) {
-    return '-'
-  }
-  const hours = Math.floor(value / 3600)
-  const minutes = Math.floor((value % 3600) / 60)
-  if (hours > 0) {
-    return `${hours}h ${minutes}m`
-  }
-  return `${minutes}m ${value % 60}s`
-}
-
-function formatTime(value: number | null | undefined): string {
-  return value == null ? '-' : new Date(value * 1000).toLocaleString()
 }

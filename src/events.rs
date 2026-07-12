@@ -1,13 +1,15 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_EVENT_HISTORY: usize = 500;
+const EVENT_LOG_REWRITE_INTERVAL: u64 = 100;
+const MAX_EVENT_LOG_LOAD_BYTES: u64 = 1024 * 1024;
 static NEXT_EVENT_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,6 +138,21 @@ impl Event {
     fn log_line(&self) -> String {
         format!("{} [{}] {}\n", self.timestamp_secs, self.kind, self.message)
     }
+
+    fn read_marker(&self) -> ReadEventMarker {
+        ReadEventMarker {
+            timestamp_secs: self.timestamp_secs,
+            kind: self.kind.to_string(),
+            message: self.message.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
+struct ReadEventMarker {
+    timestamp_secs: u64,
+    kind: String,
+    message: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -143,6 +160,7 @@ pub struct EventHistory {
     events: Arc<RwLock<Vec<Event>>>,
     read_event_ids: Arc<RwLock<HashSet<String>>>,
     file_lock: Arc<Mutex<()>>,
+    appends_since_rewrite: Arc<AtomicU64>,
 }
 
 impl EventHistory {
@@ -203,21 +221,36 @@ impl EventHistory {
     }
 
     pub fn set_read(&self, id: &str, read: bool) -> bool {
+        let Ok(_guard) = self.file_lock.lock() else {
+            return self.set_read_inner(id, read);
+        };
+        self.set_read_inner(id, read)
+    }
+
+    fn set_read_inner(&self, id: &str, read: bool) -> bool {
         if !self.contains_id(id) {
             return false;
         }
 
-        if let Ok(mut guard) = self.read_event_ids.write() {
-            if read {
-                guard.insert(id.to_string());
-            } else {
-                guard.remove(id);
-            }
+        let Ok(mut guard) = self.read_event_ids.write() else {
+            return false;
+        };
+        if read {
+            guard.insert(id.to_string());
+        } else {
+            guard.remove(id);
         }
         true
     }
 
     pub fn mark_all_read(&self) -> usize {
+        let Ok(_guard) = self.file_lock.lock() else {
+            return self.mark_all_read_inner();
+        };
+        self.mark_all_read_inner()
+    }
+
+    fn mark_all_read_inner(&self) -> usize {
         let ids = self
             .events
             .read()
@@ -229,6 +262,27 @@ impl EventHistory {
             }
         }
         ids.len()
+    }
+
+    pub fn set_read_and_write_to_file(
+        &self,
+        id: &str,
+        read: bool,
+        event_log_path: &Path,
+    ) -> io::Result<bool> {
+        let _guard = self.lock_file()?;
+        let updated = self.set_read_inner(id, read);
+        if updated {
+            self.write_read_state_locked(event_log_path)?;
+        }
+        Ok(updated)
+    }
+
+    pub fn mark_all_read_and_write_to_file(&self, event_log_path: &Path) -> io::Result<usize> {
+        let _guard = self.lock_file()?;
+        let count = self.mark_all_read_inner();
+        self.write_read_state_locked(event_log_path)?;
+        Ok(count)
     }
 
     pub fn delete(&self, id: &str) -> bool {
@@ -288,7 +342,8 @@ impl EventHistory {
 
     pub fn write_to_file(&self, path: &Path) -> io::Result<()> {
         let _guard = self.lock_file()?;
-        self.write_to_file_locked(path)
+        self.write_to_file_locked(path)?;
+        self.write_read_state_locked(path)
     }
 
     pub fn delete_and_write_to_file(&self, id: &str, path: &Path) -> io::Result<bool> {
@@ -296,6 +351,7 @@ impl EventHistory {
         let deleted = self.delete_inner(id);
         if deleted {
             self.write_to_file_locked(path)?;
+            self.write_read_state_locked(path)?;
         }
         Ok(deleted)
     }
@@ -304,6 +360,7 @@ impl EventHistory {
         let _guard = self.lock_file()?;
         let count = self.clear_inner();
         self.write_to_file_locked(path)?;
+        self.write_read_state_locked(path)?;
         Ok(count)
     }
 
@@ -312,6 +369,15 @@ impl EventHistory {
         if self.push_inner(event.clone()) {
             if let Some(path) = path {
                 append_event_to_file(path, &event)?;
+                let appended = self.appends_since_rewrite.fetch_add(1, Ordering::Relaxed) + 1;
+                let oversized = fs::metadata(path)
+                    .map(|metadata| metadata.len() > MAX_EVENT_LOG_LOAD_BYTES)
+                    .unwrap_or(false);
+                if appended >= EVENT_LOG_REWRITE_INTERVAL || oversized {
+                    self.write_to_file_locked(path)?;
+                    self.write_read_state_locked(path)?;
+                    self.appends_since_rewrite.store(0, Ordering::Relaxed);
+                }
             }
         }
         Ok(())
@@ -319,16 +385,15 @@ impl EventHistory {
 
     fn write_to_file_locked(&self, path: &Path) -> io::Result<()> {
         let events = self.recent(MAX_EVENT_HISTORY);
-        let temp_path = rewrite_temp_path(path);
-        let mut file = File::create(&temp_path)?;
+        let mut contents = Vec::new();
         for event in events {
-            file.write_all(event.log_line().as_bytes())?;
+            contents.extend_from_slice(event.log_line().as_bytes());
         }
-        file.flush()?;
-        file.sync_all()?;
-        fs::rename(&temp_path, path).inspect_err(|_| {
-            let _ = fs::remove_file(&temp_path);
-        })
+        let permissions = fs::metadata(path)
+            .ok()
+            .map(|metadata| metadata.permissions());
+        crate::persistence::atomic_write(path, &contents, permissions)
+            .map_err(|err| io::Error::other(err.to_string()))
     }
 
     fn lock_file(&self) -> io::Result<std::sync::MutexGuard<'_, ()>> {
@@ -338,20 +403,86 @@ impl EventHistory {
     }
 
     pub fn load_from_file(&self, path: &Path) -> io::Result<usize> {
-        let file = match File::open(path) {
+        let _guard = self.lock_file()?;
+        let mut file = match File::open(path) {
             Ok(file) => file,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
             Err(err) => return Err(err),
         };
 
+        let file_len = file.metadata()?.len();
+        let start = file_len.saturating_sub(MAX_EVENT_LOG_LOAD_BYTES);
+        file.seek(SeekFrom::Start(start))?;
+        let mut reader = BufReader::new(file);
+        if start > 0 {
+            let mut partial_line = String::new();
+            reader.read_line(&mut partial_line)?;
+        }
+
+        self.clear_inner();
         let mut loaded = 0;
-        for line in BufReader::new(file).lines() {
+        for line in reader.lines() {
             if let Some(event) = Event::parse_log_line(&line?) {
-                self.push(event);
-                loaded += 1;
+                if self.push_inner(event) {
+                    loaded += 1;
+                }
             }
         }
-        Ok(loaded)
+        self.write_to_file_locked(path)?;
+        self.appends_since_rewrite.store(0, Ordering::Relaxed);
+        Ok(loaded.min(MAX_EVENT_HISTORY))
+    }
+
+    pub fn load_read_state_from_file(&self, event_log_path: &Path) -> io::Result<usize> {
+        let _guard = self.lock_file()?;
+        let state_path = event_read_state_path(event_log_path);
+        let contents = match fs::read(&state_path) {
+            Ok(contents) => contents,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(err) => return Err(err),
+        };
+        let markers = serde_json::from_slice::<HashSet<ReadEventMarker>>(&contents)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        let read_ids = self
+            .events
+            .read()
+            .map_err(|_| io::Error::other("event history lock is poisoned"))?
+            .iter()
+            .filter(|event| markers.contains(&event.read_marker()))
+            .map(Event::id)
+            .collect::<HashSet<_>>();
+        let count = read_ids.len();
+        *self
+            .read_event_ids
+            .write()
+            .map_err(|_| io::Error::other("event read state lock is poisoned"))? = read_ids;
+        self.write_read_state_locked(event_log_path)?;
+        Ok(count)
+    }
+
+    fn write_read_state_locked(&self, event_log_path: &Path) -> io::Result<()> {
+        let read_ids = self
+            .read_event_ids
+            .read()
+            .map_err(|_| io::Error::other("event read state lock is poisoned"))?;
+        let markers = self
+            .events
+            .read()
+            .map_err(|_| io::Error::other("event history lock is poisoned"))?
+            .iter()
+            .filter(|event| read_ids.contains(&event.id()))
+            .map(Event::read_marker)
+            .collect::<Vec<_>>();
+        let mut contents =
+            serde_json::to_vec_pretty(&markers).map_err(|err| io::Error::other(err.to_string()))?;
+        contents.push(b'\n');
+        let state_path = event_read_state_path(event_log_path);
+        let permissions = fs::metadata(&state_path)
+            .or_else(|_| fs::metadata(event_log_path))
+            .ok()
+            .map(|metadata| metadata.permissions());
+        crate::persistence::atomic_write(&state_path, &contents, permissions)
+            .map_err(|err| io::Error::other(err.to_string()))
     }
 }
 
@@ -372,12 +503,12 @@ fn append_event_to_file(path: &Path, event: &Event) -> io::Result<()> {
     file.write_all(event.log_line().as_bytes())
 }
 
-fn rewrite_temp_path(path: &Path) -> PathBuf {
+pub(crate) fn event_read_state_path(path: &Path) -> PathBuf {
     let file_name = path
         .file_name()
         .and_then(|value| value.to_str())
         .unwrap_or("events.log");
-    path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()))
+    path.with_file_name(format!("{file_name}.state.json"))
 }
 
 #[derive(Debug, Clone)]
@@ -511,8 +642,7 @@ mod tests {
 
     #[test]
     fn event_history_rewrites_log_file_after_delete() {
-        let path =
-            std::env::temp_dir().join(format!("openapc-events-test-{}.log", std::process::id()));
+        let path = temp_event_path("rewrite");
         let _ = std::fs::remove_file(&path);
 
         let history = EventHistory::default();
@@ -526,10 +656,105 @@ mod tests {
         let contents = std::fs::read_to_string(&path).unwrap();
         assert!(contents.contains("[info] first"));
         assert!(!contents.contains("[on_battery] second"));
-        let _ = std::fs::remove_file(path);
+        remove_event_files(&path);
+    }
+
+    #[test]
+    fn loading_event_history_compacts_log_to_retained_limit() {
+        let path = temp_event_path("compact");
+        let contents = (0..700)
+            .map(|index| format!("{} [info] event-{index}\n", index + 1))
+            .collect::<String>();
+        std::fs::write(&path, contents).expect("write oversized event log");
+        let history = EventHistory::default();
+
+        assert_eq!(history.load_from_file(&path).expect("load event log"), 500);
+        let events = history.recent(500);
+        assert_eq!(events.len(), 500);
+        assert_eq!(
+            events.first().map(|event| event.message.as_str()),
+            Some("event-200")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path)
+                .expect("read compacted log")
+                .lines()
+                .count(),
+            500
+        );
+        remove_event_files(&path);
+    }
+
+    #[test]
+    fn loading_event_history_skips_corrupt_lines() {
+        let path = temp_event_path("corrupt");
+        std::fs::write(
+            &path,
+            "not an event\n1 [info] valid event\n2 [unknown] invalid kind\n",
+        )
+        .expect("write event log with corrupt lines");
+        let history = EventHistory::default();
+
+        assert_eq!(history.load_from_file(&path).expect("load event log"), 1);
+        let events = history.recent(10);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].message, "valid event");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read repaired event log"),
+            "1 [info] valid event\n"
+        );
+        remove_event_files(&path);
+    }
+
+    #[test]
+    fn event_read_state_survives_history_reload() {
+        let path = temp_event_path("read-state");
+        let history = EventHistory::default();
+        let first = test_event(1, EventKind::Info, "first");
+        let second = test_event(2, EventKind::OnBattery, "second");
+        history.push(first.clone());
+        history.push(second);
+        history.write_to_file(&path).expect("write event history");
+        assert!(history
+            .set_read_and_write_to_file(&first.id(), true, &path)
+            .expect("persist read state"));
+
+        let restored = EventHistory::default();
+        restored
+            .load_from_file(&path)
+            .expect("reload event history");
+        assert_eq!(
+            restored
+                .load_read_state_from_file(&path)
+                .expect("reload read state"),
+            1
+        );
+        let restored_first = restored
+            .recent(10)
+            .into_iter()
+            .find(|event| event.message == "first")
+            .expect("restored first event");
+        assert!(restored.is_read(&restored_first));
+        remove_event_files(&path);
     }
 
     fn test_event(timestamp_secs: u64, kind: EventKind, message: &str) -> Event {
         Event::with_timestamp(timestamp_secs, kind, message)
+    }
+
+    fn temp_event_path(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "openapc-events-{name}-{}-{nanos}.log",
+            std::process::id()
+        ))
+    }
+
+    fn remove_event_files(path: &Path) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(event_read_state_path(path));
     }
 }

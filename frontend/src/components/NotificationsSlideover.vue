@@ -5,6 +5,7 @@ import { useOpenApc } from '../composables/useOpenApc'
 const { isNotificationsSlideoverOpen } = useDashboard()
 const {
   notificationEvents,
+  canWrite,
   eventIcon,
   eventKindLabel,
   isEventRead,
@@ -28,7 +29,7 @@ const {
           color="neutral"
           variant="ghost"
           size="sm"
-          :disabled="notificationEvents.every(isEventRead)"
+          :disabled="!canWrite || notificationEvents.every(isEventRead)"
           @click="markAllEventsRead"
         />
       </div>
@@ -42,7 +43,7 @@ const {
         <RouterLink
           to="/events"
           class="min-w-0 flex flex-1 items-center gap-3"
-          @click="markEventRead(event)"
+          @click="canWrite && markEventRead(event)"
         >
           <UChip
             color="primary"
@@ -82,6 +83,7 @@ const {
           variant="ghost"
           square
           size="sm"
+          :disabled="!canWrite"
           @click="deleteEvent(event)"
         />
       </div>

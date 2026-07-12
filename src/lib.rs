@@ -6,6 +6,7 @@ pub mod events;
 pub mod linux;
 pub mod microlink;
 pub mod notify;
+pub mod persistence;
 pub mod powerchute;
 pub mod shutdown;
 pub mod ups;

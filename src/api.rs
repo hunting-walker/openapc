@@ -1,9 +1,9 @@
 use std::fs;
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path as FsPath, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, StatusCode};
@@ -20,6 +20,8 @@ use crate::agent::{
 use crate::config::AgentConfig;
 use crate::events::{Event, EventKind};
 use crate::{app_error, powerchute, AppResult};
+
+static CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone)]
 struct ApiState {
@@ -155,14 +157,51 @@ async fn require_bearer_token(
 
 async fn health(State(state): State<Arc<ApiState>>) -> Json<HealthResponse> {
     let latest = state.shared_state.latest_snapshot();
+    let now_secs = unix_now_secs();
+    let stale_after_secs = state.config().poll_interval_secs.saturating_mul(3).max(15);
+    let status = classify_health(latest.as_ref(), now_secs, stale_after_secs);
     Json(HealthResponse {
         service: "openapc".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         api_version: "v1".to_string(),
-        status: "ok".to_string(),
+        status: status.to_string(),
         driver: latest.as_ref().map(|snapshot| snapshot.driver_name.clone()),
-        latest_snapshot_timestamp_secs: latest.map(|snapshot| snapshot.timestamp_secs),
+        line_state: latest
+            .as_ref()
+            .map(|snapshot| snapshot.snapshot.line_state.to_string()),
+        latest_snapshot_timestamp_secs: latest.as_ref().map(|snapshot| snapshot.timestamp_secs),
+        last_successful_snapshot_timestamp_secs: state
+            .shared_state
+            .last_successful_snapshot_timestamp_secs(),
+        snapshot_age_secs: latest
+            .as_ref()
+            .map(|snapshot| now_secs.saturating_sub(snapshot.timestamp_secs)),
+        stale_after_secs,
     })
+}
+
+fn classify_health(
+    latest: Option<&crate::agent::LatestSnapshot>,
+    now_secs: u64,
+    stale_after_secs: u64,
+) -> &'static str {
+    let Some(latest) = latest else {
+        return "starting";
+    };
+    if now_secs.saturating_sub(latest.timestamp_secs) > stale_after_secs {
+        return "stale";
+    }
+    if latest.snapshot.line_state == crate::ups::LineState::Unknown {
+        return "degraded";
+    }
+    "healthy"
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
 }
 
 async fn config(State(state): State<Arc<ApiState>>) -> Json<ConfigResponse> {
@@ -203,6 +242,12 @@ async fn write_general_config_setting(
     Json(body): Json<WriteSettingRequest>,
 ) -> Result<Json<GeneralConfigWriteResponse>, ApiError> {
     require_api_writes(&state.config())?;
+    let _write_guard = CONFIG_WRITE_LOCK.lock().map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "config write lock is poisoned",
+        )
+    })?;
     let setting = find_general_config_setting(&name).ok_or_else(|| {
         ApiError::new(
             StatusCode::NOT_FOUND,
@@ -270,8 +315,21 @@ async fn update_event_read(
     Path(id): Path<String>,
     Json(body): Json<EventReadRequest>,
 ) -> Result<Json<EventActionResponse>, ApiError> {
+    require_api_writes(&state.config())?;
     let history = state.shared_state.event_history();
-    if !history.set_read(&id, body.read) {
+    let updated = if let Some(path) = &state.config().event_log {
+        history
+            .set_read_and_write_to_file(&id, body.read, path)
+            .map_err(|err| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to persist event read state: {err}"),
+                )
+            })?
+    } else {
+        history.set_read(&id, body.read)
+    };
+    if !updated {
         return Err(event_not_found(&id));
     }
 
@@ -283,20 +341,36 @@ async fn update_event_read(
     }))
 }
 
-async fn mark_all_events_read(State(state): State<Arc<ApiState>>) -> Json<EventActionResponse> {
-    let count = state.shared_state.event_history().mark_all_read();
-    Json(EventActionResponse {
+async fn mark_all_events_read(
+    State(state): State<Arc<ApiState>>,
+) -> Result<Json<EventActionResponse>, ApiError> {
+    require_api_writes(&state.config())?;
+    let history = state.shared_state.event_history();
+    let count = if let Some(path) = &state.config().event_log {
+        history
+            .mark_all_read_and_write_to_file(path)
+            .map_err(|err| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to persist event read state: {err}"),
+                )
+            })?
+    } else {
+        history.mark_all_read()
+    };
+    Ok(Json(EventActionResponse {
         id: None,
         read: Some(true),
         deleted: None,
         count: Some(count),
-    })
+    }))
 }
 
 async fn delete_event(
     State(state): State<Arc<ApiState>>,
     Path(id): Path<String>,
 ) -> Result<Json<EventActionResponse>, ApiError> {
+    require_api_writes(&state.config())?;
     let history = state.shared_state.event_history();
     if let Some(path) = &state.config().event_log {
         if !history.delete_and_write_to_file(&id, path).map_err(|err| {
@@ -322,6 +396,7 @@ async fn delete_event(
 async fn delete_all_events(
     State(state): State<Arc<ApiState>>,
 ) -> Result<Json<EventActionResponse>, ApiError> {
+    require_api_writes(&state.config())?;
     let history = state.shared_state.event_history();
     let count = if let Some(path) = &state.config().event_log {
         history.clear_and_write_to_file(path).map_err(|err| {
@@ -1405,8 +1480,30 @@ fn write_general_config_value(
     } else {
         rewrite_ini_setting(&contents, setting, &value.value)
     };
-    fs::write(path, next)?;
+    validate_config_contents(path, &next)?;
+
+    let permissions = fs::metadata(path)?.permissions();
+    let backup_path = config_backup_path(path);
+    crate::persistence::atomic_write(&backup_path, contents.as_bytes(), Some(permissions.clone()))?;
+    crate::persistence::atomic_write(path, next.as_bytes(), Some(permissions))?;
     Ok(())
+}
+
+fn validate_config_contents(path: &FsPath, contents: &str) -> AppResult<()> {
+    if path.extension().and_then(|value| value.to_str()) == Some("toml") {
+        AgentConfig::from_toml_str(contents)?;
+    } else {
+        AgentConfig::from_ini_str(contents)?;
+    }
+    Ok(())
+}
+
+fn config_backup_path(path: &FsPath) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("openapc.conf");
+    path.with_file_name(format!("{file_name}.bak"))
 }
 
 fn rewrite_toml_setting(
@@ -1532,7 +1629,11 @@ struct HealthResponse {
     api_version: String,
     status: String,
     driver: Option<String>,
+    line_state: Option<String>,
     latest_snapshot_timestamp_secs: Option<u64>,
+    last_successful_snapshot_timestamp_secs: Option<u64>,
+    snapshot_age_secs: Option<u64>,
+    stale_after_secs: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -1879,6 +1980,7 @@ fn display_path(path: Option<&PathBuf>) -> Option<String> {
 mod tests {
     use super::*;
     use crate::events::{Event, EventKind};
+    use crate::ups::{LineState, UpsSnapshot};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[tokio::test]
@@ -1888,6 +1990,7 @@ mod tests {
 
         let config = AgentConfig {
             event_log: Some(log_path.clone()),
+            web_allow_writes: true,
             ..AgentConfig::default()
         };
         let shared_state = SharedAgentState::new(config);
@@ -1950,7 +2053,108 @@ mod tests {
 
         let contents = std::fs::read_to_string(&log_path).expect("cleared event log");
         assert!(contents.is_empty());
-        let _ = std::fs::remove_file(log_path);
+        let _ = std::fs::remove_file(&log_path);
+        let _ = std::fs::remove_file(crate::events::event_read_state_path(&log_path));
+    }
+
+    #[tokio::test]
+    async fn event_mutations_require_write_permission() {
+        let shared_state = SharedAgentState::new(AgentConfig::default());
+        let event = test_event(1, EventKind::Info, "first");
+        let event_id = event.id();
+        shared_state.event_history().push(event);
+        let state = Arc::new(ApiState {
+            config_path: None,
+            shared_state,
+            token: Arc::from("test"),
+        });
+
+        let read_error = update_event_read(
+            State(state.clone()),
+            Path(event_id.clone()),
+            Json(EventReadRequest { read: true }),
+        )
+        .await
+        .expect_err("read state mutation should be forbidden");
+        assert_eq!(read_error.status, StatusCode::FORBIDDEN);
+
+        let delete_error = delete_event(State(state), Path(event_id))
+            .await
+            .expect_err("event deletion should be forbidden");
+        assert_eq!(delete_error.status, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn health_status_distinguishes_starting_degraded_and_stale() {
+        assert_eq!(classify_health(None, 100, 15), "starting");
+        let mut snapshot = UpsSnapshot {
+            line_state: LineState::Unknown,
+            ..UpsSnapshot::default()
+        };
+        let latest = crate::agent::LatestSnapshot {
+            driver_name: "mock".to_string(),
+            timestamp_secs: 90,
+            snapshot: snapshot.clone(),
+        };
+        assert_eq!(classify_health(Some(&latest), 100, 15), "degraded");
+
+        snapshot.line_state = LineState::Online;
+        let healthy = crate::agent::LatestSnapshot { snapshot, ..latest };
+        assert_eq!(classify_health(Some(&healthy), 100, 15), "healthy");
+        assert_eq!(classify_health(Some(&healthy), 106, 15), "stale");
+    }
+
+    #[tokio::test]
+    async fn health_retains_last_successful_sample_after_communication_loss() {
+        let shared_state = SharedAgentState::new(AgentConfig::default());
+        shared_state.set_snapshot(
+            "mock",
+            &UpsSnapshot {
+                line_state: LineState::Online,
+                ..UpsSnapshot::default()
+            },
+        );
+        let successful_at = shared_state
+            .last_successful_snapshot_timestamp_secs()
+            .expect("successful sample timestamp");
+        shared_state.set_communication_lost("mock", "test communication loss");
+        let state = Arc::new(ApiState {
+            config_path: None,
+            shared_state,
+            token: Arc::from("test"),
+        });
+
+        let Json(response) = health(State(state.clone())).await;
+        assert_eq!(response.status, "degraded");
+        assert_eq!(response.line_state.as_deref(), Some("unknown"));
+        assert_eq!(
+            response.last_successful_snapshot_timestamp_secs,
+            Some(successful_at)
+        );
+
+        let shared_state = state.shared_state.clone();
+        shared_state.set_snapshot(
+            "mock",
+            &UpsSnapshot {
+                line_state: LineState::Online,
+                ..UpsSnapshot::default()
+            },
+        );
+        let Json(recovered) = health(State(state)).await;
+        assert_eq!(recovered.status, "healthy");
+        assert_eq!(recovered.line_state.as_deref(), Some("online"));
+    }
+
+    #[test]
+    fn output_shutdown_requires_separate_power_off_permission() {
+        let denied = require_api_power_off(&AgentConfig::default())
+            .expect_err("power off should be disabled by default");
+        assert_eq!(denied.status, StatusCode::FORBIDDEN);
+        assert!(require_api_power_off(&AgentConfig {
+            web_allow_power_off: true,
+            ..AgentConfig::default()
+        })
+        .is_ok());
     }
 
     #[test]
@@ -2114,15 +2318,68 @@ mod tests {
         assert!(next.contains("[web]\nallow_writes = true"));
     }
 
+    #[test]
+    fn general_config_write_is_atomic_and_keeps_previous_backup() {
+        let path = temp_path("atomic-config", "toml");
+        let backup_path = config_backup_path(&path);
+        let original = "[ups]\nlow_battery_percent = 15\n";
+        std::fs::write(&path, original).expect("write original config");
+        let setting = find_general_config_setting("ups.low_battery_percent").unwrap();
+        let value = ParsedGeneralConfigValue {
+            value: "30".to_string(),
+            decoded: "30%".to_string(),
+        };
+
+        write_general_config_value(&path, setting, &value).expect("replace config");
+
+        let next = std::fs::read_to_string(&path).expect("read replaced config");
+        assert!(next.contains("low_battery_percent = 30"));
+        assert_eq!(
+            std::fs::read_to_string(&backup_path).expect("read config backup"),
+            original
+        );
+        AgentConfig::from_file(&path).expect("parse replaced config");
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(backup_path);
+    }
+
+    #[test]
+    fn invalid_config_is_not_replaced_or_backed_up() {
+        let path = temp_path("invalid-config", "toml");
+        let backup_path = config_backup_path(&path);
+        let original = "[unknown]\nvalue = 1\n";
+        std::fs::write(&path, original).expect("write invalid original config");
+        let setting = find_general_config_setting("ups.low_battery_percent").unwrap();
+        let value = ParsedGeneralConfigValue {
+            value: "30".to_string(),
+            decoded: "30%".to_string(),
+        };
+
+        assert!(write_general_config_value(&path, setting, &value).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read unchanged config"),
+            original
+        );
+        assert!(!backup_path.exists());
+        let _ = std::fs::remove_file(path);
+    }
+
     fn test_event(timestamp_secs: u64, kind: EventKind, message: &str) -> Event {
         Event::with_timestamp(timestamp_secs, kind, message)
     }
 
     fn temp_event_log_path(name: &str) -> PathBuf {
+        temp_path(name, "log")
+    }
+
+    fn temp_path(name: &str, extension: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
             .unwrap_or(0);
-        std::env::temp_dir().join(format!("openapc-{name}-{}-{nanos}.log", std::process::id()))
+        std::env::temp_dir().join(format!(
+            "openapc-{name}-{}-{nanos}.{extension}",
+            std::process::id()
+        ))
     }
 }
