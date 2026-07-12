@@ -3,11 +3,13 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use axum::extract::{Path, Query, Request, State};
-use axum::http::{header, StatusCode};
-use axum::middleware::{self, Next};
+#[cfg(test)]
+use axum::extract::Query;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -20,6 +22,20 @@ use crate::agent::{
 use crate::config::AgentConfig;
 use crate::events::{Event, EventKind};
 use crate::{app_error, powerchute, AppResult};
+
+mod auth;
+mod event_routes;
+mod health;
+
+use auth::require_bearer_token;
+use event_routes::{
+    delete_all_events, delete_event, list_events, mark_all_events_read, update_event_read,
+};
+#[cfg(test)]
+use event_routes::{EventReadRequest, EventsQuery};
+#[cfg(test)]
+use health::classify_health;
+use health::health;
 
 static CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
@@ -135,75 +151,6 @@ fn api_router(state: Arc<ApiState>) -> Router {
         .with_state(state)
 }
 
-async fn require_bearer_token(
-    State(state): State<Arc<ApiState>>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let authorized = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .map(|token| token == state.token.as_ref())
-        .unwrap_or(false);
-
-    if authorized {
-        next.run(request).await
-    } else {
-        ApiError::new(StatusCode::UNAUTHORIZED, "missing or invalid bearer token").into_response()
-    }
-}
-
-async fn health(State(state): State<Arc<ApiState>>) -> Json<HealthResponse> {
-    let latest = state.shared_state.latest_snapshot();
-    let now_secs = unix_now_secs();
-    let stale_after_secs = state.config().poll_interval_secs.saturating_mul(3).max(15);
-    let status = classify_health(latest.as_ref(), now_secs, stale_after_secs);
-    Json(HealthResponse {
-        service: "openapc".to_string(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        api_version: "v1".to_string(),
-        status: status.to_string(),
-        driver: latest.as_ref().map(|snapshot| snapshot.driver_name.clone()),
-        line_state: latest
-            .as_ref()
-            .map(|snapshot| snapshot.snapshot.line_state.to_string()),
-        latest_snapshot_timestamp_secs: latest.as_ref().map(|snapshot| snapshot.timestamp_secs),
-        last_successful_snapshot_timestamp_secs: state
-            .shared_state
-            .last_successful_snapshot_timestamp_secs(),
-        snapshot_age_secs: latest
-            .as_ref()
-            .map(|snapshot| now_secs.saturating_sub(snapshot.timestamp_secs)),
-        stale_after_secs,
-    })
-}
-
-fn classify_health(
-    latest: Option<&crate::agent::LatestSnapshot>,
-    now_secs: u64,
-    stale_after_secs: u64,
-) -> &'static str {
-    let Some(latest) = latest else {
-        return "starting";
-    };
-    if now_secs.saturating_sub(latest.timestamp_secs) > stale_after_secs {
-        return "stale";
-    }
-    if latest.snapshot.line_state == crate::ups::LineState::Unknown {
-        return "degraded";
-    }
-    "healthy"
-}
-
-fn unix_now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0)
-}
-
 async fn config(State(state): State<Arc<ApiState>>) -> Json<ConfigResponse> {
     Json(ConfigResponse::from_config(&state.config()))
 }
@@ -280,169 +227,6 @@ async fn write_general_config_setting(
         decoded: parsed.decoded,
         persisted: state.config_path.is_some(),
     }))
-}
-
-async fn list_events(
-    State(state): State<Arc<ApiState>>,
-    Query(query): Query<EventsQuery>,
-) -> Json<EventsResponse> {
-    let limit = query.limit.unwrap_or(100).clamp(1, 500);
-    let history = state.shared_state.event_history();
-    let events = history
-        .recent(500)
-        .into_iter()
-        .filter(|event| event_matches_query(event, &query))
-        .collect::<Vec<_>>();
-    let start = events.len().saturating_sub(limit);
-    Json(EventsResponse {
-        events: events[start..]
-            .iter()
-            .cloned()
-            .map(|event| EventResponse {
-                id: event.id(),
-                read: history.is_read(&event),
-                timestamp_secs: event.timestamp_secs,
-                kind: event.kind.to_string(),
-                severity: event.kind.severity().to_string(),
-                message: event.message,
-            })
-            .collect(),
-    })
-}
-
-async fn update_event_read(
-    State(state): State<Arc<ApiState>>,
-    Path(id): Path<String>,
-    Json(body): Json<EventReadRequest>,
-) -> Result<Json<EventActionResponse>, ApiError> {
-    require_api_writes(&state.config())?;
-    let history = state.shared_state.event_history();
-    let updated = if let Some(path) = &state.config().event_log {
-        history
-            .set_read_and_write_to_file(&id, body.read, path)
-            .map_err(|err| {
-                ApiError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("failed to persist event read state: {err}"),
-                )
-            })?
-    } else {
-        history.set_read(&id, body.read)
-    };
-    if !updated {
-        return Err(event_not_found(&id));
-    }
-
-    Ok(Json(EventActionResponse {
-        id: Some(id),
-        read: Some(body.read),
-        deleted: None,
-        count: None,
-    }))
-}
-
-async fn mark_all_events_read(
-    State(state): State<Arc<ApiState>>,
-) -> Result<Json<EventActionResponse>, ApiError> {
-    require_api_writes(&state.config())?;
-    let history = state.shared_state.event_history();
-    let count = if let Some(path) = &state.config().event_log {
-        history
-            .mark_all_read_and_write_to_file(path)
-            .map_err(|err| {
-                ApiError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("failed to persist event read state: {err}"),
-                )
-            })?
-    } else {
-        history.mark_all_read()
-    };
-    Ok(Json(EventActionResponse {
-        id: None,
-        read: Some(true),
-        deleted: None,
-        count: Some(count),
-    }))
-}
-
-async fn delete_event(
-    State(state): State<Arc<ApiState>>,
-    Path(id): Path<String>,
-) -> Result<Json<EventActionResponse>, ApiError> {
-    require_api_writes(&state.config())?;
-    let history = state.shared_state.event_history();
-    if let Some(path) = &state.config().event_log {
-        if !history.delete_and_write_to_file(&id, path).map_err(|err| {
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to rewrite event log {}: {err}", path.display()),
-            )
-        })? {
-            return Err(event_not_found(&id));
-        }
-    } else if !history.delete(&id) {
-        return Err(event_not_found(&id));
-    }
-
-    Ok(Json(EventActionResponse {
-        id: Some(id),
-        read: None,
-        deleted: Some(true),
-        count: None,
-    }))
-}
-
-async fn delete_all_events(
-    State(state): State<Arc<ApiState>>,
-) -> Result<Json<EventActionResponse>, ApiError> {
-    require_api_writes(&state.config())?;
-    let history = state.shared_state.event_history();
-    let count = if let Some(path) = &state.config().event_log {
-        history.clear_and_write_to_file(path).map_err(|err| {
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to rewrite event log {}: {err}", path.display()),
-            )
-        })?
-    } else {
-        history.clear()
-    };
-
-    Ok(Json(EventActionResponse {
-        id: None,
-        read: None,
-        deleted: Some(true),
-        count: Some(count),
-    }))
-}
-
-fn event_not_found(id: &str) -> ApiError {
-    ApiError::new(StatusCode::NOT_FOUND, format!("unknown event: {id}"))
-}
-
-fn event_matches_query(event: &crate::events::Event, query: &EventsQuery) -> bool {
-    if let Some(since_secs) = query.since_secs {
-        if event.timestamp_secs < since_secs {
-            return false;
-        }
-    }
-    if let Some(until_secs) = query.until_secs {
-        if event.timestamp_secs > until_secs {
-            return false;
-        }
-    }
-    if let Some(kind) = query.kind.as_deref() {
-        if event.kind.to_string() != kind {
-            return false;
-        }
-    }
-    if let Some(severity) = query.severity.as_deref() {
-        if event.kind.severity() != severity {
-            return false;
-        }
-    }
-    true
 }
 
 async fn snapshot(State(state): State<Arc<ApiState>>) -> Result<Json<SnapshotResponse>, ApiError> {
@@ -1623,63 +1407,12 @@ struct ErrorResponse {
 }
 
 #[derive(Debug, Serialize)]
-struct HealthResponse {
-    service: String,
-    version: String,
-    api_version: String,
-    status: String,
-    driver: Option<String>,
-    line_state: Option<String>,
-    latest_snapshot_timestamp_secs: Option<u64>,
-    last_successful_snapshot_timestamp_secs: Option<u64>,
-    snapshot_age_secs: Option<u64>,
-    stale_after_secs: u64,
-}
-
-#[derive(Debug, Serialize)]
 struct SnapshotResponse {
     driver: String,
     timestamp_secs: u64,
     snapshot: crate::ups::UpsSnapshot,
     shutdown_status: ShutdownStatusResponse,
     runtime_calibration_status: RuntimeCalibrationStatusResponse,
-}
-
-#[derive(Debug, Deserialize)]
-struct EventsQuery {
-    limit: Option<usize>,
-    since_secs: Option<u64>,
-    until_secs: Option<u64>,
-    kind: Option<String>,
-    severity: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-struct EventsResponse {
-    events: Vec<EventResponse>,
-}
-
-#[derive(Debug, Serialize)]
-struct EventResponse {
-    id: String,
-    read: bool,
-    timestamp_secs: u64,
-    kind: String,
-    severity: String,
-    message: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct EventReadRequest {
-    read: bool,
-}
-
-#[derive(Debug, Serialize)]
-struct EventActionResponse {
-    id: Option<String>,
-    read: Option<bool>,
-    deleted: Option<bool>,
-    count: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]

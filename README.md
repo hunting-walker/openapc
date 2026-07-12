@@ -48,6 +48,9 @@ Release build for deployment:
 cargo build --release --bins
 ```
 
+The backend and frontend source layout is documented in
+[`docs/architecture.md`](docs/architecture.md).
+
 Run tests:
 
 ```bash

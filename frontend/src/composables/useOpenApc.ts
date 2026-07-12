@@ -1,13 +1,12 @@
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { createSharedComposable } from '@vueuse/core'
 
-import { ApiError, OpenApcApi } from '../api'
+import { ApiError } from '../api'
 import {
   errorMessage,
   eventBorderClass,
   eventIcon,
   eventKindLabel,
-  eventKindMatchesFilter,
   formatDuration,
   formatEnergyKwh,
   formatPercent,
@@ -18,36 +17,29 @@ import {
   lineStateTone,
   normalizeLineState
 } from '../utils/openapc'
-import type { EventKindFilter } from '../utils/openapc'
+import { useOpenApcEvents } from './useOpenApcEvents'
+import { useOpenApcControls } from './useOpenApcControls'
+import { useOpenApcConnection } from './useOpenApcConnection'
+export type { EventFilter, EventReadFilter, EventWindow } from './useOpenApcEvents'
 import type {
   ConfigResponse,
-  EventActionResponse,
-  EnergyResetResponse,
-  EventResponse,
-  EventsResponse,
   GeneralConfigSettingResponse,
   GeneralConfigSettingsResponse,
   GeneralConfigWriteResponse,
   HealthResponse,
   HistoryResponse,
-  OutputShutdownResponse,
   SettingResponse,
   SettingsListResponse,
   SettingWriteResponse,
   ShutdownTargetResponse,
   SnapshotResponse,
-  TestCommandResponse,
   UpsSnapshot,
   LineState
 } from '../types/openapc'
 
 export type SettingFilter = 'all' | 'available' | 'writable' | 'command' | 'unavailable'
 export type SettingSort = 'name' | 'domain' | 'access' | 'value'
-export type EventFilter = 'all' | 'attention' | 'error' | 'warning' | 'success' | 'neutral'
-export type EventWindow = 'all' | '1h' | '6h' | '24h' | '7d'
 export type UiColor = 'primary' | 'secondary' | 'success' | 'info' | 'warning' | 'error' | 'neutral'
-
-export type EventReadFilter = 'all' | 'unread' | 'read'
 
 interface SettingDomainMeta {
   label: string
@@ -219,19 +211,13 @@ const highlightedSettingNames = [
 ]
 
 const _useOpenApc = () => {
-  const token = ref(sessionStorage.getItem('openapc.token') ?? '')
-  const tokenDraft = ref(token.value)
-  const apiBase = ref(sessionStorage.getItem('openapc.apiBase') ?? '')
-  const apiBaseDraft = ref(apiBase.value)
   const loading = ref(false)
   const error = ref('')
-  const eventsError = ref('')
   const settingsError = ref('')
   const targetError = ref('')
   const actionResult = ref('')
   const lastRefreshAt = ref<number | null>(null)
   const nowMs = ref(Date.now())
-  const autoRefresh = ref(sessionStorage.getItem('openapc.autoRefresh') !== 'false')
 
   const health = ref<HealthResponse | null>(null)
   const snapshotResponse = ref<SnapshotResponse | null>(null)
@@ -243,23 +229,30 @@ const _useOpenApc = () => {
   const selectedSetting = ref<SettingResponse | null>(null)
   const shutdownTarget = ref<ShutdownTargetResponse | null>(null)
   const history = ref<HistoryResponse | null>(null)
-  const events = ref<EventResponse[]>([])
 
   const settingsQuery = ref('')
   const settingsFilter = ref<SettingFilter>('all')
   const selectedSettingDomain = ref('all')
   const settingsSort = ref<SettingSort>('domain')
   const settingsSortDesc = ref(false)
-  const eventFilter = ref<EventFilter>('all')
-  const eventWindow = ref<EventWindow>('24h')
-  const eventKindFilter = ref<EventKindFilter>('all')
-  const eventReadFilter = ref<EventReadFilter>('all')
-  const eventQuery = ref('')
-  const shutdownSeconds = ref(120)
-  const confirmPowerOff = ref(false)
 
-  const connected = computed(() => token.value.trim().length > 0)
-  const client = computed(() => new OpenApcApi(token.value, apiBase.value))
+  const {
+    tokenDraft,
+    apiBase,
+    apiBaseDraft,
+    autoRefresh,
+    connected,
+    client,
+    connect,
+    disconnect
+  } = useOpenApcConnection({
+    loading,
+    pollIntervalSecs: computed(() => config.value?.agent.poll_interval_secs ?? 5),
+    refreshAll: () => refreshAll(),
+    refreshLiveData: () => refreshLiveData(),
+    clearData: () => clearConnectionData(),
+    setError: message => error.value = message
+  })
   const snapshot = computed<UpsSnapshot | null>(() => snapshotResponse.value?.snapshot ?? null)
   const snapshotLineState = computed<LineState>(() => {
     const explicit = normalizeLineState(snapshot.value?.line_state)
@@ -267,11 +260,44 @@ const _useOpenApc = () => {
   })
   const canWrite = computed(() => config.value?.web.allow_writes ?? false)
   const canPowerOff = computed(() => config.value?.web.allow_power_off ?? false)
-  const unreadEventCount = computed(() => events.value.filter(event => !event.read).length)
-  const refreshIntervalMs = computed(() => Math.max(5000, (config.value?.agent.poll_interval_secs ?? 5) * 1000))
-  let refreshTimer: number | null = null
+  const {
+    events,
+    eventsError,
+    eventFilter,
+    eventWindow,
+    eventKindFilter,
+    eventReadFilter,
+    eventQuery,
+    unreadEventCount,
+    eventWindowLabel,
+    eventStats,
+    displayedEvents,
+    notificationEvents,
+    refreshEvents,
+    eventId,
+    isEventRead,
+    markEventRead,
+    markAllEventsRead,
+    deleteEvent,
+    deleteAllEvents
+  } = useOpenApcEvents(client, canWrite)
+  const {
+    shutdownSeconds,
+    confirmPowerOff,
+    runTestCommand,
+    scheduleOutputShutdown,
+    resetEnergyCounter
+  } = useOpenApcControls({
+    client,
+    canWrite,
+    canPowerOff,
+    loading,
+    error,
+    actionResult,
+    refreshAll: () => refreshAll(),
+    refreshShutdownTarget: () => refreshShutdownTarget()
+  })
   let clockTimer: number | null = null
-  let lastBrowserResumeRefreshAt = 0
 
   const metricCards = computed(() => [{
     label: 'Unread',
@@ -705,126 +731,16 @@ const _useOpenApc = () => {
     }).sort((left, right) => compareSettings(left, right, settingsSort.value, settingsSortDesc.value))
   })
 
-  const filteredEvents = computed(() => {
-    const query = eventQuery.value.trim().toLowerCase()
-    return windowedEvents.value.filter((event) => {
-      const matchesSeverity = eventFilter.value === 'all'
-        || (eventFilter.value === 'attention' && (event.severity === 'error' || event.severity === 'warning'))
-        || event.severity === eventFilter.value
-      const matchesKind = eventKindMatchesFilter(event, eventKindFilter.value)
-      const matchesRead = eventReadFilter.value === 'all'
-        || (eventReadFilter.value === 'read' && event.read)
-        || (eventReadFilter.value === 'unread' && !event.read)
-      const matchesQuery = !query
-        || event.kind.toLowerCase().includes(query)
-        || event.message.toLowerCase().includes(query)
-      return matchesSeverity && matchesKind && matchesRead && matchesQuery
-    })
-  })
-
-  const eventSinceSecs = computed(() => {
-    const now = Math.floor(Date.now() / 1000)
-    switch (eventWindow.value) {
-      case '1h':
-        return now - 3600
-      case '6h':
-        return now - 6 * 3600
-      case '24h':
-        return now - 24 * 3600
-      case '7d':
-        return now - 7 * 24 * 3600
-      default:
-        return null
-    }
-  })
-
-  const eventWindowLabel = computed(() => {
-    switch (eventWindow.value) {
-      case '1h':
-        return 'Last hour'
-      case '6h':
-        return 'Last 6 hours'
-      case '24h':
-        return 'Last 24 hours'
-      case '7d':
-        return 'Last 7 days'
-      default:
-        return 'All retained'
-    }
-  })
-
-  const windowedEvents = computed(() => {
-    if (eventSinceSecs.value == null) {
-      return events.value
-    }
-    return events.value.filter(event => event.timestamp_secs >= eventSinceSecs.value!)
-  })
-
-  const eventStats = computed(() => {
-    const total = windowedEvents.value.length
-    const unread = windowedEvents.value.filter(event => !event.read).length
-    const errors = windowedEvents.value.filter(event => event.severity === 'error').length
-    const warnings = windowedEvents.value.filter(event => event.severity === 'warning').length
-    const last = windowedEvents.value.length > 0 ? windowedEvents.value[windowedEvents.value.length - 1] : null
-    return {
-      total,
-      unread,
-      attention: errors + warnings,
-      errors,
-      last: last ? formatTime(last.timestamp_secs) : '-'
-    }
-  })
-
-  const displayedEvents = computed(() => [...filteredEvents.value].reverse())
-  const notificationEvents = computed(() => {
-    return [...events.value]
-      .reverse()
-      .slice(0, 20)
-  })
 
   onMounted(() => {
     startStatusClock()
-    if (connected.value) {
-      void refreshAll()
-    }
-    startAutoRefresh()
-    window.addEventListener('focus', refreshAfterBrowserResume)
-    window.addEventListener('pageshow', refreshAfterBrowserResume)
-    document.addEventListener('visibilitychange', refreshAfterBrowserResume)
   })
 
   onBeforeUnmount(() => {
-    window.removeEventListener('focus', refreshAfterBrowserResume)
-    window.removeEventListener('pageshow', refreshAfterBrowserResume)
-    document.removeEventListener('visibilitychange', refreshAfterBrowserResume)
     stopStatusClock()
-    stopAutoRefresh()
   })
 
-  watch([connected, autoRefresh, refreshIntervalMs], () => {
-    sessionStorage.setItem('openapc.autoRefresh', autoRefresh.value ? 'true' : 'false')
-    startAutoRefresh()
-  })
-
-  async function connect() {
-    const nextToken = tokenDraft.value.trim()
-    const nextBase = apiBaseDraft.value.trim().replace(/\/$/, '')
-    if (!nextToken) {
-      error.value = 'Bearer token is required'
-      return
-    }
-
-    token.value = nextToken
-    apiBase.value = nextBase
-    sessionStorage.setItem('openapc.token', nextToken)
-    sessionStorage.setItem('openapc.apiBase', nextBase)
-    await refreshAll()
-  }
-
-  function disconnect() {
-    token.value = ''
-    tokenDraft.value = ''
-    sessionStorage.removeItem('openapc.token')
+  function clearConnectionData() {
     health.value = null
     snapshotResponse.value = null
     history.value = null
@@ -835,7 +751,6 @@ const _useOpenApc = () => {
     selectedSetting.value = null
     shutdownTarget.value = null
     lastRefreshAt.value = null
-    stopAutoRefresh()
   }
 
   async function refreshLiveData() {
@@ -908,45 +823,6 @@ const _useOpenApc = () => {
     }
   }
 
-  function startAutoRefresh() {
-    stopAutoRefresh()
-    if (!connected.value || !autoRefresh.value) {
-      return
-    }
-
-    refreshTimer = window.setInterval(() => {
-      if (!loading.value) {
-        void refreshLiveData()
-      }
-    }, refreshIntervalMs.value)
-  }
-
-  function stopAutoRefresh() {
-    if (refreshTimer == null) {
-      return
-    }
-
-    window.clearInterval(refreshTimer)
-    refreshTimer = null
-  }
-
-  function refreshAfterBrowserResume() {
-    if (document.visibilityState === 'hidden') {
-      return
-    }
-    if (!connected.value || !autoRefresh.value || loading.value) {
-      return
-    }
-
-    const now = Date.now()
-    if (now - lastBrowserResumeRefreshAt < 1000) {
-      return
-    }
-
-    lastBrowserResumeRefreshAt = now
-    void refreshLiveData()
-  }
-
   function startStatusClock() {
     stopStatusClock()
     nowMs.value = Date.now()
@@ -1002,17 +878,6 @@ const _useOpenApc = () => {
     }
   }
 
-  async function refreshEvents() {
-    eventsError.value = ''
-    try {
-      const params = new URLSearchParams({ limit: '500' })
-      const response = await client.value.get<EventsResponse>(`/api/v1/events?${params}`)
-      events.value = response.events
-    } catch (err) {
-      eventsError.value = errorMessage(err)
-      events.value = []
-    }
-  }
 
   function selectSetting(setting: SettingResponse) {
     selectedSetting.value = setting
@@ -1161,119 +1026,6 @@ const _useOpenApc = () => {
     loading.value = false
   }
 
-  async function runTestCommand(kind: 'self-test' | 'runtime-calibration' | 'abort-runtime-calibration') {
-    actionResult.value = ''
-    error.value = ''
-    loading.value = true
-    try {
-      const response = kind === 'self-test'
-        ? await client.value.post<TestCommandResponse>('/api/v1/ups/self-tests')
-        : kind === 'runtime-calibration'
-          ? await client.value.post<TestCommandResponse>('/api/v1/ups/runtime-calibrations')
-          : await client.value.delete<TestCommandResponse>('/api/v1/ups/runtime-calibrations/current')
-      actionResult.value = `${response.command}: ${response.status}`
-    } catch (err) {
-      error.value = errorMessage(err)
-    }
-    loading.value = false
-  }
-
-  async function scheduleOutputShutdown() {
-    if (!canPowerOff.value || !confirmPowerOff.value) {
-      return
-    }
-    actionResult.value = ''
-    error.value = ''
-    loading.value = true
-    try {
-      const response = await client.value.post<OutputShutdownResponse>('/api/v1/ups/output-shutdowns', {
-        seconds: Number(shutdownSeconds.value)
-      })
-      actionResult.value = `UPS output shutdown scheduled at ${response.delay_secs}s`
-      confirmPowerOff.value = false
-      await refreshShutdownTarget()
-    } catch (err) {
-      error.value = errorMessage(err)
-    }
-    loading.value = false
-  }
-
-  async function resetEnergyCounter() {
-    actionResult.value = ''
-    error.value = ''
-    loading.value = true
-    try {
-      await client.value.post<EnergyResetResponse>('/api/v1/ups/energy-resets')
-      actionResult.value = 'Energy counter reset'
-      await refreshAll()
-    } catch (err) {
-      error.value = errorMessage(err)
-    }
-    loading.value = false
-  }
-
-  function eventId(event: EventResponse): string {
-    return event.id
-  }
-
-  function isEventRead(event: EventResponse): boolean {
-    return event.read
-  }
-
-  async function markEventRead(event: EventResponse, read = true) {
-    if (!canWrite.value) {
-      return
-    }
-    eventsError.value = ''
-    try {
-      await client.value.put<EventActionResponse>(
-        `/api/v1/events/${encodeURIComponent(eventId(event))}`,
-        { read }
-      )
-      events.value = events.value.map(item => item.id === event.id ? { ...item, read } : item)
-    } catch (err) {
-      eventsError.value = errorMessage(err)
-    }
-  }
-
-  async function markAllEventsRead() {
-    if (!canWrite.value) {
-      return
-    }
-    eventsError.value = ''
-    try {
-      await client.value.post<EventActionResponse>('/api/v1/events/read')
-      events.value = events.value.map(event => ({ ...event, read: true }))
-    } catch (err) {
-      eventsError.value = errorMessage(err)
-    }
-  }
-
-  async function deleteEvent(event: EventResponse) {
-    if (!canWrite.value) {
-      return
-    }
-    eventsError.value = ''
-    try {
-      await client.value.delete<EventActionResponse>(`/api/v1/events/${encodeURIComponent(eventId(event))}`)
-      events.value = events.value.filter(item => item.id !== event.id)
-    } catch (err) {
-      eventsError.value = errorMessage(err)
-    }
-  }
-
-  async function deleteAllEvents() {
-    if (!canWrite.value) {
-      return
-    }
-    eventsError.value = ''
-    try {
-      await client.value.delete<EventActionResponse>('/api/v1/events')
-      events.value = []
-    } catch (err) {
-      eventsError.value = errorMessage(err)
-    }
-  }
 
   return {
     tokenDraft,
