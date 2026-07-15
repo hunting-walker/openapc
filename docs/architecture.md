@@ -8,14 +8,18 @@ entry points.
 
 ```text
 src/
-├── agent.rs              Agent startup, drivers, polling, events, shutdown policy
+├── agent.rs              Agent startup, driver selection and public facade
 ├── agent/
+│   ├── runtime.rs        Polling loop, threshold events and notifications
+│   ├── shutdown_policy.rs Low-threshold confirmation and shutdown state machine
 │   └── state.rs          Shared state, telemetry history, energy accumulation
-├── api.rs                API server, route assembly, settings and UPS controls
+├── api.rs                API server, route assembly and PowerChute settings adapter
 ├── api/
 │   ├── auth.rs           Bearer authentication middleware
+│   ├── config_routes.rs  Configuration reads, validation and atomic writes
 │   ├── event_routes.rs   Event queries and mutations
-│   └── health.rs         Agent and UPS health reporting
+│   ├── health.rs         Agent and UPS health reporting
+│   └── ups_routes.rs     UPS telemetry, tests, calibration and power controls
 ├── events.rs             Event model and persistent event history
 ├── persistence.rs        Atomic file replacement shared by persistence code
 ├── microlink.rs          MicroLink protocol implementation
@@ -32,10 +36,11 @@ points and move one responsibility at a time.
 ```text
 frontend/src/
 ├── composables/
-│   ├── useOpenApc.ts             Dashboard aggregation and settings presentation
+│   ├── useOpenApc.ts             Dashboard aggregation and compatibility facade
 │   ├── useOpenApcConnection.ts   Session, API client and refresh lifecycle
 │   ├── useOpenApcControls.ts     Tests, calibration, energy and power controls
-│   └── useOpenApcEvents.ts       Event state, filters, statistics and mutations
+│   ├── useOpenApcEvents.ts       Event state, filters, statistics and mutations
+│   └── useOpenApcSettings.ts     Settings metadata, filters, drafts and writes
 ├── pages/                         Route-level views
 ├── components/                    Reusable UI components
 ├── types/openapc.ts               API contracts
@@ -46,10 +51,9 @@ Pages consume the compatibility facade returned by `useOpenApc.ts`. Domain
 composables own their state and API operations; the facade coordinates data
 shared across dashboard sections.
 
-## Next boundaries
+## Scope boundary
 
-- Move general configuration routes and UPS control routes out of `api.rs`.
-- Move polling/event emission and shutdown policy out of `agent.rs`.
-- Move settings metadata, filtering and writes out of `useOpenApc.ts`.
-- Split `linux.rs` and `microlink.rs` only when driver work requires independent
-  platform or protocol changes.
+The current split follows runtime responsibilities rather than a target file
+size. Keep `linux.rs` and `microlink.rs` intact until driver work identifies an
+independent platform or protocol boundary. Tests may remain in the facade files
+when that keeps behavior comparisons close to the public entry points.
