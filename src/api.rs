@@ -1,13 +1,12 @@
 #[cfg(test)]
 use axum::extract::Query;
-use axum::extract::{Path, State};
+use axum::extract::{Extension, Path, State};
 use axum::http::StatusCode;
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Deserializer, Serialize};
-use std::fs;
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,6 +14,8 @@ use std::thread;
 
 use crate::agent::SharedAgentState;
 use crate::config::AgentConfig;
+#[cfg(test)]
+use crate::config::WebKeyAccess;
 use crate::{app_error, powerchute, AppResult};
 
 mod auth;
@@ -23,7 +24,7 @@ mod event_routes;
 mod health;
 mod ups_routes;
 
-use auth::require_bearer_token;
+use auth::{load_api_keys, require_bearer_token, session, ApiKey, AuthenticatedKey};
 use config_routes::{
     config, list_general_config_settings, read_general_config_setting, write_general_config_setting,
 };
@@ -51,7 +52,7 @@ use ups_routes::{
 struct ApiState {
     config_path: Option<PathBuf>,
     shared_state: SharedAgentState,
-    token: Arc<str>,
+    api_keys: Arc<[ApiKey]>,
 }
 
 impl ApiState {
@@ -69,7 +70,7 @@ pub fn spawn_api_server(
         return Ok(None);
     }
 
-    let token = load_api_token(config)?;
+    let api_keys = load_api_keys(config)?;
     let addr = config.web_bind.parse::<SocketAddr>()?;
     let listener = TcpListener::bind(addr)?;
     listener.set_nonblocking(true)?;
@@ -78,7 +79,7 @@ pub fn spawn_api_server(
     let state = Arc::new(ApiState {
         config_path,
         shared_state,
-        token: Arc::from(token),
+        api_keys: api_keys.into(),
     });
 
     let _handle = thread::Builder::new()
@@ -118,6 +119,7 @@ fn run_api_thread(listener: TcpListener, state: Arc<ApiState>) {
 fn api_router(state: Arc<ApiState>) -> Router {
     Router::new()
         .route("/api/v1/health", get(health))
+        .route("/api/v1/auth/session", get(session))
         .route("/api/v1/config", get(config))
         .route(
             "/api/v1/config/general-settings",
@@ -198,10 +200,11 @@ async fn read_setting(
 
 async fn write_setting(
     State(state): State<Arc<ApiState>>,
+    Extension(key): Extension<AuthenticatedKey>,
     Path(name): Path<String>,
     Json(body): Json<WriteSettingRequest>,
 ) -> Result<Json<SettingWriteResponse>, ApiError> {
-    require_api_writes(&state.config())?;
+    require_api_writes(&state.config(), &key)?;
     let setting = powerchute::find_usage_by_name(&name).ok_or_else(|| {
         ApiError::new(
             StatusCode::NOT_FOUND,
@@ -446,24 +449,13 @@ fn write_powerchute_setting(
     ))
 }
 
-fn load_api_token(config: &AgentConfig) -> AppResult<String> {
-    let path = std::env::var_os("OPENAPC_API_TOKEN_FILE")
-        .map(PathBuf::from)
-        .or_else(|| config.web_token_file.clone())
-        .ok_or_else(|| app_error("web API is enabled but no bearer token file is configured"))?;
-    let token = fs::read_to_string(&path)?;
-    let token = token.trim().to_string();
-    if token.is_empty() {
-        Err(app_error(format!(
-            "web API bearer token file {} is empty",
-            path.display()
-        )))
-    } else {
-        Ok(token)
+fn require_api_writes(config: &AgentConfig, key: &AuthenticatedKey) -> Result<(), ApiError> {
+    if !key.access.allows_writes() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            format!("API key {} does not allow write operations", key.name),
+        ));
     }
-}
-
-fn require_api_writes(config: &AgentConfig) -> Result<(), ApiError> {
     if config.web_allow_writes {
         Ok(())
     } else {
@@ -617,11 +609,12 @@ mod tests {
         let state = Arc::new(ApiState {
             config_path: None,
             shared_state,
-            token: Arc::from("test"),
+            api_keys: test_api_keys(),
         });
 
         let _ = update_event_read(
             State(state.clone()),
+            test_key(WebKeyAccess::Write),
             Path(first_id.clone()),
             Json(EventReadRequest { read: true }),
         )
@@ -646,9 +639,13 @@ mod tests {
             .expect("first event");
         assert!(first_response.read);
 
-        let _ = delete_event(State(state.clone()), Path(second_id.clone()))
-            .await
-            .expect("delete event");
+        let _ = delete_event(
+            State(state.clone()),
+            test_key(WebKeyAccess::Write),
+            Path(second_id.clone()),
+        )
+        .await
+        .expect("delete event");
         assert!(!history
             .recent(500)
             .iter()
@@ -658,7 +655,7 @@ mod tests {
         assert!(contents.contains("[info] first"));
         assert!(!contents.contains("[on_battery] second"));
 
-        let _ = delete_all_events(State(state))
+        let _ = delete_all_events(State(state), test_key(WebKeyAccess::Write))
             .await
             .expect("delete all events");
         assert!(history.recent(500).is_empty());
@@ -678,11 +675,12 @@ mod tests {
         let state = Arc::new(ApiState {
             config_path: None,
             shared_state,
-            token: Arc::from("test"),
+            api_keys: test_api_keys(),
         });
 
         let read_error = update_event_read(
             State(state.clone()),
+            test_key(WebKeyAccess::Write),
             Path(event_id.clone()),
             Json(EventReadRequest { read: true }),
         )
@@ -690,9 +688,10 @@ mod tests {
         .expect_err("read state mutation should be forbidden");
         assert_eq!(read_error.status, StatusCode::FORBIDDEN);
 
-        let delete_error = delete_event(State(state), Path(event_id))
-            .await
-            .expect_err("event deletion should be forbidden");
+        let delete_error =
+            delete_event(State(state), test_key(WebKeyAccess::Write), Path(event_id))
+                .await
+                .expect_err("event deletion should be forbidden");
         assert_eq!(delete_error.status, StatusCode::FORBIDDEN);
     }
 
@@ -733,7 +732,7 @@ mod tests {
         let state = Arc::new(ApiState {
             config_path: None,
             shared_state,
-            token: Arc::from("test"),
+            api_keys: test_api_keys(),
         });
 
         let Json(response) = health(State(state.clone())).await;
@@ -759,13 +758,46 @@ mod tests {
 
     #[test]
     fn output_shutdown_requires_separate_power_off_permission() {
-        let denied = require_api_power_off(&AgentConfig::default())
-            .expect_err("power off should be disabled by default");
+        let denied = require_api_power_off(
+            &AgentConfig::default(),
+            &test_authenticated_key(WebKeyAccess::PowerOff),
+        )
+        .expect_err("power off should be disabled by default");
         assert_eq!(denied.status, StatusCode::FORBIDDEN);
-        assert!(require_api_power_off(&AgentConfig {
-            web_allow_power_off: true,
+        assert!(require_api_power_off(
+            &AgentConfig {
+                web_allow_power_off: true,
+                ..AgentConfig::default()
+            },
+            &test_authenticated_key(WebKeyAccess::PowerOff),
+        )
+        .is_ok());
+        assert!(require_api_power_off(
+            &AgentConfig {
+                web_allow_power_off: true,
+                ..AgentConfig::default()
+            },
+            &test_authenticated_key(WebKeyAccess::Write),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn writes_require_both_global_and_key_permission() {
+        let writable_config = AgentConfig {
+            web_allow_writes: true,
             ..AgentConfig::default()
-        })
+        };
+        let read_only = require_api_writes(
+            &writable_config,
+            &test_authenticated_key(WebKeyAccess::ReadOnly),
+        )
+        .expect_err("read-only key must not write");
+        assert_eq!(read_only.status, StatusCode::FORBIDDEN);
+        assert!(require_api_writes(
+            &writable_config,
+            &test_authenticated_key(WebKeyAccess::Write),
+        )
         .is_ok());
     }
 
@@ -797,11 +829,12 @@ mod tests {
         let state = Arc::new(ApiState {
             config_path: None,
             shared_state: shared_state.clone(),
-            token: Arc::from("test"),
+            api_keys: test_api_keys(),
         });
 
         let Json(response) = write_general_config_setting(
             State(state),
+            test_key(WebKeyAccess::Write),
             Path("ups.low_battery_percent".to_string()),
             Json(WriteSettingRequest {
                 value: "25".to_string(),
@@ -818,8 +851,9 @@ mod tests {
             State(Arc::new(ApiState {
                 config_path: None,
                 shared_state: shared_state.clone(),
-                token: Arc::from("test"),
+                api_keys: test_api_keys(),
             })),
+            test_key(WebKeyAccess::Write),
             Path("ups.output_load_threshold_percent".to_string()),
             Json(WriteSettingRequest {
                 value: "95".to_string(),
@@ -836,8 +870,9 @@ mod tests {
             State(Arc::new(ApiState {
                 config_path: None,
                 shared_state: shared_state.clone(),
-                token: Arc::from("test"),
+                api_keys: test_api_keys(),
             })),
+            test_key(WebKeyAccess::Write),
             Path("history.retention_hours".to_string()),
             Json(WriteSettingRequest {
                 value: "168".to_string(),
@@ -854,8 +889,9 @@ mod tests {
             State(Arc::new(ApiState {
                 config_path: None,
                 shared_state: shared_state.clone(),
-                token: Arc::from("test"),
+                api_keys: test_api_keys(),
             })),
+            test_key(WebKeyAccess::Write),
             Path("shutdown.delay_secs".to_string()),
             Json(WriteSettingRequest {
                 value: "1000".to_string(),
@@ -883,10 +919,10 @@ mod tests {
         let state = Arc::new(ApiState {
             config_path: None,
             shared_state: shared_state.clone(),
-            token: Arc::from("test"),
+            api_keys: test_api_keys(),
         });
 
-        let denied = create_energy_reset(State(state))
+        let denied = create_energy_reset(State(state), test_key(WebKeyAccess::Write))
             .await
             .expect_err("writes disabled");
         assert_eq!(denied.status, StatusCode::FORBIDDEN);
@@ -900,10 +936,10 @@ mod tests {
         let state = Arc::new(ApiState {
             config_path: None,
             shared_state,
-            token: Arc::from("test"),
+            api_keys: test_api_keys(),
         });
 
-        let Json(response) = create_energy_reset(State(state))
+        let Json(response) = create_energy_reset(State(state), test_key(WebKeyAccess::Write))
             .await
             .expect("reset energy");
         assert_eq!(response.energy_kwh, 0.0);
@@ -974,6 +1010,23 @@ mod tests {
         );
         assert!(!backup_path.exists());
         let _ = std::fs::remove_file(path);
+    }
+
+    fn test_api_keys() -> Arc<[ApiKey]> {
+        vec![ApiKey::new(
+            "test",
+            "test".to_string(),
+            WebKeyAccess::PowerOff,
+        )]
+        .into()
+    }
+
+    fn test_authenticated_key(access: WebKeyAccess) -> AuthenticatedKey {
+        AuthenticatedKey::for_test(access)
+    }
+
+    fn test_key(access: WebKeyAccess) -> Extension<AuthenticatedKey> {
+        Extension(test_authenticated_key(access))
     }
 
     fn test_event(timestamp_secs: u64, kind: EventKind, message: &str) -> Event {

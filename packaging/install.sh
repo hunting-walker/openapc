@@ -51,6 +51,7 @@ if [ -x "$BUILD_DIR/openapc-shutdown" ]; then
 fi
 
 install -d -m755 "$CONFIG_DIR"
+install -d -m700 "$CONFIG_DIR/keys"
 install -d -m755 "$LOG_DIR"
 
 if [ ! -f "$CONFIG_FILE" ]; then

@@ -182,10 +182,46 @@ config enables it on `127.0.0.1:6547` and reads the token from
 `/etc/openapc/api.token` or the systemd credential path in
 `OPENAPC_API_TOKEN_FILE`.
 
+The legacy token remains available as the `default` key. Additional keys can
+have independent access levels:
+
+```toml
+[web]
+allow_writes = true
+allow_power_off = true
+
+[web.auth.keys.viewer]
+token_file = "/etc/openapc/keys/viewer.token"
+access = "read-only"
+
+[web.auth.keys.operator]
+token_file = "/etc/openapc/keys/operator.token"
+access = "write"
+
+[web.auth.keys.admin]
+token_file = "/etc/openapc/keys/admin.token"
+access = "power-off"
+```
+
+`read-only` permits GET requests, `write` also permits configuration and event
+mutations, and `power-off` additionally permits UPS output shutdown. The
+`allow_writes` and `allow_power_off` values remain global safety switches: both
+the key access and the corresponding global switch must allow an operation.
+Token files are loaded when the API starts and must contain one non-empty
+bearer token each. Duplicate tokens are rejected.
+The legacy `[web.auth] token_file` can also set `access`. When omitted, its
+access is derived from the global switches to preserve existing deployments;
+set it explicitly before enabling named write keys.
+
+The dashboard stores a key in session storage by default. Selecting
+`Remember key on this device` stores the key and API base in local storage;
+only use that option on a trusted browser profile.
+
 Read-only endpoints:
 
 ```bash
 TOKEN="$(sudo cat /etc/openapc/api.token)"
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:6547/api/v1/auth/session
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:6547/api/v1/health
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:6547/api/v1/events
 curl -H "Authorization: Bearer $TOKEN" 'http://127.0.0.1:6547/api/v1/events?since_secs=1760000000&severity=error'
@@ -199,7 +235,8 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:6547/api/v1/ups/shutdown
 
 Event state endpoints update the web notification/event views. Event deletion
 also rewrites the configured event log when `[events] event_log` is set. These
-operations require `[web] allow_writes = true`. Read state is persisted beside
+operations require a `write` or `power-off` key and `[web] allow_writes = true`.
+Read state is persisted beside
 the event log in an `events.log.state.json` sidecar file:
 
 ```bash
@@ -218,7 +255,8 @@ curl -X DELETE -H "Authorization: Bearer $TOKEN" \
   http://127.0.0.1:6547/api/v1/events
 ```
 
-Write endpoints are disabled unless `[web] allow_writes = true`:
+Write endpoints require a `write` or `power-off` key and
+`[web] allow_writes = true`:
 
 ```bash
 curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
@@ -240,7 +278,8 @@ includes the current line state, snapshot age, and the last successful UPS
 sample timestamp so service availability can be distinguished from UPS
 communication health.
 
-UPS output shutdown is separately disabled unless `[web] allow_power_off = true`:
+UPS output shutdown requires a `power-off` key and is separately disabled
+unless `[web] allow_power_off = true`:
 
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \

@@ -30,6 +30,7 @@ export type {
   UiColor
 } from './useOpenApcSettings'
 import type {
+  AuthSessionResponse,
   ConfigResponse,
   GeneralConfigSettingsResponse,
   HealthResponse,
@@ -64,6 +65,7 @@ const _useOpenApc = () => {
 
   const {
     tokenDraft,
+    rememberKey,
     apiBase,
     apiBaseDraft,
     autoRefresh,
@@ -80,12 +82,13 @@ const _useOpenApc = () => {
     setError: message => error.value = message
   })
   const snapshot = computed<UpsSnapshot | null>(() => snapshotResponse.value?.snapshot ?? null)
+  const authSession = ref<AuthSessionResponse | null>(null)
   const snapshotLineState = computed<LineState>(() => {
     const explicit = normalizeLineState(snapshot.value?.line_state)
     return explicit === 'unknown' ? lineStateFromRawStatus(snapshot.value?.raw_status) : explicit
   })
-  const canWrite = computed(() => config.value?.web.allow_writes ?? false)
-  const canPowerOff = computed(() => config.value?.web.allow_power_off ?? false)
+  const canWrite = computed(() => authSession.value?.can_write ?? false)
+  const canPowerOff = computed(() => authSession.value?.can_power_off ?? false)
   const {
     events,
     eventsError,
@@ -476,6 +479,7 @@ const _useOpenApc = () => {
     history.value = null
     events.value = []
     config.value = null
+    authSession.value = null
     clearSettings()
     shutdownTarget.value = null
     lastRefreshAt.value = null
@@ -488,6 +492,9 @@ const _useOpenApc = () => {
     targetError.value = ''
 
     try {
+      if (!authSession.value) {
+        await refreshAuthSession()
+      }
       const [nextHealth, nextSnapshot, nextConfig, nextHistory] = await Promise.all([
         client.value.get<HealthResponse>('/api/v1/health'),
         client.value.get<SnapshotResponse>('/api/v1/ups/snapshot'),
@@ -522,6 +529,7 @@ const _useOpenApc = () => {
     targetError.value = ''
 
     try {
+      await refreshAuthSession()
       const [nextHealth, nextSnapshot, nextConfig, nextGeneralConfig, nextHistory] = await Promise.all([
         client.value.get<HealthResponse>('/api/v1/health'),
         client.value.get<SnapshotResponse>('/api/v1/ups/snapshot'),
@@ -548,6 +556,10 @@ const _useOpenApc = () => {
     if (connected.value) {
       void Promise.all([refreshSettings(), refreshShutdownTarget(), refreshEvents()])
     }
+  }
+
+  async function refreshAuthSession() {
+    authSession.value = await client.value.get<AuthSessionResponse>('/api/v1/auth/session')
   }
 
   function startStatusClock() {
@@ -578,6 +590,7 @@ const _useOpenApc = () => {
 
   return {
     tokenDraft,
+    rememberKey,
     apiBaseDraft,
     loading,
     error,
@@ -587,6 +600,7 @@ const _useOpenApc = () => {
     actionResult,
     autoRefresh,
     health,
+    authSession,
     snapshotResponse,
     config,
     generalConfigSettings,

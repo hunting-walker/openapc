@@ -3,6 +3,10 @@ import type { ComputedRef, Ref } from 'vue'
 
 import { OpenApcApi } from '../api'
 
+const TOKEN_STORAGE_KEY = 'openapc.token'
+const API_BASE_STORAGE_KEY = 'openapc.apiBase'
+const REMEMBER_KEY_STORAGE_KEY = 'openapc.rememberKey'
+
 interface OpenApcConnectionContext {
   loading: Ref<boolean>
   pollIntervalSecs: ComputedRef<number>
@@ -13,9 +17,11 @@ interface OpenApcConnectionContext {
 }
 
 export function useOpenApcConnection(context: OpenApcConnectionContext) {
-  const token = ref(sessionStorage.getItem('openapc.token') ?? '')
+  const rememberKey = ref(localStorage.getItem(REMEMBER_KEY_STORAGE_KEY) === 'true')
+  const credentialStorage = rememberKey.value ? localStorage : sessionStorage
+  const token = ref(credentialStorage.getItem(TOKEN_STORAGE_KEY) ?? '')
   const tokenDraft = ref(token.value)
-  const apiBase = ref(sessionStorage.getItem('openapc.apiBase') ?? '')
+  const apiBase = ref(credentialStorage.getItem(API_BASE_STORAGE_KEY) ?? '')
   const apiBaseDraft = ref(apiBase.value)
   const autoRefresh = ref(sessionStorage.getItem('openapc.autoRefresh') !== 'false')
   const connected = computed(() => token.value.trim().length > 0)
@@ -56,17 +62,35 @@ export function useOpenApcConnection(context: OpenApcConnectionContext) {
 
     token.value = nextToken
     apiBase.value = nextBase
-    sessionStorage.setItem('openapc.token', nextToken)
-    sessionStorage.setItem('openapc.apiBase', nextBase)
+    persistConnection(nextToken, nextBase)
     await context.refreshAll()
   }
 
   function disconnect() {
     token.value = ''
     tokenDraft.value = ''
-    sessionStorage.removeItem('openapc.token')
+    rememberKey.value = false
+    clearStoredConnection()
     context.clearData()
     stopAutoRefresh()
+  }
+
+  function persistConnection(nextToken: string, nextBase: string) {
+    clearStoredConnection()
+    const storage = rememberKey.value ? localStorage : sessionStorage
+    storage.setItem(TOKEN_STORAGE_KEY, nextToken)
+    storage.setItem(API_BASE_STORAGE_KEY, nextBase)
+    if (rememberKey.value) {
+      localStorage.setItem(REMEMBER_KEY_STORAGE_KEY, 'true')
+    }
+  }
+
+  function clearStoredConnection() {
+    sessionStorage.removeItem(TOKEN_STORAGE_KEY)
+    sessionStorage.removeItem(API_BASE_STORAGE_KEY)
+    localStorage.removeItem(TOKEN_STORAGE_KEY)
+    localStorage.removeItem(API_BASE_STORAGE_KEY)
+    localStorage.removeItem(REMEMBER_KEY_STORAGE_KEY)
   }
 
   function startAutoRefresh() {
@@ -106,6 +130,7 @@ export function useOpenApcConnection(context: OpenApcConnectionContext) {
 
   return {
     tokenDraft,
+    rememberKey,
     apiBase,
     apiBaseDraft,
     autoRefresh,

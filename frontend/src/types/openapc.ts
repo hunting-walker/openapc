@@ -63,6 +63,16 @@ export interface HealthResponse {
   stale_after_secs: number
 }
 
+export type WebKeyAccess = 'read-only' | 'write' | 'power-off'
+
+export interface AuthSessionResponse {
+  key_name: string
+  access: WebKeyAccess
+  can_read: boolean
+  can_write: boolean
+  can_power_off: boolean
+}
+
 export type ShutdownStatusKind = 'idle' | 'pending' | 'started'
 
 export interface ShutdownStatusResponse {

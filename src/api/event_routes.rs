@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
-use super::{require_api_writes, ApiError, ApiState};
+use super::{require_api_writes, ApiError, ApiState, AuthenticatedKey};
 
 pub(super) async fn list_events(
     State(state): State<Arc<ApiState>>,
@@ -37,10 +37,11 @@ pub(super) async fn list_events(
 
 pub(super) async fn update_event_read(
     State(state): State<Arc<ApiState>>,
+    Extension(key): Extension<AuthenticatedKey>,
     Path(id): Path<String>,
     Json(body): Json<EventReadRequest>,
 ) -> Result<Json<EventActionResponse>, ApiError> {
-    require_api_writes(&state.config())?;
+    require_api_writes(&state.config(), &key)?;
     let history = state.shared_state.event_history();
     let updated = if let Some(path) = &state.config().event_log {
         history
@@ -68,8 +69,9 @@ pub(super) async fn update_event_read(
 
 pub(super) async fn mark_all_events_read(
     State(state): State<Arc<ApiState>>,
+    Extension(key): Extension<AuthenticatedKey>,
 ) -> Result<Json<EventActionResponse>, ApiError> {
-    require_api_writes(&state.config())?;
+    require_api_writes(&state.config(), &key)?;
     let history = state.shared_state.event_history();
     let count = if let Some(path) = &state.config().event_log {
         history
@@ -93,9 +95,10 @@ pub(super) async fn mark_all_events_read(
 
 pub(super) async fn delete_event(
     State(state): State<Arc<ApiState>>,
+    Extension(key): Extension<AuthenticatedKey>,
     Path(id): Path<String>,
 ) -> Result<Json<EventActionResponse>, ApiError> {
-    require_api_writes(&state.config())?;
+    require_api_writes(&state.config(), &key)?;
     let history = state.shared_state.event_history();
     if let Some(path) = &state.config().event_log {
         if !history.delete_and_write_to_file(&id, path).map_err(|err| {
@@ -120,8 +123,9 @@ pub(super) async fn delete_event(
 
 pub(super) async fn delete_all_events(
     State(state): State<Arc<ApiState>>,
+    Extension(key): Extension<AuthenticatedKey>,
 ) -> Result<Json<EventActionResponse>, ApiError> {
-    require_api_writes(&state.config())?;
+    require_api_writes(&state.config(), &key)?;
     let history = state.shared_state.event_history();
     let count = if let Some(path) = &state.config().event_log {
         history.clear_and_write_to_file(path).map_err(|err| {

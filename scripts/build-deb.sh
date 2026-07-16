@@ -313,6 +313,7 @@ set -e
 case "$1" in
     configure)
         install -d -m 0755 /etc/openapc
+        install -d -m 0700 /etc/openapc/keys
         install -d -m 0755 /var/log/openapc
         if [ ! -f /etc/openapc/api.token ]; then
             umask 077

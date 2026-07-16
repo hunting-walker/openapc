@@ -7,8 +7,11 @@ import { useOpenApc } from '../composables/useOpenApc'
 const {
   connected,
   tokenDraft,
+  rememberKey,
   apiBaseDraft,
-  health,
+  authSession,
+  canWrite,
+  canPowerOff,
   unreadEventCount,
   loading,
   error,
@@ -17,6 +20,18 @@ const {
 } = useOpenApc()
 
 const open = ref(false)
+const canRead = computed(() => authSession.value?.can_read ?? false)
+
+const keyAccessLabel = computed(() => {
+  switch (authSession.value?.access) {
+    case 'power-off':
+      return 'Power control'
+    case 'write':
+      return 'Read and write'
+    default:
+      return 'Read only'
+  }
+})
 
 const links = computed<NavigationMenuItem[][]>(() => [[{
   label: 'Dashboard',
@@ -76,17 +91,27 @@ const links = computed<NavigationMenuItem[][]>(() => [[{
     }
   }
 }, {
-  label: health.value?.status === 'healthy'
-    ? 'Monitoring healthy'
-    : health.value?.status === 'degraded'
-      ? 'UPS communication degraded'
-      : health.value?.status === 'stale'
-        ? 'UPS telemetry stale'
-        : connected.value
-          ? 'Backend pending'
-          : 'Backend offline',
-  icon: health.value?.status === 'healthy' ? 'i-lucide-circle-check' : 'i-lucide-circle-dot-dashed',
-  disabled: true
+  label: authSession.value
+    ? `${authSession.value.key_name} · ${keyAccessLabel.value}`
+    : 'Key access',
+  icon: 'i-lucide-shield-check',
+  type: 'trigger',
+  children: [{
+    label: 'Read access',
+    icon: canRead.value ? 'i-lucide-circle-check' : 'i-lucide-circle-minus',
+    badge: canRead.value ? 'Allowed' : 'Blocked',
+    disabled: true
+  }, {
+    label: 'Write access',
+    icon: canWrite.value ? 'i-lucide-circle-check' : 'i-lucide-circle-minus',
+    badge: canWrite.value ? 'Allowed' : 'Blocked',
+    disabled: true
+  }, {
+    label: 'UPS shutdown',
+    icon: canPowerOff.value ? 'i-lucide-circle-check' : 'i-lucide-circle-minus',
+    badge: canPowerOff.value ? 'Allowed' : 'Blocked',
+    disabled: true
+  }]
 }]])
 
 const groups = computed(() => [{
@@ -131,6 +156,8 @@ const groups = computed(() => [{
               autofocus
             />
           </UFormField>
+
+          <UCheckbox v-model="rememberKey" label="Remember key on this device" />
 
           <UAlert
             v-if="error"
@@ -182,6 +209,7 @@ const groups = computed(() => [{
           :items="links[1]"
           orientation="vertical"
           tooltip
+          popover
           class="mt-auto"
         />
       </template>

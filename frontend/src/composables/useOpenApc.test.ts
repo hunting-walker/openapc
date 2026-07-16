@@ -1,4 +1,4 @@
-import { mount, type VueWrapper } from '@vue/test-utils'
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { defineComponent, h, nextTick } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -10,6 +10,7 @@ let wrapper: VueWrapper | null = null
 
 beforeEach(() => {
   sessionStorage.clear()
+  localStorage.clear()
   vi.useFakeTimers()
 })
 
@@ -40,6 +41,37 @@ describe('useOpenApc', () => {
     expect(countRequests(fetchMock, '/api/v1/health')).toBeGreaterThan(healthCalls)
   })
 
+  it('stores a remembered key outside the browser session', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockImplementation(successfulApiResponse))
+    const store = mountStore()
+    store.tokenDraft.value = 'remembered-secret'
+    store.apiBaseDraft.value = 'http://127.0.0.1:6547'
+    store.rememberKey.value = true
+
+    await store.connect()
+
+    expect(localStorage.getItem('openapc.token')).toBe('remembered-secret')
+    expect(localStorage.getItem('openapc.apiBase')).toBe('http://127.0.0.1:6547')
+    expect(localStorage.getItem('openapc.rememberKey')).toBe('true')
+    expect(sessionStorage.getItem('openapc.token')).toBeNull()
+  })
+
+  it('restores a remembered key on the next browser session', async () => {
+    localStorage.setItem('openapc.token', 'remembered-secret')
+    localStorage.setItem('openapc.apiBase', 'http://127.0.0.1:6547')
+    localStorage.setItem('openapc.rememberKey', 'true')
+    vi.stubGlobal('fetch', vi.fn().mockImplementation(successfulApiResponse))
+
+    const store = mountStore()
+    await nextTick()
+    await flushPromises()
+
+    expect(store.rememberKey.value).toBe(true)
+    expect(store.tokenDraft.value).toBe('remembered-secret')
+    expect(store.apiBaseDraft.value).toBe('http://127.0.0.1:6547')
+    expect(store.connected.value).toBe(true)
+  })
+
   it('clears the session after a 401 response', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse(
       { error: 'missing or invalid bearer token' },
@@ -47,12 +79,34 @@ describe('useOpenApc', () => {
     )))
     const store = mountStore()
     store.tokenDraft.value = 'bad-token'
+    store.rememberKey.value = true
 
     await store.connect()
 
     expect(store.connected.value).toBe(false)
     expect(sessionStorage.getItem('openapc.token')).toBeNull()
+    expect(localStorage.getItem('openapc.token')).toBeNull()
+    expect(localStorage.getItem('openapc.rememberKey')).toBeNull()
     expect(store.error.value).toBe('missing or invalid bearer token')
+  })
+
+  it('keeps key permissions available while UPS telemetry is starting', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const path = new URL(String(input), 'http://openapc.test').pathname
+      if (path === '/api/v1/ups/snapshot') {
+        return jsonResponse({ error: 'UPS snapshot is not available yet' }, 503)
+      }
+      return successfulApiResponse(input)
+    }))
+    const store = mountStore()
+    store.tokenDraft.value = 'secret'
+
+    await store.connect()
+
+    expect(store.connected.value).toBe(true)
+    expect(store.authSession.value?.key_name).toBe('viewer')
+    expect(store.authSession.value?.access).toBe('read-only')
+    expect(store.error.value).toBe('UPS snapshot is not available yet')
   })
 
   it('does not send event mutations when API writes are disabled', async () => {
@@ -71,6 +125,24 @@ describe('useOpenApc', () => {
     expect(fetchMock).toHaveBeenCalledTimes(callsBefore)
   })
 
+  it('uses the effective permissions reported by the authenticated session', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockImplementation(successfulApiResponse))
+    const store = mountStore()
+    store.tokenDraft.value = 'secret'
+    await store.connect()
+    if (!store.config.value || !store.authSession.value) {
+      throw new Error('connection data was not loaded')
+    }
+
+    expect(store.canWrite.value).toBe(false)
+
+    store.authSession.value.can_write = true
+    expect(store.canWrite.value).toBe(true)
+
+    store.authSession.value.can_write = false
+    expect(store.canWrite.value).toBe(false)
+  })
+
   it('requires explicit confirmation before scheduling output shutdown', async () => {
     const fetchMock = vi.fn().mockImplementation(successfulApiResponse)
     vi.stubGlobal('fetch', fetchMock)
@@ -81,7 +153,11 @@ describe('useOpenApc', () => {
     if (!store.config.value) {
       throw new Error('config was not loaded')
     }
-    store.config.value.web.allow_power_off = true
+    if (!store.authSession.value) {
+      throw new Error('auth session was not loaded')
+    }
+    store.authSession.value.access = 'power-off'
+    store.authSession.value.can_power_off = true
     const callsBefore = fetchMock.mock.calls.length
 
     await store.scheduleOutputShutdown()
@@ -109,7 +185,7 @@ function mountStore(): OpenApcStore {
 }
 
 function successfulApiResponse(input: RequestInfo | URL): Promise<Response> {
-  const path = String(input)
+  const path = new URL(String(input), 'http://openapc.test').pathname
   const responses: Record<string, unknown> = {
     '/api/v1/health': {
       service: 'openapc',
@@ -122,6 +198,13 @@ function successfulApiResponse(input: RequestInfo | URL): Promise<Response> {
       last_successful_snapshot_timestamp_secs: 1,
       snapshot_age_secs: 0,
       stale_after_secs: 15
+    },
+    '/api/v1/auth/session': {
+      key_name: 'viewer',
+      access: 'read-only',
+      can_read: true,
+      can_write: false,
+      can_power_off: false
     },
     '/api/v1/ups/snapshot': {
       driver: 'mock',

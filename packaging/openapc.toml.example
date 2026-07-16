@@ -56,3 +56,18 @@ mode = "bearer"
 # The systemd unit loads this file via LoadCredential and exposes it through
 # OPENAPC_API_TOKEN_FILE. Non-systemd runs can read this path directly.
 token_file = "/etc/openapc/api.token"
+access = "read-only"
+
+# Optional named keys. Their access is additionally limited by the global
+# allow_writes and allow_power_off switches above.
+# [web.auth.keys.viewer]
+# token_file = "/etc/openapc/keys/viewer.token"
+# access = "read-only"
+#
+# [web.auth.keys.operator]
+# token_file = "/etc/openapc/keys/operator.token"
+# access = "write"
+#
+# [web.auth.keys.admin]
+# token_file = "/etc/openapc/keys/admin.token"
+# access = "power-off"

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::State;
+use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,7 @@ use crate::config::AgentConfig;
 use crate::events::{Event, EventKind};
 use crate::powerchute;
 
-use super::{open_powerchute_driver, require_api_writes, ApiError, ApiState};
+use super::{open_powerchute_driver, require_api_writes, ApiError, ApiState, AuthenticatedKey};
 
 pub(super) async fn snapshot(
     State(state): State<Arc<ApiState>>,
@@ -57,8 +57,9 @@ pub(super) async fn history(State(state): State<Arc<ApiState>>) -> Json<HistoryR
 
 pub(super) async fn create_energy_reset(
     State(state): State<Arc<ApiState>>,
+    Extension(key): Extension<AuthenticatedKey>,
 ) -> Result<Json<EnergyResetResponse>, ApiError> {
-    require_api_writes(&state.config())?;
+    require_api_writes(&state.config(), &key)?;
     Ok(Json(EnergyResetResponse {
         energy_kwh: state.shared_state.reset_energy(),
     }))
@@ -84,9 +85,10 @@ pub(super) async fn shutdown_target(
 
 pub(super) async fn create_output_shutdown(
     State(state): State<Arc<ApiState>>,
+    Extension(key): Extension<AuthenticatedKey>,
     Json(body): Json<OutputShutdownRequest>,
 ) -> Result<Json<OutputShutdownResponse>, ApiError> {
-    require_api_power_off(&state.config())?;
+    require_api_power_off(&state.config(), &key)?;
     if body.seconds < 0 {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -118,14 +120,16 @@ pub(super) async fn create_output_shutdown(
 
 pub(super) async fn create_self_test(
     State(state): State<Arc<ApiState>>,
+    Extension(key): Extension<AuthenticatedKey>,
 ) -> Result<Json<TestCommandResponse>, ApiError> {
-    Ok(Json(run_test_command(&state, 1, "self-test").await?))
+    Ok(Json(run_test_command(&state, &key, 1, "self-test").await?))
 }
 
 pub(super) async fn create_runtime_calibration(
     State(state): State<Arc<ApiState>>,
+    Extension(key): Extension<AuthenticatedKey>,
 ) -> Result<Json<TestCommandResponse>, ApiError> {
-    let response = run_test_command(&state, 2, "runtime-calibration").await?;
+    let response = run_test_command(&state, &key, 2, "runtime-calibration").await?;
     let current = response.current;
     set_runtime_calibration_running(&state, current);
     Ok(Json(response))
@@ -133,8 +137,9 @@ pub(super) async fn create_runtime_calibration(
 
 pub(super) async fn abort_runtime_calibration(
     State(state): State<Arc<ApiState>>,
+    Extension(key): Extension<AuthenticatedKey>,
 ) -> Result<Json<TestCommandResponse>, ApiError> {
-    require_api_writes(&state.config())?;
+    require_api_writes(&state.config(), &key)?;
     let driver = open_powerchute_driver(&state.config()).map_err(ApiError::from_app_error)?;
     let target = powerchute::HID_PATH_TEST;
     driver
@@ -166,11 +171,12 @@ pub(super) async fn abort_runtime_calibration(
 
 async fn run_test_command(
     state: &ApiState,
+    key: &AuthenticatedKey,
     command_value: i32,
     command: &str,
 ) -> Result<TestCommandResponse, ApiError> {
     let config = state.config();
-    require_api_writes(&config)?;
+    require_api_writes(&config, key)?;
     let driver = open_powerchute_driver(&config).map_err(ApiError::from_app_error)?;
     let target = powerchute::HID_PATH_TEST;
     driver
@@ -417,7 +423,16 @@ fn control_command_error(err: Box<dyn std::error::Error + Send + Sync>) -> ApiEr
     ApiError::new(status, message)
 }
 
-pub(super) fn require_api_power_off(config: &AgentConfig) -> Result<(), ApiError> {
+pub(super) fn require_api_power_off(
+    config: &AgentConfig,
+    key: &AuthenticatedKey,
+) -> Result<(), ApiError> {
+    if !key.access.allows_power_off() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            format!("API key {} does not allow UPS output shutdown", key.name),
+        ));
+    }
     if config.web_allow_power_off {
         Ok(())
     } else {

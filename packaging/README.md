@@ -32,7 +32,8 @@ sudo packaging/install.sh
 The installer places binaries under `/usr/local/bin`, installs the systemd unit
 under `/etc/systemd/system`, creates `/etc/openapc/openapc.toml` if missing, and
 generates `/etc/openapc/api.token` if missing. It also creates
-`/var/log/openapc` for the default persistent event and telemetry logs.
+`/etc/openapc/keys` for named key files and `/var/log/openapc` for the default
+persistent event and telemetry logs.
 Existing config and token files are preserved.
 
 The local REST API is enabled in the packaged example config on PowerChute's
@@ -49,6 +50,9 @@ allow_power_off = false
 If APC PowerChute is still installed and running, stop it or change this port
 before enabling the OpenAPC API service. Keep `allow_writes` and
 `allow_power_off` disabled until you intentionally need API write operations.
+These values are global safety switches. Named keys under
+`[web.auth.keys.<name>]` can further restrict clients to `read-only`, `write`,
+or `power-off` access; both the key and global switch must permit an operation.
 
 Keep `/etc/openapc/openapc.toml` in dry-run mode until probing and event
 handling are verified:
@@ -139,6 +143,11 @@ command arguments; use an `Authorization: Bearer ...` header for API clients.
 The systemd unit uses `LoadCredential=openapc-api-token:/etc/openapc/api.token`
 and sets `OPENAPC_API_TOKEN_FILE` to the per-service credential path, so the
 agent can read the token without directly opening the original secret file.
+The token is exposed as the backward-compatible `default` key. Additional
+named keys may reference separate root-readable token files from
+`[web.auth.keys.<name>]`; restart the agent after changing key files.
+New installs set the default key to `read-only`. Existing configs without
+`[web.auth] access` retain the previous behavior derived from global switches.
 
 Example read-only API calls:
 

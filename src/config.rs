@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -32,6 +33,49 @@ impl UpsDriverKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WebKeyAccess {
+    #[default]
+    ReadOnly,
+    Write,
+    PowerOff,
+}
+
+impl WebKeyAccess {
+    pub fn parse(value: &str) -> AppResult<Self> {
+        match value.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "read" | "read-only" | "readonly" => Ok(Self::ReadOnly),
+            "write" | "read-write" | "writable" => Ok(Self::Write),
+            "power-off" | "shutdown" | "full" => Ok(Self::PowerOff),
+            _ => Err(app_error(
+                "expected key access read-only, write, or power-off",
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::Write => "write",
+            Self::PowerOff => "power-off",
+        }
+    }
+
+    pub fn allows_writes(self) -> bool {
+        matches!(self, Self::Write | Self::PowerOff)
+    }
+
+    pub fn allows_power_off(self) -> bool {
+        self == Self::PowerOff
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WebKeyConfig {
+    pub token_file: Option<PathBuf>,
+    pub access: WebKeyAccess,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentConfig {
     pub ups_driver: UpsDriverKind,
@@ -57,8 +101,10 @@ pub struct AgentConfig {
     pub web_enabled: bool,
     pub web_bind: String,
     pub web_token_file: Option<PathBuf>,
+    pub web_token_access: Option<WebKeyAccess>,
     pub web_allow_writes: bool,
     pub web_allow_power_off: bool,
+    pub web_keys: BTreeMap<String, WebKeyConfig>,
 }
 
 impl Default for AgentConfig {
@@ -87,8 +133,10 @@ impl Default for AgentConfig {
             web_enabled: false,
             web_bind: "127.0.0.1:6547".to_string(),
             web_token_file: None,
+            web_token_access: None,
             web_allow_writes: false,
             web_allow_power_off: false,
+            web_keys: BTreeMap::new(),
         }
     }
 }
@@ -174,10 +222,31 @@ impl AgentConfig {
             })?;
         }
 
+        for (name, key) in &self.web_keys {
+            if name.is_empty()
+                || !name
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+            {
+                return Err(app_error(format!(
+                    "web auth key name {name:?} must contain only letters, numbers, '-' or '_'"
+                )));
+            }
+            if key.token_file.is_none() {
+                return Err(app_error(format!(
+                    "web.auth.keys.{name}.token_file is required"
+                )));
+            }
+        }
+
         Ok(())
     }
 
     fn apply(&mut self, key: &str, value: &str) -> AppResult<()> {
+        if let Some(key) = key.strip_prefix("web.auth.keys.") {
+            return self.apply_web_key(key, value);
+        }
+
         match key {
             "ups.driver" | "agent.driver" | "driver" => {
                 self.ups_driver = UpsDriverKind::parse(value)?
@@ -287,6 +356,9 @@ impl AgentConfig {
             "web.auth.token_file" | "web.token_file" | "web_token_file" => {
                 self.web_token_file = non_empty_path(value)
             }
+            "web.auth.access" | "web.auth.permission" | "web.auth.permissions" => {
+                self.web_token_access = Some(WebKeyAccess::parse(value)?)
+            }
             "web.allow_writes" | "web.allow_write" | "web_allow_writes" | "web_allow_write" => {
                 self.web_allow_writes = parse_bool(value)?
             }
@@ -302,6 +374,25 @@ impl AgentConfig {
             _ => return Err(app_error(format!("unknown config key: {key}"))),
         }
 
+        Ok(())
+    }
+
+    fn apply_web_key(&mut self, key: &str, value: &str) -> AppResult<()> {
+        let (name, field) = key.rsplit_once('.').ok_or_else(|| {
+            app_error(format!(
+                "invalid web auth key setting web.auth.keys.{key}: expected a key name and field"
+            ))
+        })?;
+        let entry = self.web_keys.entry(name.to_string()).or_default();
+        match field {
+            "token_file" => entry.token_file = non_empty_path(value),
+            "access" | "permission" | "permissions" => entry.access = WebKeyAccess::parse(value)?,
+            _ => {
+                return Err(app_error(format!(
+                    "unknown web auth key setting: web.auth.keys.{key}"
+                )))
+            }
+        }
         Ok(())
     }
 
@@ -346,7 +437,11 @@ fn apply_toml_value(config: &mut AgentConfig, prefix: &str, value: &toml::Value)
 }
 
 fn normalize_key(section: &str, raw_key: &str) -> String {
-    let key = raw_key.trim().to_ascii_lowercase().replace('-', "_");
+    let key = if section == "web.auth.keys" {
+        raw_key.trim().to_string()
+    } else {
+        raw_key.trim().to_ascii_lowercase().replace('-', "_")
+    };
     if section.is_empty() || key.contains('.') {
         key
     } else {
@@ -675,10 +770,74 @@ mod tests {
             r#"
             [web.auth]
             mode = "bearer"
+            token_file = "/tmp/default.token"
+            access = "write"
             "#,
         )
         .unwrap();
 
         assert!(!config.web_enabled);
+        assert_eq!(config.web_token_access, Some(WebKeyAccess::Write));
+    }
+
+    #[test]
+    fn parses_named_web_keys_with_independent_access() {
+        let config = AgentConfig::from_toml_str(
+            r#"
+            [web.auth.keys.viewer]
+            token_file = "/etc/openapc/keys/viewer.token"
+            access = "read-only"
+
+            [web.auth.keys.operator]
+            token_file = "/etc/openapc/keys/operator.token"
+            access = "write"
+
+            [web.auth.keys.admin]
+            token_file = "/etc/openapc/keys/admin.token"
+            access = "power-off"
+
+            [web.auth.keys.maintenance-admin]
+            token_file = "/etc/openapc/keys/maintenance-admin.token"
+            access = "write"
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(config.web_keys.len(), 4);
+        assert_eq!(config.web_keys["viewer"].access, WebKeyAccess::ReadOnly);
+        assert_eq!(config.web_keys["operator"].access, WebKeyAccess::Write);
+        assert_eq!(config.web_keys["admin"].access, WebKeyAccess::PowerOff);
+        assert_eq!(
+            config.web_keys["maintenance-admin"].access,
+            WebKeyAccess::Write
+        );
+        assert_eq!(
+            config.web_keys["admin"].token_file,
+            Some(PathBuf::from("/etc/openapc/keys/admin.token"))
+        );
+    }
+
+    #[test]
+    fn rejects_incomplete_or_invalid_web_keys() {
+        let missing_file = AgentConfig::from_toml_str(
+            r#"
+            [web.auth.keys.viewer]
+            access = "read-only"
+            "#,
+        )
+        .unwrap_err();
+        assert!(missing_file.to_string().contains("token_file is required"));
+
+        let invalid_access = AgentConfig::from_toml_str(
+            r#"
+            [web.auth.keys.viewer]
+            token_file = "/tmp/viewer.token"
+            access = "owner"
+            "#,
+        )
+        .unwrap_err();
+        assert!(invalid_access
+            .to_string()
+            .contains("read-only, write, or power-off"));
     }
 }

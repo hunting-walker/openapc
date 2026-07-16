@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use axum::extract::{Path, State};
+use axum::extract::{Extension, Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use serde::Serialize;
@@ -10,7 +10,7 @@ use serde::Serialize;
 use crate::config::AgentConfig;
 use crate::AppResult;
 
-use super::{require_api_writes, ApiError, ApiState, WriteSettingRequest};
+use super::{require_api_writes, ApiError, ApiState, AuthenticatedKey, WriteSettingRequest};
 
 static CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
@@ -48,10 +48,11 @@ pub(super) async fn read_general_config_setting(
 
 pub(super) async fn write_general_config_setting(
     State(state): State<Arc<ApiState>>,
+    Extension(key): Extension<AuthenticatedKey>,
     Path(name): Path<String>,
     Json(body): Json<WriteSettingRequest>,
 ) -> Result<Json<GeneralConfigWriteResponse>, ApiError> {
-    require_api_writes(&state.config())?;
+    require_api_writes(&state.config(), &key)?;
     let _write_guard = CONFIG_WRITE_LOCK.lock().map_err(|_| {
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -581,7 +582,8 @@ impl ConfigResponse {
                 enabled: config.web_enabled,
                 bind: config.web_bind.clone(),
                 token_configured: std::env::var_os("OPENAPC_API_TOKEN_FILE").is_some()
-                    || config.web_token_file.is_some(),
+                    || config.web_token_file.is_some()
+                    || !config.web_keys.is_empty(),
                 allow_writes: config.web_allow_writes,
                 allow_power_off: config.web_allow_power_off,
             },
