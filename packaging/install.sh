@@ -71,6 +71,7 @@ fi
 
 install -Dm644 README.md "$DOCDIR/README.md"
 install -Dm644 packaging/README.md "$DOCDIR/deployment.md"
+install -Dm644 packaging/openapc.toml.example "$DOCDIR/openapc.toml.example"
 install -Dm644 packaging/openapc-agent.service "$SERVICE_FILE"
 
 if command -v systemctl >/dev/null 2>&1; then

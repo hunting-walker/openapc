@@ -52,6 +52,7 @@ fi
 install -Dm644 packaging/openapc.toml.example "$PKG_ROOT/etc/openapc/openapc.toml"
 install -Dm644 README.md "$PKG_ROOT/usr/share/doc/openapc/README.md"
 install -Dm644 packaging/README.md "$PKG_ROOT/usr/share/doc/openapc/deployment.md"
+install -Dm644 packaging/openapc.toml.example "$PKG_ROOT/usr/share/doc/openapc/openapc.toml.example"
 install -d -m755 "$PKG_ROOT/var/log/openapc"
 
 cat >"$PKG_ROOT/usr/share/doc/openapc/copyright" <<'EOF'

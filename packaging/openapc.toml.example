@@ -1,65 +1,117 @@
+# OpenAPC packaged configuration.
+#
+# Active values form a conservative USB setup. Optional settings are commented
+# out. Manual edits take effect after restarting openapc-agent.service.
+
 [ups]
+# Driver options: "usb" (normal hardware default), "serial", or "mock".
 driver = "usb"
 
-# Optional. If omitted, OpenAPC auto-detects the first APC USB hiddev device.
-# usb_hiddev = "/dev/usb/hiddev0"
+# Optional for driver = "usb". Omit to auto-detect the first APC USB device.
+# A hiddev path uses standard HID; a hidraw path uses the MicroLink protocol.
+# usb_device = "/dev/usb/hiddev0"
+# usb_device = "/dev/hidraw0"
+#
+# Advanced MicroLink hidraw settings. Leave these at their defaults unless the
+# device requires a different report layout.
+# usb_report_id = 0
+# usb_report_size = 64
+#
+# Required for driver = "serial". When serial_baud is omitted, OpenAPC probes
+# MicroLink at 9600 and 57600 baud, then UPSLink at 2400 baud. Setting 2400
+# selects UPSLink directly.
+# serial_port = "/dev/ttyUSB0"
+# serial_baud = 57600
+#
+# Optional for driver = "mock". The file contains key=value snapshot fields
+# such as line_state, battery_capacity_percent, runtime_remaining_secs, and
+# load_percent. Omit it to use the built-in online mock snapshot.
+# mock_state_file = "/etc/openapc/mock-ups.state"
 
-# Shutdown trigger thresholds.
+# Shutdown thresholds apply while the UPS is on battery. Either threshold can
+# trigger the shutdown policy after two consecutive low samples.
+# low_runtime_secs: non-negative remaining-runtime threshold, in seconds.
 low_runtime_secs = 300
+# low_battery_percent: inclusive threshold from 0 through 100.
 low_battery_percent = 15
+# output_load_threshold_percent: event-only threshold from 20 through 100.
 # OpenAPC records an output-load event when the current UPS load exceeds this
 # threshold. This does not control shutdown or UPS output power.
 output_load_threshold_percent = 100
 
-# Optional. After host shutdown is queued, request UPS output shutdown after
-# this delay. Set this longer than shutdown.grace_secs and long enough for
+# Optional UPS output shutdown during the automatic host shutdown sequence.
+# This is attempted only when both turn_off_on_shutdown and shutdown.execute
+# are true. Keep the delay longer than shutdown.grace_secs and long enough for
 # the host to halt cleanly.
 turn_off_on_shutdown = false
 turn_off_delay_secs = 120
 
 [shutdown]
-# Keep this disabled for dry-run testing. Set to true for production.
+# Dangerous: true permits /sbin/shutdown to halt the host. Keep false for
+# probing and dry-run validation.
 execute = false
+# Base delay after low battery/runtime is confirmed and before shutdown starts.
 delay_secs = 60
-# Host shutdown is first queued this far into the future, then OpenAPC requests
-# UPS delayed output shutdown, then OpenAPC asks the host to shut down now.
+# Additional safety interval used by the shutdown sequence and queued host
+# shutdown command.
 grace_secs = 10
 
 [agent]
+# Polling interval in seconds. Must be at least 1.
 poll_interval_secs = 5
 
 [events]
 # Persistent event log. The web API restores recent events from this file on
-# startup.
+# startup. Comment this setting out for in-memory-only events.
 event_log = "/var/log/openapc/events.log"
 
 [history]
 # Persistent telemetry history for dashboard charts. The web API restores this
 # file on startup so browser downtime or agent restarts do not collapse the
-# chart to endpoint-only lines.
+# chart to endpoint-only lines. Comment it out for in-memory-only history.
 log_file = "/var/log/openapc/history.jsonl"
-# Retain dashboard telemetry history for this many hours.
+# Retain dashboard telemetry history for this many hours. Must be at least 1.
 retention_hours = 24
 
 [notify]
+# false disables terminal broadcasts. true sends agent notifications to all
+# logged-in users through the system wall command. Event logging is unaffected.
 all = false
 
 [web]
-# Local REST API. Keep local-only unless explicitly exposing the API.
+# Local dashboard REST API. false disables all web endpoints.
 enabled = true
+# Socket address in IP:port form. Keep loopback-only unless a trusted reverse
+# proxy or equivalent network controls protect the API.
 bind = "127.0.0.1:6547"
+# Global safety cap for configuration, event, diagnostic, and reset mutations.
+# The authenticated key must also have "write" or "power-off" access.
 allow_writes = false
+# Separate global safety cap for the UPS output-shutdown API. This endpoint can
+# remove UPS output power and does not depend on shutdown.execute.
+# The authenticated key must also have "power-off" access.
 allow_power_off = false
 
 [web.auth]
+# The only supported authentication mode is "bearer".
 mode = "bearer"
-# The systemd unit loads this file via LoadCredential and exposes it through
-# OPENAPC_API_TOKEN_FILE. Non-systemd runs can read this path directly.
+# This legacy token is exposed as key name "default". The packaged systemd unit
+# loads it through LoadCredential; OPENAPC_API_TOKEN_FILE takes precedence over
+# this path. Non-systemd runs read this path directly.
 token_file = "/etc/openapc/api.token"
+# Access options are hierarchical:
+#   "read-only" = GET endpoints only
+#   "write"     = read plus ordinary mutations when allow_writes is true
+#   "power-off" = write plus UPS output shutdown when allow_power_off is true
+# Keep this explicit. If omitted for the legacy token, access is derived from
+# the global switches for compatibility with older configurations.
 access = "read-only"
 
-# Optional named keys. Their access is additionally limited by the global
-# allow_writes and allow_power_off switches above.
+# Optional named keys provide independent access levels. Key names may contain
+# ASCII letters, numbers, '-' and '_'. Each token_file must contain one
+# non-empty token; use root ownership and mode 0600. Duplicate tokens are
+# rejected. A named key with no access setting defaults to "read-only".
+# Restart openapc-agent after adding or changing key files.
 # [web.auth.keys.viewer]
 # token_file = "/etc/openapc/keys/viewer.token"
 # access = "read-only"

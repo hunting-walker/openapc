@@ -781,6 +781,18 @@ mod tests {
     }
 
     #[test]
+    fn parses_packaged_example_config() {
+        let config = AgentConfig::from_toml_str(include_str!("../packaging/openapc.toml.example"))
+            .expect("packaged example config");
+
+        assert_eq!(config.ups_driver, UpsDriverKind::Usb);
+        assert!(!config.execute_shutdown);
+        assert!(config.web_enabled);
+        assert_eq!(config.web_token_access, Some(WebKeyAccess::ReadOnly));
+        assert!(config.web_keys.is_empty());
+    }
+
+    #[test]
     fn parses_named_web_keys_with_independent_access() {
         let config = AgentConfig::from_toml_str(
             r#"

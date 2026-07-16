@@ -35,6 +35,9 @@ generates `/etc/openapc/api.token` if missing. It also creates
 `/etc/openapc/keys` for named key files and `/var/log/openapc` for the default
 persistent event and telemetry logs.
 Existing config and token files are preserved.
+The fully annotated configuration reference is installed as
+`/usr/local/share/doc/openapc/openapc.toml.example`, so an existing config can
+be compared with new options after an upgrade.
 
 The local REST API is enabled in the packaged example config on PowerChute's
 familiar local port:
@@ -204,6 +207,9 @@ during an upgrade, `postinst` restarts it so the new binary and restored
 telemetry history logic take effect. The package marks
 `/etc/openapc/openapc.toml` as a conffile, and `postinst` creates
 `/etc/openapc/api.token` with mode `0600` if it does not already exist.
+The latest annotated reference is always available at
+`/usr/share/doc/openapc/openapc.toml.example`, even when dpkg preserves a
+locally modified conffile.
 
 ## Enabling Real Shutdown
 

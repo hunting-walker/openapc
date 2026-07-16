@@ -119,6 +119,10 @@ If `execute = false`, UPS output power-off is skipped even when
 
 ## Example Config
 
+The complete annotated reference, including driver-specific and optional
+settings, is [packaging/openapc.toml.example](packaging/openapc.toml.example).
+Packaged installations also place it under the OpenAPC documentation directory.
+
 ```toml
 [ups]
 driver = "usb"
@@ -166,7 +170,9 @@ allow_writes = false
 allow_power_off = false
 
 [web.auth]
+mode = "bearer"
 token_file = "/etc/openapc/api.token"
+access = "read-only"
 ```
 
 Run with a config file:
