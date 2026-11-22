@@ -2,6 +2,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::AgentConfig;
 use crate::events::{Event, EventKind, EventLogger};
+use crate::notify::NotificationDispatcher;
 use crate::shutdown::{self, PlannedCommand, ShutdownOperation, ShutdownRequest};
 use crate::ups::{LineState, UpsDriver, UpsSnapshot};
 use crate::AppResult;
@@ -10,6 +11,13 @@ use super::state::now_secs;
 use super::{SharedAgentState, SharedShutdownStatus, ShutdownStatusKind};
 
 const LOW_THRESHOLD_CONFIRMATION_SAMPLES: u8 = 2;
+
+pub(super) struct ShutdownContext<'a> {
+    pub(super) config: &'a AgentConfig,
+    pub(super) logger: &'a EventLogger,
+    pub(super) dispatcher: &'a NotificationDispatcher,
+    pub(super) shared_state: Option<&'a SharedAgentState>,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PendingShutdown {
@@ -27,22 +35,20 @@ pub(super) enum ShutdownState {
 }
 
 pub(super) fn update_shutdown_state<D: UpsDriver>(
-    config: &AgentConfig,
-    logger: &EventLogger,
+    context: &ShutdownContext<'_>,
     driver: &mut D,
     snapshot: &UpsSnapshot,
     thresholds: LowThresholdObservations,
     state: &mut ShutdownState,
-    shared_state: Option<&SharedAgentState>,
 ) -> AppResult<()> {
     match *state {
         ShutdownState::Pending(_) if snapshot.line_state == LineState::Online => {
-            logger.log(&Event::new(
+            context.logger.log(&Event::new(
                 EventKind::Info,
                 "shutdown cancelled because UPS input power is online",
             ))?;
             *state = ShutdownState::Idle;
-            publish_shutdown_state(shared_state, *state);
+            publish_shutdown_state(context.shared_state, *state);
         }
         _ => {}
     }
@@ -51,27 +57,27 @@ pub(super) fn update_shutdown_state<D: UpsDriver>(
         ShutdownState::Idle
             if should_shutdown(snapshot, thresholds.battery, thresholds.runtime) =>
         {
-            *state = ShutdownState::Pending(schedule_shutdown(config, logger)?);
-            publish_shutdown_state(shared_state, *state);
+            *state = ShutdownState::Pending(schedule_shutdown(context, snapshot)?);
+            publish_shutdown_state(context.shared_state, *state);
         }
         ShutdownState::Pending(plan) if Instant::now() >= plan.due_at => {
             if should_shutdown(snapshot, thresholds.battery, thresholds.runtime) {
-                match start_shutdown(config, logger, driver) {
+                match start_shutdown(context, driver, snapshot) {
                     Ok(()) => {
                         *state = ShutdownState::Started;
-                        publish_shutdown_state(shared_state, *state);
+                        publish_shutdown_state(context.shared_state, *state);
                     }
                     Err(err) => {
-                        logger.log(&Event::new(
+                        context.logger.log(&Event::new(
                             EventKind::Info,
                             format!("shutdown execution failed; will retry if thresholds remain low: {err}"),
                         ))?;
                         *state = ShutdownState::Idle;
-                        publish_shutdown_state(shared_state, *state);
+                        publish_shutdown_state(context.shared_state, *state);
                     }
                 }
             } else {
-                logger.log(&Event::new(
+                context.logger.log(&Event::new(
                     EventKind::Info,
                     format!(
                         "shutdown cancelled after {} second delay because thresholds recovered",
@@ -79,7 +85,7 @@ pub(super) fn update_shutdown_state<D: UpsDriver>(
                     ),
                 ))?;
                 *state = ShutdownState::Idle;
-                publish_shutdown_state(shared_state, *state);
+                publish_shutdown_state(context.shared_state, *state);
             }
         }
         _ => {}
@@ -172,23 +178,28 @@ pub(super) fn should_shutdown(
     low_battery.confirmed_low || low_runtime.confirmed_low
 }
 
-fn schedule_shutdown(config: &AgentConfig, logger: &EventLogger) -> AppResult<PendingShutdown> {
+fn schedule_shutdown(
+    context: &ShutdownContext<'_>,
+    snapshot: &UpsSnapshot,
+) -> AppResult<PendingShutdown> {
     let request = ShutdownRequest {
-        delay_secs: config.shutdown_delay_secs,
-        grace_secs: config.shutdown_grace_secs,
+        delay_secs: context.config.shutdown_delay_secs,
+        grace_secs: context.config.shutdown_grace_secs,
         message: "OpenAPC has initiated a system shutdown.".to_string(),
-        execute: config.execute_shutdown,
+        execute: context.config.execute_shutdown,
         operation: ShutdownOperation::Halt,
     };
 
     let total_delay_secs = request.delay_secs.saturating_add(request.grace_secs);
-    logger.log(&Event::new(
+    let event = Event::new(
         EventKind::ShutdownScheduled,
         format!(
             "shutdown scheduled in {} seconds (execute={})",
             total_delay_secs, request.execute
         ),
-    ))?;
+    );
+    context.logger.log(&event)?;
+    context.dispatcher.dispatch_event(&event, Some(snapshot));
 
     let scheduled_at_secs = now_secs();
     Ok(PendingShutdown {
@@ -200,13 +211,15 @@ fn schedule_shutdown(config: &AgentConfig, logger: &EventLogger) -> AppResult<Pe
 }
 
 fn start_shutdown<D: UpsDriver>(
-    config: &AgentConfig,
-    logger: &EventLogger,
+    context: &ShutdownContext<'_>,
     driver: &mut D,
+    snapshot: &UpsSnapshot,
 ) -> AppResult<()> {
     start_shutdown_with_executor(
-        config,
-        logger,
+        context.config,
+        context.logger,
+        context.dispatcher,
+        Some(snapshot),
         driver,
         shutdown::schedule_host_shutdown,
         shutdown::execute_now,
@@ -216,6 +229,8 @@ fn start_shutdown<D: UpsDriver>(
 pub(super) fn start_shutdown_with_executor<D: UpsDriver>(
     config: &AgentConfig,
     logger: &EventLogger,
+    dispatcher: &NotificationDispatcher,
+    snapshot: Option<&UpsSnapshot>,
     driver: &mut D,
     queue_shutdown: impl FnOnce(&ShutdownRequest) -> AppResult<PlannedCommand>,
     execute_shutdown: impl FnOnce(&ShutdownRequest) -> AppResult<PlannedCommand>,
@@ -228,10 +243,12 @@ pub(super) fn start_shutdown_with_executor<D: UpsDriver>(
         operation: ShutdownOperation::Halt,
     };
 
-    logger.log(&Event::new(
+    let event = Event::new(
         EventKind::ShutdownStarted,
         format!("shutdown command starting (execute={})", request.execute),
-    ))?;
+    );
+    logger.log(&event)?;
+    dispatcher.dispatch_event(&event, snapshot);
 
     let planned = queue_shutdown(&request)?;
     logger.log(&Event::new(

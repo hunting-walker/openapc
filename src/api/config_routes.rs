@@ -577,6 +577,10 @@ impl ConfigResponse {
             },
             notify: NotifyConfigResponse {
                 all: config.notify_all,
+                hostname: config.notify_hostname.clone(),
+                timeout_secs: config.notify_timeout_secs,
+                cooldown_secs: config.notify_cooldown_secs,
+                channels: notify_channels_from_config(config),
             },
             web: WebConfigResponse {
                 enabled: config.web_enabled,
@@ -631,6 +635,67 @@ pub(super) struct ShutdownConfigResponse {
 #[derive(Debug, Serialize)]
 pub(super) struct NotifyConfigResponse {
     all: bool,
+    hostname: Option<String>,
+    timeout_secs: u64,
+    cooldown_secs: u64,
+    channels: Vec<NotifyChannelConfigResponse>,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct NotifyChannelConfigResponse {
+    name: String,
+    kind: &'static str,
+    enabled: bool,
+    detail: String,
+    events: Vec<String>,
+    cooldown_secs: u64,
+}
+
+fn notify_channels_from_config(config: &AgentConfig) -> Vec<NotifyChannelConfigResponse> {
+    let mut channels = Vec::with_capacity(
+        config.notify_webhooks.len() + config.notify_commands.len() + config.notify_emails.len(),
+    );
+
+    for webhook in &config.notify_webhooks {
+        channels.push(NotifyChannelConfigResponse {
+            name: webhook.name.clone(),
+            kind: "webhook",
+            enabled: webhook.enabled,
+            detail: format!("preset={}", webhook.preset.as_str()),
+            events: webhook.events.iter().map(ToString::to_string).collect(),
+            cooldown_secs: webhook.cooldown_secs.unwrap_or(config.notify_cooldown_secs),
+        });
+    }
+
+    for command in &config.notify_commands {
+        channels.push(NotifyChannelConfigResponse {
+            name: command.name.clone(),
+            kind: "command",
+            enabled: command.enabled,
+            detail: command.program.clone(),
+            events: command.events.iter().map(ToString::to_string).collect(),
+            cooldown_secs: command.cooldown_secs.unwrap_or(config.notify_cooldown_secs),
+        });
+    }
+
+    for email in &config.notify_emails {
+        channels.push(NotifyChannelConfigResponse {
+            name: email.name.clone(),
+            kind: "email",
+            enabled: email.enabled,
+            detail: format!(
+                "{}:{} ({}, {} recipient(s))",
+                email.host,
+                email.effective_port(),
+                email.security.as_str(),
+                email.to.len()
+            ),
+            events: email.events.iter().map(ToString::to_string).collect(),
+            cooldown_secs: email.cooldown_secs.unwrap_or(config.notify_cooldown_secs),
+        });
+    }
+
+    channels
 }
 
 #[derive(Debug, Serialize)]

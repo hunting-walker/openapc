@@ -277,7 +277,33 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
 
 curl -X DELETE -H "Authorization: Bearer $TOKEN" \
   http://127.0.0.1:6547/api/v1/ups/runtime-calibrations/current
+
+curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"channel":"bark"}' \
+  http://127.0.0.1:6547/api/v1/notify/test
 ```
+
+## External Notifications
+
+Beyond local event logs and optional `wall` broadcasts, `openapc-agent` can
+deliver power and shutdown alerts asynchronously through three channel types
+configured in `openapc.toml` (see [packaging/openapc.toml.example](packaging/openapc.toml.example)
+for full examples):
+
+- **Webhooks (`[[notify.webhooks]]`)**: supports `generic` (structured JSON),
+  `bark`, `ntfy`, `gotify`, `wecom`, `feishu`, `dingtalk`, `discord`, `slack`,
+  and `telegram` presets, plus `url_file` / `bearer_token_file` secret loading.
+- **Command / script hooks (`[[notify.commands]]`)**: runs external scripts with
+  enforced timeout and `OPENAPC_*` event/snapshot environment variables.
+- **SMTP email (`[[notify.emails]]`)**: supports `starttls`, `tls` (SMTPS),
+  and plain local relays, with `password_file` secret loading.
+
+External delivery runs on a dedicated non-blocking background worker with
+per-channel cooldowns so unreachable networks during a power outage never delay
+polling or host shutdown. Initial startup `online` samples are suppressed while
+recoveries from `on_battery` or `communication_lost` notify normally. Use
+`POST /api/v1/notify/test` (or the **Send test** buttons in Settings) to verify
+channels ahead of time.
 
 `/api/v1/health` reports `starting`, `healthy`, `degraded`, or `stale`. It also
 includes the current line state, snapshot age, and the last successful UPS

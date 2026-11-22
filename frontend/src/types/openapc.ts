@@ -130,6 +130,10 @@ export interface ConfigResponse {
   }
   notify: {
     all: boolean
+    hostname?: string | null
+    timeout_secs?: number
+    cooldown_secs?: number
+    channels?: NotifyChannelConfigResponse[]
   }
   web: {
     enabled: boolean
@@ -222,4 +226,25 @@ export interface TestCommandResponse {
   written: number
   current: number | null
   status: string
+}
+
+export interface NotifyChannelConfigResponse {
+  name: string
+  kind: 'webhook' | 'command' | 'email'
+  enabled: boolean
+  detail: string
+  events: string[]
+  cooldown_secs: number
+}
+
+export interface NotifyChannelDeliveryResult {
+  name: string
+  kind: 'webhook' | 'command' | 'email'
+  ok: boolean
+  error: string | null
+  duration_ms: number
+}
+
+export interface NotifyTestResponse {
+  results: NotifyChannelDeliveryResult[]
 }

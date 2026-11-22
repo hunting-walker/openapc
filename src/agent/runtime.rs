@@ -3,12 +3,13 @@ use std::time::Duration;
 
 use crate::config::AgentConfig;
 use crate::events::{Event, EventKind, EventLogger};
-use crate::notify::{Notifier, NotifyTarget};
+use crate::notify::{NotificationDispatcher, Notifier, NotifyTarget};
 use crate::ups::{LineState, UpsDriver, UpsSnapshot};
 use crate::AppResult;
 
 use super::shutdown_policy::{
-    update_shutdown_state, LowThresholdObservations, LowThresholdState, ShutdownState,
+    update_shutdown_state, LowThresholdObservations, LowThresholdState, ShutdownContext,
+    ShutdownState,
 };
 use super::SharedAgentState;
 
@@ -20,9 +21,19 @@ pub fn run_agent<D: UpsDriver>(
     notify_target: NotifyTarget,
     once: bool,
 ) -> AppResult<()> {
-    run_agent_with_state(config, driver, logger, notifier, notify_target, once, None)
+    run_agent_with_state(
+        config,
+        driver,
+        logger,
+        notifier,
+        notify_target,
+        once,
+        None,
+        NotificationDispatcher::disabled(),
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_agent_with_state<D: UpsDriver>(
     config: AgentConfig,
     mut driver: D,
@@ -31,6 +42,7 @@ pub(super) fn run_agent_with_state<D: UpsDriver>(
     notify_target: NotifyTarget,
     once: bool,
     shared_state: Option<SharedAgentState>,
+    dispatcher: NotificationDispatcher,
 ) -> AppResult<()> {
     let mut shutdown_state = ShutdownState::Idle;
     let mut previous: Option<UpsSnapshot> = None;
@@ -61,12 +73,18 @@ pub(super) fn run_agent_with_state<D: UpsDriver>(
                 if let Some(shared_state) = &shared_state {
                     shared_state.set_communication_lost(driver.name(), &message);
                 }
+                let state_context = StateEventContext {
+                    config: &current_config,
+                    logger: &logger,
+                    notifier: &notifier,
+                    notify_target: &current_notify_target,
+                    dispatcher: &dispatcher,
+                };
                 emit_line_state_event(
-                    &logger,
-                    &notifier,
-                    &current_notify_target,
+                    &state_context,
                     &mut previous_line_state,
                     LineState::Unknown,
+                    None,
                     message,
                 )?;
                 if once {
@@ -100,6 +118,7 @@ pub(super) fn run_agent_with_state<D: UpsDriver>(
                 logger: &logger,
                 notifier: &notifier,
                 notify_target: &current_notify_target,
+                dispatcher: &dispatcher,
             },
             previous.as_ref(),
             &mut previous_line_state,
@@ -108,13 +127,16 @@ pub(super) fn run_agent_with_state<D: UpsDriver>(
         )?;
 
         update_shutdown_state(
-            &current_config,
-            &logger,
+            &ShutdownContext {
+                config: &current_config,
+                logger: &logger,
+                dispatcher: &dispatcher,
+                shared_state: shared_state.as_ref(),
+            },
             &mut driver,
             &snapshot,
             thresholds,
             &mut shutdown_state,
-            shared_state.as_ref(),
         )?;
 
         previous = Some(snapshot);
@@ -142,6 +164,7 @@ pub(super) struct StateEventContext<'a> {
     pub(super) logger: &'a EventLogger,
     pub(super) notifier: &'a Notifier,
     pub(super) notify_target: &'a NotifyTarget,
+    pub(super) dispatcher: &'a NotificationDispatcher,
 }
 
 pub(super) fn emit_state_events(
@@ -152,32 +175,35 @@ pub(super) fn emit_state_events(
     current: &UpsSnapshot,
 ) -> AppResult<()> {
     emit_line_state_event(
-        context.logger,
-        context.notifier,
-        context.notify_target,
+        context,
         previous_line_state,
         current.line_state,
+        Some(current),
         "UPS line state is unknown",
     )?;
 
     if thresholds.battery.crossed_low {
-        context.logger.log(&Event::new(
+        let event = Event::new(
             EventKind::LowBattery,
             format!(
                 "UPS battery capacity is {}%",
                 current.battery_capacity_percent.unwrap_or(0)
             ),
-        ))?;
+        );
+        context.logger.log(&event)?;
+        context.dispatcher.dispatch_event(&event, Some(current));
     }
 
     if thresholds.runtime.crossed_low {
-        context.logger.log(&Event::new(
+        let event = Event::new(
             EventKind::RuntimeLow,
             format!(
                 "UPS runtime remaining is {} seconds",
                 current.runtime_remaining_secs.unwrap_or(0)
             ),
-        ))?;
+        );
+        context.logger.log(&event)?;
+        context.dispatcher.dispatch_event(&event, Some(current));
     }
 
     if crossed_upper_percent_threshold(
@@ -185,25 +211,26 @@ pub(super) fn emit_state_events(
         current.load_percent,
         context.config.output_load_threshold_percent,
     ) {
-        context.logger.log(&Event::new(
+        let event = Event::new(
             EventKind::OutputLoadHigh,
             format!(
                 "UPS output load is {}%; event threshold is >{}%",
                 current.load_percent.unwrap_or(0),
                 context.config.output_load_threshold_percent
             ),
-        ))?;
+        );
+        context.logger.log(&event)?;
+        context.dispatcher.dispatch_event(&event, Some(current));
     }
 
     Ok(())
 }
 
 pub(super) fn emit_line_state_event(
-    logger: &EventLogger,
-    notifier: &Notifier,
-    notify_target: &NotifyTarget,
+    context: &StateEventContext<'_>,
     previous_line_state: &mut Option<LineState>,
     current_line_state: LineState,
+    snapshot: Option<&UpsSnapshot>,
     unknown_message: impl Into<String>,
 ) -> AppResult<()> {
     if previous_line_state
@@ -213,20 +240,31 @@ pub(super) fn emit_line_state_event(
         return Ok(());
     }
 
+    let was_previous = *previous_line_state;
     *previous_line_state = Some(current_line_state);
     match current_line_state {
         LineState::Online => {
             let event = Event::new(EventKind::Online, "UPS input power is online");
-            logger.log(&event)?;
+            context.logger.log(&event)?;
+            if matches!(
+                was_previous,
+                Some(LineState::OnBattery | LineState::Unknown)
+            ) {
+                context.dispatcher.dispatch_event(&event, snapshot);
+            }
         }
         LineState::OnBattery => {
             let event = Event::new(EventKind::OnBattery, "UPS is running on battery");
-            logger.log(&event)?;
-            let _ = notifier.notify(notify_target, "OpenAPC", &event.message);
+            context.logger.log(&event)?;
+            let _ = context
+                .notifier
+                .notify(context.notify_target, "OpenAPC", &event.message);
+            context.dispatcher.dispatch_event(&event, snapshot);
         }
         LineState::Unknown => {
             let event = Event::new(EventKind::CommunicationLost, unknown_message);
-            logger.log(&event)?;
+            context.logger.log(&event)?;
+            context.dispatcher.dispatch_event(&event, snapshot);
         }
     }
 

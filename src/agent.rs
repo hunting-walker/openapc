@@ -8,7 +8,7 @@ use crate::config::{AgentConfig, UpsDriverKind};
 #[cfg(test)]
 use crate::events::EventHistory;
 use crate::events::{Event, EventKind, EventLogger};
-use crate::notify::{Notifier, NotifyTarget};
+use crate::notify::{NotificationDispatcher, Notifier, NotifyTarget};
 #[cfg(test)]
 use crate::shutdown;
 #[cfg(test)]
@@ -232,6 +232,7 @@ pub fn run_from_options(options: AgentOptions) -> AppResult<()> {
     }
 
     let notifier = Notifier::default();
+    let dispatcher = NotificationDispatcher::from_config(&config);
     let target = if config.notify_all {
         NotifyTarget::All
     } else {
@@ -246,6 +247,7 @@ pub fn run_from_options(options: AgentOptions) -> AppResult<()> {
         target,
         options.once,
         Some(shared_state),
+        dispatcher,
     )
 }
 
@@ -517,6 +519,7 @@ mod tests {
         let history = EventHistory::default();
         let logger = EventLogger::new(None).with_history(history.clone());
         let notifier = Notifier::disabled();
+        let dispatcher = NotificationDispatcher::disabled();
         let target = NotifyTarget::Users(Vec::new());
         let mut previous_line_state = Some(LineState::Online);
         let previous = UpsSnapshot {
@@ -542,6 +545,7 @@ mod tests {
                 logger: &logger,
                 notifier: &notifier,
                 notify_target: &target,
+                dispatcher: &dispatcher,
             },
             Some(&previous),
             &mut previous_line_state,
@@ -565,6 +569,7 @@ mod tests {
         let history = EventHistory::default();
         let logger = EventLogger::new(None).with_history(history.clone());
         let notifier = Notifier::disabled();
+        let dispatcher = NotificationDispatcher::disabled();
         let target = NotifyTarget::Users(Vec::new());
         let mut previous_line_state = Some(LineState::Online);
         let previous = UpsSnapshot {
@@ -593,6 +598,7 @@ mod tests {
                 logger: &logger,
                 notifier: &notifier,
                 notify_target: &target,
+                dispatcher: &dispatcher,
             },
             Some(&previous),
             &mut previous_line_state,
@@ -616,6 +622,7 @@ mod tests {
         let history = EventHistory::default();
         let logger = EventLogger::new(None).with_history(history.clone());
         let notifier = Notifier::disabled();
+        let dispatcher = NotificationDispatcher::disabled();
         let target = NotifyTarget::Users(Vec::new());
         let mut previous_line_state = Some(LineState::Online);
         let previous = UpsSnapshot {
@@ -639,6 +646,7 @@ mod tests {
                 logger: &logger,
                 notifier: &notifier,
                 notify_target: &target,
+                dispatcher: &dispatcher,
             },
             Some(&previous),
             &mut previous_line_state,
@@ -662,6 +670,7 @@ mod tests {
         let history = EventHistory::default();
         let logger = EventLogger::new(None).with_history(history.clone());
         let notifier = Notifier::disabled();
+        let dispatcher = NotificationDispatcher::disabled();
         let target = NotifyTarget::Users(Vec::new());
         let mut previous_line_state = Some(LineState::Online);
         let previous = UpsSnapshot {
@@ -687,6 +696,7 @@ mod tests {
                 logger: &logger,
                 notifier: &notifier,
                 notify_target: &target,
+                dispatcher: &dispatcher,
             },
             Some(&previous),
             &mut previous_line_state,
@@ -934,27 +944,34 @@ mod tests {
 
     #[test]
     fn communication_lost_event_fires_only_on_line_state_transition() {
+        let config = AgentConfig::default();
         let history = EventHistory::default();
         let logger = EventLogger::new(None).with_history(history.clone());
         let notifier = Notifier::disabled();
+        let dispatcher = NotificationDispatcher::disabled();
         let target = NotifyTarget::Users(Vec::new());
+        let context = StateEventContext {
+            config: &config,
+            logger: &logger,
+            notifier: &notifier,
+            notify_target: &target,
+            dispatcher: &dispatcher,
+        };
         let mut previous_line_state = None;
 
         emit_line_state_event(
-            &logger,
-            &notifier,
-            &target,
+            &context,
             &mut previous_line_state,
             LineState::Unknown,
+            None,
             "UPS snapshot failed: disconnected",
         )
         .expect("first lost event");
         emit_line_state_event(
-            &logger,
-            &notifier,
-            &target,
+            &context,
             &mut previous_line_state,
             LineState::Unknown,
+            None,
             "UPS snapshot failed: still disconnected",
         )
         .expect("duplicate lost event");
@@ -967,27 +984,34 @@ mod tests {
 
     #[test]
     fn online_event_fires_once_when_communication_recovers() {
+        let config = AgentConfig::default();
         let history = EventHistory::default();
         let logger = EventLogger::new(None).with_history(history.clone());
         let notifier = Notifier::disabled();
+        let dispatcher = NotificationDispatcher::disabled();
         let target = NotifyTarget::Users(Vec::new());
+        let context = StateEventContext {
+            config: &config,
+            logger: &logger,
+            notifier: &notifier,
+            notify_target: &target,
+            dispatcher: &dispatcher,
+        };
         let mut previous_line_state = Some(LineState::Unknown);
 
         emit_line_state_event(
-            &logger,
-            &notifier,
-            &target,
+            &context,
             &mut previous_line_state,
             LineState::Online,
+            None,
             "UPS snapshot failed",
         )
         .expect("online event");
         emit_line_state_event(
-            &logger,
-            &notifier,
-            &target,
+            &context,
             &mut previous_line_state,
             LineState::Online,
+            None,
             "UPS snapshot failed",
         )
         .expect("duplicate online event");
@@ -995,6 +1019,89 @@ mod tests {
         let events = history.recent(10);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, EventKind::Online);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_notification_skips_initial_online_and_fires_on_outage_and_recovery() {
+        let log_file = std::env::temp_dir().join(format!(
+            "openapc-ext-notify-recovery-{}.log",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&log_file);
+
+        let config = AgentConfig {
+            notify_cooldown_secs: 0,
+            notify_commands: vec![crate::config::CommandNotifyConfig {
+                name: "record".to_string(),
+                enabled: true,
+                program: "/bin/sh".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    format!(
+                        "printf '%s\\n' \"$OPENAPC_EVENT_KIND\" >> '{}'",
+                        log_file.display()
+                    ),
+                ],
+                events: vec![EventKind::Online, EventKind::OnBattery],
+                timeout_secs: Some(5),
+                cooldown_secs: Some(0),
+            }],
+            ..AgentConfig::default()
+        };
+        let history = EventHistory::default();
+        let logger = EventLogger::new(None).with_history(history);
+        let notifier = Notifier::disabled();
+        let dispatcher = NotificationDispatcher::from_config(&config);
+        let target = NotifyTarget::Users(Vec::new());
+        let context = StateEventContext {
+            config: &config,
+            logger: &logger,
+            notifier: &notifier,
+            notify_target: &target,
+            dispatcher: &dispatcher,
+        };
+        let mut previous_line_state = None;
+
+        emit_line_state_event(
+            &context,
+            &mut previous_line_state,
+            LineState::Online,
+            None,
+            "unknown",
+        )
+        .expect("initial online");
+        emit_line_state_event(
+            &context,
+            &mut previous_line_state,
+            LineState::OnBattery,
+            None,
+            "unknown",
+        )
+        .expect("on battery");
+        emit_line_state_event(
+            &context,
+            &mut previous_line_state,
+            LineState::Online,
+            None,
+            "unknown",
+        )
+        .expect("recovered online");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut lines = Vec::new();
+        while std::time::Instant::now() < deadline {
+            if let Ok(contents) = std::fs::read_to_string(&log_file) {
+                lines = contents.lines().map(str::to_string).collect();
+                if lines.len() >= 2 {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+
+        assert_eq!(lines, vec!["on_battery", "online"]);
+        let _ = std::fs::remove_file(&log_file);
     }
 
     fn temp_history_log_path(name: &str) -> PathBuf {
@@ -1016,6 +1123,7 @@ mod tests {
         };
 
         let logger = EventLogger::new(None);
+        let dispatcher = NotificationDispatcher::disabled();
         let operations = Arc::new(RwLock::new(Vec::new()));
         let mut driver = RecordingUpsDriver {
             operations: operations.clone(),
@@ -1025,6 +1133,8 @@ mod tests {
         start_shutdown_with_executor(
             &config,
             &logger,
+            &dispatcher,
+            None,
             &mut driver,
             {
                 let operations = operations.clone();

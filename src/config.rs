@@ -5,6 +5,13 @@ use std::path::{Path, PathBuf};
 
 use crate::{app_error, AppResult};
 
+mod notify;
+
+pub use notify::{
+    default_external_notify_events, CommandNotifyConfig, EmailNotifyConfig, EmailSecurity,
+    WebhookNotifyConfig, WebhookPreset, DEFAULT_NOTIFY_COOLDOWN_SECS, DEFAULT_NOTIFY_TIMEOUT_SECS,
+};
+
 pub const DEFAULT_HISTORY_RETENTION_HOURS: u64 = 24;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +104,12 @@ pub struct AgentConfig {
     pub usb_report_id: u8,
     pub usb_report_size: usize,
     pub notify_all: bool,
+    pub notify_hostname: Option<String>,
+    pub notify_timeout_secs: u64,
+    pub notify_cooldown_secs: u64,
+    pub notify_webhooks: Vec<WebhookNotifyConfig>,
+    pub notify_commands: Vec<CommandNotifyConfig>,
+    pub notify_emails: Vec<EmailNotifyConfig>,
     pub execute_shutdown: bool,
     pub web_enabled: bool,
     pub web_bind: String,
@@ -130,6 +143,12 @@ impl Default for AgentConfig {
             usb_report_id: 0,
             usb_report_size: 64,
             notify_all: false,
+            notify_hostname: None,
+            notify_timeout_secs: DEFAULT_NOTIFY_TIMEOUT_SECS,
+            notify_cooldown_secs: DEFAULT_NOTIFY_COOLDOWN_SECS,
+            notify_webhooks: Vec::new(),
+            notify_commands: Vec::new(),
+            notify_emails: Vec::new(),
             execute_shutdown: false,
             web_enabled: false,
             web_bind: "127.0.0.1:6547".to_string(),
@@ -238,6 +257,8 @@ impl AgentConfig {
                 )));
             }
         }
+
+        notify::validate_notify_config(self)?;
 
         Ok(())
     }
@@ -351,6 +372,15 @@ impl AgentConfig {
                 self.usb_report_size = parse_usize(value)?
             }
             "notify.all" | "notify_all" => self.notify_all = parse_bool(value)?,
+            "notify.hostname" | "notify_hostname" => {
+                self.notify_hostname = non_empty_string_option(value)
+            }
+            "notify.timeout_secs" | "notify.timeout" | "notify_timeout_secs" => {
+                self.notify_timeout_secs = parse_u64(value)?
+            }
+            "notify.cooldown_secs" | "notify.cooldown" | "notify_cooldown_secs" => {
+                self.notify_cooldown_secs = parse_u64(value)?
+            }
             "web.enabled" | "web_enable" | "web_enabled" => self.web_enabled = parse_bool(value)?,
             "web.bind" | "web_bind" | "web.binds" | "web_binds" => {
                 self.web_bind = parse_web_bind_list(value)?
@@ -469,6 +499,18 @@ fn apply_toml_value(config: &mut AgentConfig, prefix: &str, value: &toml::Value)
             config.apply(prefix, &value.to_string())
         }
         toml::Value::Boolean(value) => config.apply(prefix, if *value { "true" } else { "false" }),
+        toml::Value::Array(items) if prefix == "notify.webhooks" => {
+            config.notify_webhooks = notify::parse_webhooks_toml(items)?;
+            Ok(())
+        }
+        toml::Value::Array(items) if prefix == "notify.commands" => {
+            config.notify_commands = notify::parse_commands_toml(items)?;
+            Ok(())
+        }
+        toml::Value::Array(items) if prefix == "notify.emails" => {
+            config.notify_emails = notify::parse_emails_toml(items)?;
+            Ok(())
+        }
         toml::Value::Array(items)
             if matches!(prefix, "web.bind" | "web_bind" | "web.binds" | "web_binds") =>
         {
@@ -548,6 +590,15 @@ fn non_empty_path(value: &str) -> Option<PathBuf> {
         None
     } else {
         Some(PathBuf::from(value))
+    }
+}
+
+fn non_empty_string_option(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
     }
 }
 
@@ -981,5 +1032,125 @@ mod tests {
         )
         .unwrap_err();
         assert!(empty.to_string().contains("at least one IP:port"));
+    }
+
+    #[test]
+    fn parses_external_notification_channels_from_toml() {
+        let config = AgentConfig::from_toml_str(
+            r#"
+            [notify]
+            all = false
+            hostname = "nas-01"
+            timeout_secs = 10
+            cooldown_secs = 30
+
+            [[notify.webhooks]]
+            name = "bark"
+            preset = "bark"
+            url_file = "/etc/openapc/notify/bark.url"
+            events = ["on_battery", "online", "shutdown_started"]
+            cooldown_secs = 15
+
+            [[notify.webhooks]]
+            name = "tg"
+            preset = "telegram"
+            url = "https://api.telegram.org/bot123/sendMessage"
+            chat_id = "987654"
+            headers = { X-Custom = "ok" }
+
+            [[notify.commands]]
+            name = "hook"
+            program = "/usr/local/bin/notify.sh"
+            args = ["--urgent"]
+            timeout_secs = 12
+
+            [[notify.emails]]
+            name = "ops"
+            host = "smtp.example.com"
+            port = 465
+            security = "tls"
+            username = "alerts@example.com"
+            password_file = "/etc/openapc/notify/smtp.pass"
+            from = "OpenAPC <alerts@example.com>"
+            to = ["admin@example.com", "backup@example.com"]
+            subject_prefix = "[NAS]"
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(config.notify_hostname.as_deref(), Some("nas-01"));
+        assert_eq!(config.notify_timeout_secs, 10);
+        assert_eq!(config.notify_cooldown_secs, 30);
+        assert_eq!(config.notify_webhooks.len(), 2);
+        assert_eq!(config.notify_webhooks[0].preset, WebhookPreset::Bark);
+        assert_eq!(config.notify_webhooks[0].cooldown_secs, Some(15));
+        assert_eq!(config.notify_webhooks[0].events.len(), 3);
+        assert_eq!(config.notify_webhooks[1].preset, WebhookPreset::Telegram);
+        assert_eq!(config.notify_webhooks[1].chat_id.as_deref(), Some("987654"));
+        assert_eq!(config.notify_webhooks[1].headers["X-Custom"], "ok");
+        assert_eq!(config.notify_commands.len(), 1);
+        assert_eq!(
+            config.notify_commands[0].program,
+            "/usr/local/bin/notify.sh"
+        );
+        assert_eq!(config.notify_commands[0].args, vec!["--urgent"]);
+        assert_eq!(config.notify_emails.len(), 1);
+        assert_eq!(config.notify_emails[0].security, EmailSecurity::Tls);
+        assert_eq!(config.notify_emails[0].effective_port(), 465);
+        assert_eq!(config.notify_emails[0].to.len(), 2);
+    }
+
+    #[test]
+    fn rejects_invalid_external_notification_configs() {
+        let dup = AgentConfig::from_toml_str(
+            r#"
+            [[notify.webhooks]]
+            name = "alerts"
+            url = "https://example.invalid/hook"
+
+            [[notify.commands]]
+            name = "alerts"
+            program = "/bin/true"
+            "#,
+        )
+        .unwrap_err();
+        assert!(dup
+            .to_string()
+            .contains("duplicate notification channel name"));
+
+        let bad_tg = AgentConfig::from_toml_str(
+            r#"
+            [[notify.webhooks]]
+            name = "tg"
+            preset = "telegram"
+            url = "https://api.telegram.org/bot123/sendMessage"
+            "#,
+        )
+        .unwrap_err();
+        assert!(bad_tg.to_string().contains("chat_id is required"));
+
+        let bad_email = AgentConfig::from_toml_str(
+            r#"
+            [[notify.emails]]
+            name = "ops"
+            host = "smtp.example.com"
+            from = "alerts@example.com"
+            to = ["admin@example.com"]
+            password_file = "/tmp/pass"
+            "#,
+        )
+        .unwrap_err();
+        assert!(bad_email.to_string().contains("username is required"));
+
+        let bad_event = AgentConfig::from_toml_str(
+            r#"
+            [[notify.commands]]
+            name = "hook"
+            program = "/bin/true"
+            events = ["nonexistent_event"]
+            "#,
+        )
+        .unwrap_err();
+        assert!(bad_event.to_string().contains("unknown event kind"));
     }
 }

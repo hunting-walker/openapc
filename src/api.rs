@@ -22,6 +22,7 @@ mod auth;
 mod config_routes;
 mod event_routes;
 mod health;
+mod notify_routes;
 mod ui;
 mod ups_routes;
 
@@ -42,6 +43,7 @@ use event_routes::{EventReadRequest, EventsQuery};
 #[cfg(test)]
 use health::classify_health;
 use health::health;
+use notify_routes::send_test_notification;
 use ui::FrontendAssets;
 #[cfg(test)]
 use ups_routes::require_api_power_off;
@@ -156,6 +158,7 @@ fn api_router(state: Arc<ApiState>) -> Router {
         .route("/events", get(list_events).delete(delete_all_events))
         .route("/events/read", post(mark_all_events_read))
         .route("/events/{id}", delete(delete_event).put(update_event_read))
+        .route("/notify/test", post(send_test_notification))
         .route("/ups/snapshot", get(snapshot))
         .route("/ups/history", get(history))
         .route("/ups/energy-resets", post(create_energy_reset))
@@ -1252,6 +1255,82 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(token_path);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn notify_test_endpoint_enforces_writes_and_reports_channel_results() {
+        let mut config = AgentConfig {
+            web_enabled: true,
+            web_allow_writes: false,
+            notify_webhooks: vec![crate::config::WebhookNotifyConfig {
+                name: "secret-hook".to_string(),
+                enabled: false,
+                preset: crate::config::WebhookPreset::Bark,
+                url: Some("https://api.day.app/SUPER_SECRET_DEVICE_KEY".to_string()),
+                url_file: None,
+                bearer_token: Some("SUPER_SECRET_TOKEN".to_string()),
+                bearer_token_file: None,
+                chat_id: None,
+                headers: std::collections::BTreeMap::new(),
+                events: crate::config::default_external_notify_events(),
+                timeout_secs: Some(5),
+                cooldown_secs: Some(60),
+            }],
+            notify_commands: vec![crate::config::CommandNotifyConfig {
+                name: "ok-cmd".to_string(),
+                enabled: true,
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), "exit 0".to_string()],
+                events: crate::config::default_external_notify_events(),
+                timeout_secs: Some(5),
+                cooldown_secs: Some(0),
+            }],
+            ..AgentConfig::default()
+        };
+
+        let addr_ro = spawn_test_router(config.clone(), FrontendAssets::None).await;
+        let (status, _, body) = send_http_request(
+            addr_ro,
+            "GET /api/v1/config HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(body.contains("\"name\":\"secret-hook\""));
+        assert!(body.contains("\"detail\":\"preset=bark\""));
+        assert!(!body.contains("SUPER_SECRET_DEVICE_KEY"));
+        assert!(!body.contains("SUPER_SECRET_TOKEN"));
+
+        let (status, _, _) = send_http_request(
+            addr_ro,
+            "POST /api/v1/notify/test HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 403);
+
+        config.web_allow_writes = true;
+        let addr_rw = spawn_test_router(config, FrontendAssets::None).await;
+        let (status, _, body) = send_http_request(
+            addr_rw,
+            "POST /api/v1/notify/test HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(body.contains("\"name\":\"ok-cmd\""));
+        assert!(body.contains("\"ok\":true"));
+
+        let payload = r#"{"channel":"missing"}"#;
+        let (status, _, body) = send_http_request(
+            addr_rw,
+            &format!(
+                "POST /api/v1/notify/test HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            ),
+        )
+        .await;
+        assert_eq!(status, 404);
+        assert!(body.contains("unknown notification channel"));
     }
 
     #[cfg(feature = "embedded-ui")]

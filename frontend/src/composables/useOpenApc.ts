@@ -89,6 +89,7 @@ const _useOpenApc = () => {
   })
   const canWrite = computed(() => authSession.value?.can_write ?? false)
   const canPowerOff = computed(() => authSession.value?.can_power_off ?? false)
+  const notifyChannels = computed(() => config.value?.notify.channels ?? [])
   const {
     events,
     eventsError,
@@ -115,7 +116,8 @@ const _useOpenApc = () => {
     confirmPowerOff,
     runTestCommand,
     scheduleOutputShutdown,
-    resetEnergyCounter
+    resetEnergyCounter,
+    sendTestNotification
   } = useOpenApcControls({
     client,
     canWrite,
@@ -628,6 +630,7 @@ const _useOpenApc = () => {
     snapshotLineState,
     canWrite,
     canPowerOff,
+    notifyChannels,
     unreadEventCount,
     metricCards,
     dashboardStatus,
@@ -670,6 +673,7 @@ const _useOpenApc = () => {
     runTestCommand,
     scheduleOutputShutdown,
     resetEnergyCounter,
+    sendTestNotification,
     eventId,
     isEventRead,
     markEventRead,

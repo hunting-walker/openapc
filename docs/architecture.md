@@ -20,9 +20,18 @@ src/
 │   ├── config_routes.rs  Configuration reads, validation and atomic writes
 │   ├── event_routes.rs   Event queries and mutations
 │   ├── health.rs         Agent and UPS health reporting
+│   ├── notify_routes.rs  External notification test delivery endpoint
 │   ├── ui.rs             Built-in static directory and embedded SPA frontend hosting
 │   └── ups_routes.rs     UPS telemetry, tests, calibration and power controls
+├── config.rs             Agent configuration loader, validation and public re-exports
+├── config/
+│   └── notify.rs         Webhook, command hook and SMTP notification configuration
 ├── events.rs             Event model and persistent event history
+├── notify.rs             Local broadcasts and async external notification dispatcher
+├── notify/
+│   ├── command.rs        Timeout-enforced external script/command notification hook
+│   ├── email.rs          SMTP/STARTTLS/SMTPS email delivery
+│   └── webhook.rs        HTTP webhook delivery and platform presets
 ├── persistence.rs        Atomic file replacement shared by persistence code
 ├── microlink.rs          MicroLink protocol implementation
 ├── upslink.rs            UPSLink protocol implementation

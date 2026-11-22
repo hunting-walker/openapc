@@ -1,0 +1,393 @@
+use std::time::Duration;
+
+use reqwest::blocking::Client;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use serde_json::{json, Value};
+
+use crate::config::{WebhookNotifyConfig, WebhookPreset};
+use crate::{app_error, AppResult};
+
+use super::{read_secret_file, NotificationPayload};
+
+pub(super) fn send_webhook(
+    config: &WebhookNotifyConfig,
+    payload: &NotificationPayload,
+    timeout: Duration,
+) -> AppResult<()> {
+    let url = resolve_webhook_url(config)?;
+    let bearer_token = resolve_bearer_token(config)?;
+    let client = Client::builder()
+        .timeout(timeout)
+        .build()
+        .map_err(|err| app_error(format!("failed to create webhook HTTP client: {err}")))?;
+
+    let mut headers = HeaderMap::new();
+    for (name, value) in &config.headers {
+        let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|err| {
+            app_error(format!(
+                "invalid webhook header name {name:?} on channel {}: {err}",
+                config.name
+            ))
+        })?;
+        let header_value = HeaderValue::from_str(value).map_err(|err| {
+            app_error(format!(
+                "invalid webhook header value for {name:?} on channel {}: {err}",
+                config.name
+            ))
+        })?;
+        headers.insert(header_name, header_value);
+    }
+    if let Some(token) = bearer_token {
+        let auth_value = HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|err| app_error(format!("invalid webhook bearer token header: {err}")))?;
+        headers.insert(AUTHORIZATION, auth_value);
+    }
+
+    let request = match build_webhook_body(config, payload) {
+        WebhookBody::Json(body) => client.post(&url).headers(headers).json(&body),
+        WebhookBody::PlainText {
+            body,
+            extra_headers,
+        } => {
+            for (name, value) in extra_headers {
+                if let (Ok(header_name), Ok(header_value)) = (
+                    HeaderName::from_bytes(name.as_bytes()),
+                    HeaderValue::from_str(&value),
+                ) {
+                    headers.entry(header_name).or_insert(header_value);
+                }
+            }
+            headers
+                .entry(CONTENT_TYPE)
+                .or_insert(HeaderValue::from_static("text/plain; charset=utf-8"));
+            client.post(&url).headers(headers).body(body)
+        }
+    };
+
+    let response = request
+        .send()
+        .map_err(|err| app_error(format!("webhook request failed: {}", err.without_url())))?;
+
+    let status = response.status();
+    if status.is_success() {
+        Ok(())
+    } else {
+        let text = response.text().unwrap_or_default();
+        let snippet = summarize_body(&text);
+        if snippet.is_empty() {
+            Err(app_error(format!(
+                "webhook returned HTTP {}",
+                status.as_u16()
+            )))
+        } else {
+            Err(app_error(format!(
+                "webhook returned HTTP {}: {snippet}",
+                status.as_u16()
+            )))
+        }
+    }
+}
+
+enum WebhookBody {
+    Json(Value),
+    PlainText {
+        body: String,
+        extra_headers: Vec<(&'static str, String)>,
+    },
+}
+
+fn build_webhook_body(config: &WebhookNotifyConfig, payload: &NotificationPayload) -> WebhookBody {
+    let summary = payload.summary();
+    match config.preset {
+        WebhookPreset::Generic => WebhookBody::Json(build_generic_payload(payload, &summary)),
+        WebhookPreset::Bark => WebhookBody::Json(json!({
+            "title": payload.title,
+            "body": summary,
+            "group": "OpenAPC",
+        })),
+        WebhookPreset::Ntfy => {
+            let priority = match payload.severity {
+                "error" => "urgent",
+                "warning" => "high",
+                _ => "default",
+            };
+            let tags = match payload.severity {
+                "error" => "rotating_light,zap",
+                "warning" => "warning,zap",
+                "success" => "white_check_mark,zap",
+                _ => "bell",
+            };
+            WebhookBody::PlainText {
+                body: summary,
+                extra_headers: vec![
+                    ("Title", payload.title.clone()),
+                    ("Priority", priority.to_string()),
+                    ("Tags", tags.to_string()),
+                ],
+            }
+        }
+        WebhookPreset::Gotify => {
+            let priority = match payload.severity {
+                "error" => 8,
+                "warning" => 5,
+                _ => 2,
+            };
+            WebhookBody::Json(json!({
+                "title": payload.title,
+                "message": summary,
+                "priority": priority,
+            }))
+        }
+        WebhookPreset::WeCom => WebhookBody::Json(json!({
+            "msgtype": "markdown",
+            "markdown": {
+                "content": format!("**{}**\n{}", payload.title, summary),
+            }
+        })),
+        WebhookPreset::Feishu => WebhookBody::Json(json!({
+            "msg_type": "text",
+            "content": {
+                "text": format!("{}\n\n{}", payload.title, summary),
+            }
+        })),
+        WebhookPreset::DingTalk => WebhookBody::Json(json!({
+            "msgtype": "text",
+            "text": {
+                "content": format!("{}\n\n{}", payload.title, summary),
+            }
+        })),
+        WebhookPreset::Discord => WebhookBody::Json(json!({
+            "content": format!("**{}**\n```text\n{}\n```", payload.title, summary),
+        })),
+        WebhookPreset::Slack => WebhookBody::Json(json!({
+            "text": format!("*{}*\n```{}```", payload.title, summary),
+        })),
+        WebhookPreset::Telegram => {
+            let text = format!("{}\n\n{}", payload.title, summary);
+            match &config.chat_id {
+                Some(chat_id) => WebhookBody::Json(json!({
+                    "chat_id": chat_id,
+                    "text": text,
+                })),
+                None => WebhookBody::Json(json!({ "text": text })),
+            }
+        }
+    }
+}
+
+fn build_generic_payload(payload: &NotificationPayload, summary: &str) -> Value {
+    let ups = payload.snapshot.as_ref().map(|snapshot| {
+        json!({
+            "line_state": snapshot.line_state.to_string(),
+            "model": snapshot.model,
+            "serial": snapshot.serial,
+            "battery_capacity_percent": snapshot.battery_capacity_percent,
+            "battery_voltage_volts": snapshot.battery_voltage_volts,
+            "runtime_remaining_secs": snapshot.runtime_remaining_secs,
+            "load_percent": snapshot.load_percent,
+        })
+    });
+    json!({
+        "service": "openapc",
+        "hostname": payload.hostname,
+        "event": payload.event_kind,
+        "severity": payload.severity,
+        "title": payload.title,
+        "message": payload.message,
+        "summary": summary,
+        "timestamp_secs": payload.timestamp_secs,
+        "ups": ups,
+    })
+}
+
+fn resolve_webhook_url(config: &WebhookNotifyConfig) -> AppResult<String> {
+    let url = if let Some(path) = &config.url_file {
+        read_secret_file(path)?
+    } else if let Some(url) = &config.url {
+        url.trim().to_string()
+    } else {
+        return Err(app_error(format!(
+            "webhook channel {} has no url or url_file configured",
+            config.name
+        )));
+    };
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(app_error(format!(
+            "webhook channel {} URL must start with http:// or https://",
+            config.name
+        )));
+    }
+    Ok(url)
+}
+
+fn resolve_bearer_token(config: &WebhookNotifyConfig) -> AppResult<Option<String>> {
+    if let Some(path) = &config.bearer_token_file {
+        Ok(Some(read_secret_file(path)?))
+    } else {
+        Ok(config.bearer_token.clone())
+    }
+}
+
+fn summarize_body(text: &str) -> String {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.len() > 160 {
+        format!("{}...", &normalized[..157])
+    } else {
+        normalized
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::thread;
+
+    use crate::events::{Event, EventKind};
+    use crate::ups::{LineState, UpsSnapshot};
+
+    use super::*;
+
+    fn sample_payload() -> NotificationPayload {
+        let event = Event::with_timestamp(1_760_000_000, EventKind::OnBattery, "UPS is on battery");
+        let snapshot = UpsSnapshot {
+            line_state: LineState::OnBattery,
+            battery_capacity_percent: Some(82),
+            runtime_remaining_secs: Some(900),
+            load_percent: Some(25),
+            model: Some("Back-UPS BK650M2_CH".to_string()),
+            ..UpsSnapshot::default()
+        };
+        NotificationPayload::from_event(&event, "nas-01", Some(&snapshot))
+    }
+
+    fn sample_config(preset: WebhookPreset, url: String) -> WebhookNotifyConfig {
+        WebhookNotifyConfig {
+            name: "test".to_string(),
+            enabled: true,
+            preset,
+            url: Some(url),
+            url_file: None,
+            bearer_token: Some("secret-token".to_string()),
+            bearer_token_file: None,
+            chat_id: Some("12345".to_string()),
+            headers: BTreeMap::new(),
+            events: vec![EventKind::OnBattery],
+            timeout_secs: Some(5),
+            cooldown_secs: Some(0),
+        }
+    }
+
+    #[test]
+    fn builds_expected_payloads_for_presets() {
+        let payload = sample_payload();
+        for preset in [
+            WebhookPreset::Generic,
+            WebhookPreset::Bark,
+            WebhookPreset::Gotify,
+            WebhookPreset::WeCom,
+            WebhookPreset::Feishu,
+            WebhookPreset::DingTalk,
+            WebhookPreset::Discord,
+            WebhookPreset::Slack,
+            WebhookPreset::Telegram,
+        ] {
+            let cfg = sample_config(preset, "http://127.0.0.1/hook".to_string());
+            match build_webhook_body(&cfg, &payload) {
+                WebhookBody::Json(value) => {
+                    let rendered = value.to_string();
+                    assert!(
+                        rendered.contains("nas-01"),
+                        "preset {preset:?} missing host"
+                    );
+                }
+                WebhookBody::PlainText { .. } => panic!("expected JSON for {preset:?}"),
+            }
+        }
+
+        let ntfy_cfg = sample_config(WebhookPreset::Ntfy, "http://127.0.0.1/topic".to_string());
+        match build_webhook_body(&ntfy_cfg, &payload) {
+            WebhookBody::PlainText {
+                body,
+                extra_headers,
+            } => {
+                assert!(body.contains("82%"));
+                assert!(extra_headers
+                    .iter()
+                    .any(|(k, v)| *k == "Priority" && v == "high"));
+            }
+            WebhookBody::Json(_) => panic!("expected plain text for ntfy"),
+        }
+    }
+
+    #[test]
+    fn delivers_webhook_over_http_with_bearer_header_and_handles_http_errors() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock webhook server");
+        let addr = listener.local_addr().expect("mock webhook addr");
+        let (tx, rx) = mpsc::channel();
+
+        let handle = thread::spawn(move || {
+            for response_status in ["200 OK", "500 Internal Server Error"] {
+                let (mut stream, _) = listener.accept().expect("accept webhook request");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .expect("set read timeout");
+                let req = read_full_http_request(&mut stream);
+                tx.send(req).expect("send captured request");
+                let resp = format!(
+                    "HTTP/1.1 {response_status}\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody"
+                );
+                stream.write_all(resp.as_bytes()).expect("write response");
+            }
+        });
+
+        let cfg = sample_config(WebhookPreset::Generic, format!("http://{addr}/notify"));
+        let payload = sample_payload();
+        send_webhook(&cfg, &payload, Duration::from_secs(3)).expect("first webhook succeeds");
+        let captured = rx.recv().expect("captured request");
+        assert!(captured
+            .to_ascii_lowercase()
+            .contains("authorization: bearer secret-token"));
+        assert!(captured.contains("\"event\":\"on_battery\""));
+        assert!(captured.contains("\"battery_capacity_percent\":82"));
+
+        let err = send_webhook(&cfg, &payload, Duration::from_secs(3))
+            .expect_err("second webhook should fail with 500");
+        assert!(err.to_string().contains("500"));
+        let _ = rx.recv();
+        handle.join().expect("join mock webhook server");
+    }
+
+    fn read_full_http_request(stream: &mut std::net::TcpStream) -> String {
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let header_end = loop {
+            let read = stream.read(&mut chunk).expect("read webhook headers");
+            assert!(read > 0, "unexpected EOF while reading webhook headers");
+            raw.extend_from_slice(&chunk[..read]);
+            if let Some(pos) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let header_text = String::from_utf8_lossy(&raw[..header_end]);
+        let content_length = header_text
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                if name.eq_ignore_ascii_case("content-length") {
+                    value.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        while raw.len() < header_end + content_length {
+            let read = stream.read(&mut chunk).expect("read webhook body");
+            assert!(read > 0, "unexpected EOF while reading webhook body");
+            raw.extend_from_slice(&chunk[..read]);
+        }
+        String::from_utf8_lossy(&raw).into_owned()
+    }
+}

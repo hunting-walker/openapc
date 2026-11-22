@@ -8,6 +8,8 @@ const {
   error,
   actionResult,
   settingsError,
+  canWrite,
+  notifyChannels,
   generalConfigSettings,
   generalConfigDrafts,
   generalSettings,
@@ -25,6 +27,7 @@ const {
   settingAvailabilityColor,
   writeGeneralConfigSetting,
   writeSetting,
+  sendTestNotification,
   refreshGeneralConfigSettings,
   refreshSettings,
   openSettingsDomain
@@ -142,6 +145,68 @@ function browseDomain(domain: string) {
           <div class="font-medium text-highlighted">
             No OpenAPC general settings loaded
           </div>
+        </div>
+      </div>
+    </UPageCard>
+
+    <UPageCard
+      title="External notifications"
+      description="Webhook, command hook, and SMTP email channels configured in openapc.toml."
+      variant="naked"
+      orientation="horizontal"
+      class="mb-4 mt-8"
+    >
+      <UButton
+        v-if="notifyChannels.some(channel => channel.enabled)"
+        icon="i-lucide-send"
+        label="Test all enabled"
+        color="neutral"
+        variant="soft"
+        :disabled="!canWrite"
+        :loading="loading"
+        class="w-fit lg:ms-auto"
+        @click="sendTestNotification()"
+      />
+    </UPageCard>
+
+    <UPageCard variant="subtle" :ui="{ container: 'divide-y divide-default' }">
+      <UFormField
+        v-for="channel in notifyChannels"
+        :key="channel.name"
+        :name="channel.name"
+        :label="channel.name"
+        :description="`${channel.detail} · ${channel.events.length} events · ${channel.cooldown_secs}s cooldown`"
+        class="flex max-sm:flex-col justify-between items-start gap-4"
+      >
+        <div class="flex flex-wrap items-center justify-end gap-2">
+          <UBadge color="neutral" variant="subtle">
+            {{ channel.kind }}
+          </UBadge>
+          <UBadge :color="channel.enabled ? 'success' : 'neutral'" variant="soft">
+            {{ channel.enabled ? 'enabled' : 'disabled' }}
+          </UBadge>
+          <UButton
+            icon="i-lucide-send"
+            color="neutral"
+            variant="soft"
+            :disabled="!canWrite"
+            :loading="loading"
+            @click="sendTestNotification(channel.name)"
+          >
+            Send test
+          </UButton>
+        </div>
+      </UFormField>
+
+      <div v-if="notifyChannels.length === 0" class="grid min-h-32 place-items-center p-8 text-center">
+        <div class="space-y-2">
+          <UIcon name="i-lucide-bell-off" class="mx-auto size-8 text-dimmed" />
+          <div class="font-medium text-highlighted">
+            No external notification channels configured
+          </div>
+          <p class="text-sm text-muted">
+            Configure [[notify.webhooks]], [[notify.commands]], or [[notify.emails]] in openapc.toml and restart openapc-agent.
+          </p>
         </div>
       </div>
     </UPageCard>

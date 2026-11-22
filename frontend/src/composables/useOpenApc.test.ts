@@ -168,6 +168,26 @@ describe('useOpenApc', () => {
     expect(countRequests(fetchMock, '/api/v1/ups/output-shutdowns')).toBe(1)
     expect(store.confirmPowerOff.value).toBe(false)
   })
+
+  it('sends test notification requests only when write access is enabled', async () => {
+    const fetchMock = vi.fn().mockImplementation(successfulApiResponse)
+    vi.stubGlobal('fetch', fetchMock)
+    const store = mountStore()
+    store.tokenDraft.value = 'secret'
+    await store.connect()
+    await nextTick()
+    if (!store.authSession.value) {
+      throw new Error('auth session was not loaded')
+    }
+
+    await store.sendTestNotification('bark')
+    expect(countRequests(fetchMock, '/api/v1/notify/test')).toBe(0)
+
+    store.authSession.value.can_write = true
+    await store.sendTestNotification('bark')
+    expect(countRequests(fetchMock, '/api/v1/notify/test')).toBe(1)
+    expect(store.actionResult.value).toContain('bark (12ms)')
+  })
 })
 
 function mountStore(): OpenApcStore {
@@ -250,6 +270,9 @@ function successfulApiResponse(input: RequestInfo | URL): Promise<Response> {
     '/api/v1/ups/shutdown-target': { target: 'mock', current: 0 },
     '/api/v1/ups/output-shutdowns': {
       target: 'mock', delay_secs: 120, written: 120, current: 120
+    },
+    '/api/v1/notify/test': {
+      results: [{ name: 'bark', kind: 'webhook', ok: true, error: null, duration_ms: 12 }]
     },
     '/api/v1/events': {
       events: [{
