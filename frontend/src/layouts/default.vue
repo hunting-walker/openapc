@@ -62,6 +62,12 @@ const links = computed<NavigationMenuItem[][]>(() => [[{
       open.value = false
     }
   }, {
+    label: 'Notifications',
+    to: '/settings/notifications',
+    onSelect: () => {
+      open.value = false
+    }
+  }, {
     label: 'Controls',
     to: '/settings/controls',
     onSelect: () => {

@@ -188,6 +188,44 @@ describe('useOpenApc', () => {
     expect(countRequests(fetchMock, '/api/v1/notify/test')).toBe(1)
     expect(store.actionResult.value).toContain('bark (12ms)')
   })
+
+  it('loads and saves notification defaults and channels through the notify management API', async () => {
+    const fetchMock = vi.fn().mockImplementation(successfulApiResponse)
+    vi.stubGlobal('fetch', fetchMock)
+    const store = mountStore()
+    store.tokenDraft.value = 'secret'
+    await store.connect()
+    await store.refreshNotifyConfig()
+    await nextTick()
+    if (!store.authSession.value) {
+      throw new Error('auth session was not loaded')
+    }
+
+    expect(store.notifyConfig.value?.effective_hostname).toBe('nas-01')
+    expect(store.notifyChannels.value).toHaveLength(1)
+
+    store.authSession.value.can_write = true
+    store.notifyDefaultsDraft.hostname = 'nas-02'
+    store.notifyDefaultsDraft.timeout_secs = '12'
+    const savedDefaults = await store.saveNotifySettings()
+    expect(savedDefaults).toBe(true)
+    expect(countRequests(fetchMock, '/api/v1/notify/settings')).toBe(1)
+
+    const added = await store.createNotifyChannel({
+      name: 'feishu',
+      kind: 'webhook',
+      enabled: true,
+      events: ['on_battery', 'online'],
+      timeout_secs: null,
+      cooldown_secs: 30,
+      webhook: {
+        preset: 'feishu',
+        url: 'https://open.feishu.cn/open-apis/bot/v2/hook/test'
+      }
+    })
+    expect(added).toBe(true)
+    expect(countRequests(fetchMock, '/api/v1/notify/channels')).toBe(1)
+  })
 })
 
 function mountStore(): OpenApcStore {
@@ -274,6 +312,9 @@ function successfulApiResponse(input: RequestInfo | URL): Promise<Response> {
     '/api/v1/notify/test': {
       results: [{ name: 'bark', kind: 'webhook', ok: true, error: null, duration_ms: 12 }]
     },
+    '/api/v1/notify/config': mockNotifyManagementResponse(),
+    '/api/v1/notify/settings': mockNotifyManagementResponse(),
+    '/api/v1/notify/channels': mockNotifyManagementResponse(),
     '/api/v1/events': {
       events: [{
         id: 'event-1', read: false, timestamp_secs: 1, kind: 'info',
@@ -293,4 +334,43 @@ function jsonResponse(body: unknown, status = 200): Response {
     status,
     headers: { 'Content-Type': 'application/json' }
   })
+}
+
+function mockNotifyManagementResponse() {
+  return {
+    all: false,
+    hostname: 'nas-01',
+    effective_hostname: 'nas-01',
+    timeout_secs: 8,
+    cooldown_secs: 60,
+    persisted: true,
+    available_events: ['online', 'on_battery', 'low_battery'],
+    default_events: ['online', 'on_battery', 'low_battery'],
+    webhook_presets: ['generic', 'feishu', 'bark'],
+    email_securities: ['starttls', 'tls', 'none'],
+    channels: [{
+      name: 'feishu',
+      kind: 'webhook',
+      enabled: true,
+      editable: true,
+      detail: 'preset=feishu · https://open.feishu.cn/...',
+      events: ['online', 'on_battery'],
+      timeout_secs: null,
+      cooldown_secs: 60,
+      effective_cooldown_secs: 60,
+      webhook: {
+        preset: 'feishu',
+        url_configured: true,
+        url_source: 'inline',
+        url_file: null,
+        url_preview: 'https://open.feishu.cn/...',
+        bearer_token_configured: false,
+        bearer_token_file: null,
+        chat_id: null,
+        header_names: []
+      },
+      command: null,
+      email: null
+    }]
+  }
 }

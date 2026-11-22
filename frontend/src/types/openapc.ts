@@ -248,3 +248,99 @@ export interface NotifyChannelDeliveryResult {
 export interface NotifyTestResponse {
   results: NotifyChannelDeliveryResult[]
 }
+
+export interface WebhookChannelDetailResponse {
+  preset: string
+  url_configured: boolean
+  url_source: 'inline' | 'file' | 'none'
+  url_file: string | null
+  url_preview: string | null
+  bearer_token_configured: boolean
+  bearer_token_file: string | null
+  chat_id: string | null
+  header_names: string[]
+}
+
+export interface CommandChannelDetailResponse {
+  program: string
+  args_count: number
+}
+
+export interface EmailChannelDetailResponse {
+  host: string
+  port: number | null
+  effective_port: number
+  security: 'starttls' | 'tls' | 'none'
+  username: string | null
+  password_configured: boolean
+  password_file: string | null
+  from: string
+  to: string[]
+  subject_prefix: string | null
+}
+
+export interface NotifyChannelDetailResponse {
+  name: string
+  kind: 'webhook' | 'command' | 'email'
+  enabled: boolean
+  editable: boolean
+  detail: string
+  events: string[]
+  timeout_secs: number | null
+  cooldown_secs: number | null
+  effective_cooldown_secs: number
+  webhook: WebhookChannelDetailResponse | null
+  command: CommandChannelDetailResponse | null
+  email: EmailChannelDetailResponse | null
+}
+
+export interface NotifyManagementResponse {
+  all: boolean
+  hostname: string | null
+  effective_hostname: string
+  timeout_secs: number
+  cooldown_secs: number
+  persisted: boolean
+  available_events: string[]
+  default_events: string[]
+  webhook_presets: string[]
+  email_securities: string[]
+  channels: NotifyChannelDetailResponse[]
+}
+
+export interface NotifySettingsUpdateRequest {
+  all: boolean
+  hostname: string | null
+  timeout_secs: number
+  cooldown_secs: number
+}
+
+export interface NotifyChannelUpsertRequest {
+  name?: string
+  kind: 'webhook' | 'email'
+  enabled: boolean
+  events: string[]
+  timeout_secs: number | null
+  cooldown_secs: number | null
+  webhook?: {
+    preset: string
+    url?: string
+    url_file?: string
+    bearer_token?: string
+    bearer_token_file?: string
+    clear_bearer_token?: boolean
+    chat_id?: string
+  }
+  email?: {
+    host: string
+    port: number | null
+    security: string
+    username?: string
+    password?: string
+    password_file?: string
+    clear_password?: boolean
+    from: string
+    to: string[]
+    subject_prefix?: string
+  }
+}

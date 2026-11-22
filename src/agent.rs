@@ -232,7 +232,7 @@ pub fn run_from_options(options: AgentOptions) -> AppResult<()> {
     }
 
     let notifier = Notifier::default();
-    let dispatcher = NotificationDispatcher::from_config(&config);
+    let dispatcher = NotificationDispatcher::from_shared_state(shared_state.clone());
     let target = if config.notify_all {
         NotifyTarget::All
     } else {

@@ -4,7 +4,6 @@ import type { ComputedRef, Ref } from 'vue'
 import type { OpenApcApi } from '../api'
 import type {
   EnergyResetResponse,
-  NotifyTestResponse,
   OutputShutdownResponse,
   TestCommandResponse
 } from '../types/openapc'
@@ -85,40 +84,11 @@ export function useOpenApcControls(context: OpenApcControlsContext) {
     context.loading.value = false
   }
 
-  async function sendTestNotification(channel?: string) {
-    if (!context.canWrite.value) {
-      return
-    }
-    context.actionResult.value = ''
-    context.error.value = ''
-    context.loading.value = true
-    try {
-      const response = await context.client.value.post<NotifyTestResponse>(
-        '/api/v1/notify/test',
-        channel ? { channel } : undefined
-      )
-      const failed = response.results.filter(result => !result.ok)
-      if (failed.length === 0) {
-        const names = response.results.map(result => `${result.name} (${result.duration_ms}ms)`).join(', ')
-        context.actionResult.value = `Test notification sent: ${names}`
-      } else {
-        const details = failed
-          .map(result => `${result.name}: ${result.error ?? 'delivery failed'}`)
-          .join('; ')
-        context.error.value = `Notification test failed: ${details}`
-      }
-    } catch (err) {
-      context.error.value = errorMessage(err)
-    }
-    context.loading.value = false
-  }
-
   return {
     shutdownSeconds,
     confirmPowerOff,
     runTestCommand,
     scheduleOutputShutdown,
-    resetEnergyCounter,
-    sendTestNotification
+    resetEnergyCounter
   }
 }

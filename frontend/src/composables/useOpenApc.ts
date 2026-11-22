@@ -20,6 +20,7 @@ import {
 import { useOpenApcEvents } from './useOpenApcEvents'
 import { useOpenApcControls } from './useOpenApcControls'
 import { useOpenApcConnection } from './useOpenApcConnection'
+import { useOpenApcNotifications } from './useOpenApcNotifications'
 import { useOpenApcSettings } from './useOpenApcSettings'
 import type { UiColor } from './useOpenApcSettings'
 export type { EventFilter, EventReadFilter, EventWindow } from './useOpenApcEvents'
@@ -89,7 +90,29 @@ const _useOpenApc = () => {
   })
   const canWrite = computed(() => authSession.value?.can_write ?? false)
   const canPowerOff = computed(() => authSession.value?.can_power_off ?? false)
-  const notifyChannels = computed(() => config.value?.notify.channels ?? [])
+  const {
+    notifyConfig,
+    notifyError,
+    notifyDefaultsDraft,
+    notifyChannels,
+    clearNotifyConfig,
+    refreshNotifyConfig,
+    saveNotifySettings,
+    createNotifyChannel,
+    updateNotifyChannel,
+    toggleNotifyChannel,
+    deleteNotifyChannel,
+    sendTestNotification
+  } = useOpenApcNotifications({
+    client,
+    canWrite,
+    loading,
+    error,
+    actionResult,
+    refreshConfigSummary: async () => {
+      config.value = await client.value.get<ConfigResponse>('/api/v1/config')
+    }
+  })
   const {
     events,
     eventsError,
@@ -116,8 +139,7 @@ const _useOpenApc = () => {
     confirmPowerOff,
     runTestCommand,
     scheduleOutputShutdown,
-    resetEnergyCounter,
-    sendTestNotification
+    resetEnergyCounter
   } = useOpenApcControls({
     client,
     canWrite,
@@ -482,6 +504,7 @@ const _useOpenApc = () => {
     events.value = []
     config.value = null
     authSession.value = null
+    clearNotifyConfig()
     clearSettings()
     shutdownTarget.value = null
     lastRefreshAt.value = null
@@ -556,7 +579,12 @@ const _useOpenApc = () => {
     loading.value = false
 
     if (connected.value) {
-      void Promise.all([refreshSettings(), refreshShutdownTarget(), refreshEvents()])
+      void Promise.all([
+        refreshSettings(),
+        refreshNotifyConfig(),
+        refreshShutdownTarget(),
+        refreshEvents()
+      ])
     }
   }
 
@@ -630,6 +658,9 @@ const _useOpenApc = () => {
     snapshotLineState,
     canWrite,
     canPowerOff,
+    notifyConfig,
+    notifyError,
+    notifyDefaultsDraft,
     notifyChannels,
     unreadEventCount,
     metricCards,
@@ -673,6 +704,12 @@ const _useOpenApc = () => {
     runTestCommand,
     scheduleOutputShutdown,
     resetEnergyCounter,
+    refreshNotifyConfig,
+    saveNotifySettings,
+    createNotifyChannel,
+    updateNotifyChannel,
+    toggleNotifyChannel,
+    deleteNotifyChannel,
     sendTestNotification,
     eventId,
     isEventRead,

@@ -12,7 +12,7 @@ use crate::AppResult;
 
 use super::{require_api_writes, ApiError, ApiState, AuthenticatedKey, WriteSettingRequest};
 
-static CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
+pub(super) static CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 pub(super) async fn config(State(state): State<Arc<ApiState>>) -> Json<ConfigResponse> {
     Json(ConfigResponse::from_config(&state.config()))
@@ -388,12 +388,21 @@ pub(super) fn write_general_config_value(
     setting: &'static GeneralConfigSetting,
     value: &ParsedGeneralConfigValue,
 ) -> AppResult<()> {
+    persist_config_file(path, |contents| {
+        if path.extension().and_then(|value| value.to_str()) == Some("toml") {
+            Ok(rewrite_toml_setting(contents, setting, &value.value))
+        } else {
+            Ok(rewrite_ini_setting(contents, setting, &value.value))
+        }
+    })
+}
+
+pub(super) fn persist_config_file<F>(path: &FsPath, transform: F) -> AppResult<()>
+where
+    F: FnOnce(&str) -> AppResult<String>,
+{
     let contents = fs::read_to_string(path)?;
-    let next = if path.extension().and_then(|value| value.to_str()) == Some("toml") {
-        rewrite_toml_setting(&contents, setting, &value.value)
-    } else {
-        rewrite_ini_setting(&contents, setting, &value.value)
-    };
+    let next = transform(&contents)?;
     validate_config_contents(path, &next)?;
 
     let permissions = fs::metadata(path)?.permissions();
@@ -482,6 +491,27 @@ pub(super) fn rewrite_section_setting(
     lines.push(format!("[{section}]"));
     lines.push(format!("{key} = {value}"));
     join_config_lines(lines, true)
+}
+
+pub(super) fn remove_section_setting(contents: &str, section: &str, key: &str) -> String {
+    let had_trailing_newline = contents.ends_with('\n');
+    let mut lines = Vec::new();
+    let mut current_section = String::new();
+
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            current_section = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+            lines.push(line.to_string());
+            continue;
+        }
+        if current_section == section && setting_line_key(trimmed).as_deref() == Some(key) {
+            continue;
+        }
+        lines.push(line.to_string());
+    }
+
+    join_config_lines(lines, had_trailing_newline)
 }
 
 pub(super) fn setting_line_key(trimmed: &str) -> Option<String> {

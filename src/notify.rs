@@ -4,12 +4,12 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
+use crate::agent::SharedAgentState;
 use crate::config::{AgentConfig, CommandNotifyConfig, EmailNotifyConfig, WebhookNotifyConfig};
 use crate::events::{Event, EventKind};
 use crate::ups::UpsSnapshot;
@@ -270,13 +270,26 @@ impl ExternalChannel {
 }
 
 struct DispatchJob {
-    event_kind: EventKind,
-    payload: NotificationPayload,
+    event: Event,
+    snapshot: Option<UpsSnapshot>,
+}
+
+enum DispatcherConfigSource {
+    Static(Box<AgentConfig>),
+    Shared(SharedAgentState),
+}
+
+impl DispatcherConfigSource {
+    fn current_config(&self) -> AgentConfig {
+        match self {
+            Self::Static(config) => (**config).clone(),
+            Self::Shared(shared) => shared.config(),
+        }
+    }
 }
 
 #[derive(Clone)]
 pub struct NotificationDispatcher {
-    hostname: Arc<str>,
     sender: Option<SyncSender<DispatchJob>>,
 }
 
@@ -288,24 +301,22 @@ impl Default for NotificationDispatcher {
 
 impl NotificationDispatcher {
     pub fn disabled() -> Self {
-        Self {
-            hostname: Arc::from("openapc-host"),
-            sender: None,
-        }
+        Self { sender: None }
     }
 
     pub fn from_config(config: &AgentConfig) -> Self {
-        let hostname = resolve_hostname(config.notify_hostname.as_deref());
         let channels = collect_external_channels(config);
         if !channels.iter().any(ExternalChannel::enabled) {
-            return Self {
-                hostname: Arc::from(hostname),
-                sender: None,
-            };
+            return Self::disabled();
         }
+        Self::spawn_worker(DispatcherConfigSource::Static(Box::new(config.clone())))
+    }
 
-        let default_timeout_secs = config.notify_timeout_secs;
-        let default_cooldown_secs = config.notify_cooldown_secs;
+    pub fn from_shared_state(shared_state: SharedAgentState) -> Self {
+        Self::spawn_worker(DispatcherConfigSource::Shared(shared_state))
+    }
+
+    fn spawn_worker(source: DispatcherConfigSource) -> Self {
         let (sender, receiver) = mpsc::sync_channel::<DispatchJob>(DISPATCH_QUEUE_CAPACITY);
 
         let spawn_result = thread::Builder::new()
@@ -313,16 +324,27 @@ impl NotificationDispatcher {
             .spawn(move || {
                 let mut cooldowns = CooldownTracker::default();
                 while let Ok(job) = receiver.recv() {
-                    let bypass_cooldown = job.event_kind == EventKind::ShutdownStarted;
+                    let config = source.current_config();
+                    let channels = collect_external_channels(&config);
+                    if !channels.iter().any(ExternalChannel::enabled) {
+                        continue;
+                    }
+                    let hostname = resolve_hostname(config.notify_hostname.as_deref());
+                    let payload = NotificationPayload::from_event(
+                        &job.event,
+                        hostname,
+                        job.snapshot.as_ref(),
+                    );
+                    let bypass_cooldown = job.event.kind == EventKind::ShutdownStarted;
                     for channel in &channels {
-                        if !channel.enabled() || !channel.subscribes_to(&job.event_kind) {
+                        if !channel.enabled() || !channel.subscribes_to(&job.event.kind) {
                             continue;
                         }
-                        let cooldown = channel.cooldown(default_cooldown_secs);
+                        let cooldown = channel.cooldown(config.notify_cooldown_secs);
                         if !bypass_cooldown
                             && !cooldowns.allow(
                                 channel.name(),
-                                &job.payload.event_kind,
+                                &payload.event_kind,
                                 cooldown,
                                 Instant::now(),
                             )
@@ -330,11 +352,11 @@ impl NotificationDispatcher {
                             continue;
                         }
 
-                        let result = channel.deliver(&job.payload, default_timeout_secs);
+                        let result = channel.deliver(&payload, config.notify_timeout_secs);
                         if let Some(err) = result.error {
                             eprintln!(
                                 "openapc-notify: {} channel {:?} failed for {}: {err}",
-                                result.kind, result.name, job.payload.event_kind
+                                result.kind, result.name, payload.event_kind
                             );
                         }
                     }
@@ -343,15 +365,11 @@ impl NotificationDispatcher {
 
         match spawn_result {
             Ok(_) => Self {
-                hostname: Arc::from(hostname),
                 sender: Some(sender),
             },
             Err(err) => {
                 eprintln!("openapc-notify: failed to spawn notification worker: {err}");
-                Self {
-                    hostname: Arc::from(hostname),
-                    sender: None,
-                }
+                Self::disabled()
             }
         }
     }
@@ -360,10 +378,9 @@ impl NotificationDispatcher {
         let Some(sender) = &self.sender else {
             return;
         };
-        let payload = NotificationPayload::from_event(event, self.hostname.as_ref(), snapshot);
         let job = DispatchJob {
-            event_kind: event.kind.clone(),
-            payload,
+            event: event.clone(),
+            snapshot: snapshot.cloned(),
         };
         if let Err(TrySendError::Full(_)) = sender.try_send(job) {
             eprintln!(

@@ -51,6 +51,7 @@ frontend/src/
 │   ├── useOpenApcConnection.ts   Session, API client and refresh lifecycle
 │   ├── useOpenApcControls.ts     Tests, calibration, energy and power controls
 │   ├── useOpenApcEvents.ts       Event state, filters, statistics and mutations
+│   ├── useOpenApcNotifications.ts External notification defaults, channels and test delivery
 │   └── useOpenApcSettings.ts     Settings metadata, filters, drafts and writes
 ├── pages/                         Route-level views
 ├── components/                    Reusable UI components

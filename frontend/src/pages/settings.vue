@@ -16,6 +16,10 @@ const links = [[{
   to: '/settings',
   exact: true
 }, {
+  label: 'Notifications',
+  icon: 'i-lucide-bell',
+  to: '/settings/notifications'
+}, {
   label: 'Controls',
   icon: 'i-lucide-square-activity',
   to: '/settings/controls'

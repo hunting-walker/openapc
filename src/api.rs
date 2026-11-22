@@ -4,7 +4,7 @@ use axum::extract::{Extension, Path, State};
 use axum::http::StatusCode;
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::net::{SocketAddr, TcpListener};
@@ -43,7 +43,10 @@ use event_routes::{EventReadRequest, EventsQuery};
 #[cfg(test)]
 use health::classify_health;
 use health::health;
-use notify_routes::send_test_notification;
+use notify_routes::{
+    create_notify_channel, delete_notify_channel, get_notify_config, send_test_notification,
+    update_notify_channel, update_notify_settings,
+};
 use ui::FrontendAssets;
 #[cfg(test)]
 use ups_routes::require_api_power_off;
@@ -158,6 +161,13 @@ fn api_router(state: Arc<ApiState>) -> Router {
         .route("/events", get(list_events).delete(delete_all_events))
         .route("/events/read", post(mark_all_events_read))
         .route("/events/{id}", delete(delete_event).put(update_event_read))
+        .route("/notify/config", get(get_notify_config))
+        .route("/notify/settings", put(update_notify_settings))
+        .route("/notify/channels", post(create_notify_channel))
+        .route(
+            "/notify/channels/{name}",
+            put(update_notify_channel).delete(delete_notify_channel),
+        )
         .route("/notify/test", post(send_test_notification))
         .route("/ups/snapshot", get(snapshot))
         .route("/ups/history", get(history))
@@ -1331,6 +1341,107 @@ mod tests {
         .await;
         assert_eq!(status, 404);
         assert!(body.contains("unknown notification channel"));
+    }
+
+    #[tokio::test]
+    async fn notify_management_endpoints_crud_persist_and_preserve_secrets() {
+        let config_path = temp_path("notify-mgmt", "toml");
+        let backup_path = config_backup_path(&config_path);
+        let initial_toml = "[ups]\ndriver = \"mock\"\n\n[notify]\nall = false\n\n[web]\nenabled = true\nallow_writes = true\n";
+        std::fs::write(&config_path, initial_toml).expect("write initial toml");
+        let config = AgentConfig::from_file(&config_path).expect("parse initial config");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let shared_state = SharedAgentState::new(config);
+        let state = Arc::new(ApiState {
+            config_path: Some(config_path.clone()),
+            shared_state: shared_state.clone(),
+            api_keys: test_api_keys(),
+            frontend: FrontendAssets::None,
+        });
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, api_router(state)).await;
+        });
+
+        let settings_body =
+            r#"{"all":false,"hostname":"nas-lab","timeout_secs":12,"cooldown_secs":45}"#;
+        let (status, _, body) = send_http_request(
+            addr,
+            &format!(
+                "PUT /api/v1/notify/settings HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                settings_body.len(),
+                settings_body
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(body.contains("\"hostname\":\"nas-lab\""));
+        assert!(body.contains("\"timeout_secs\":12"));
+
+        let create_body = r#"{"name":"feishu","kind":"webhook","enabled":true,"events":["on_battery","online"],"webhook":{"preset":"feishu","url":"https://open.feishu.cn/open-apis/bot/v2/hook/secret-xyz"}}"#;
+        let (status, _, body) = send_http_request(
+            addr,
+            &format!(
+                "POST /api/v1/notify/channels HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                create_body.len(),
+                create_body
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(body.contains("\"name\":\"feishu\""));
+        assert!(body.contains("\"url_preview\":\"https://open.feishu.cn/...\""));
+        assert!(!body.contains("secret-xyz"));
+
+        let cmd_body = r#"{"name":"evil","kind":"command","enabled":true}"#;
+        let (status, _, _) = send_http_request(
+            addr,
+            &format!(
+                "POST /api/v1/notify/channels HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                cmd_body.len(),
+                cmd_body
+            ),
+        )
+        .await;
+        assert_eq!(status, 403);
+
+        let update_body = r#"{"kind":"webhook","enabled":false,"events":["on_battery"],"cooldown_secs":15,"webhook":{"preset":"feishu"}}"#;
+        let (status, _, body) = send_http_request(
+            addr,
+            &format!(
+                "PUT /api/v1/notify/channels/feishu HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                update_body.len(),
+                update_body
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(body.contains("\"enabled\":false"));
+        assert!(body.contains("\"url_configured\":true"));
+        assert_eq!(
+            shared_state.config().notify_webhooks[0].url.as_deref(),
+            Some("https://open.feishu.cn/open-apis/bot/v2/hook/secret-xyz")
+        );
+
+        let reparsed = AgentConfig::from_file(&config_path).expect("reparse persisted toml");
+        assert_eq!(reparsed.notify_hostname.as_deref(), Some("nas-lab"));
+        assert_eq!(reparsed.notify_webhooks.len(), 1);
+        assert!(!reparsed.notify_webhooks[0].enabled);
+
+        let (status, _, body) = send_http_request(
+            addr,
+            "DELETE /api/v1/notify/channels/feishu HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(body.contains("\"channels\":[]"));
+        assert!(shared_state.config().notify_webhooks.is_empty());
+
+        let _ = std::fs::remove_file(config_path);
+        let _ = std::fs::remove_file(backup_path);
     }
 
     #[cfg(feature = "embedded-ui")]

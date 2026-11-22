@@ -1,13 +1,47 @@
+#[cfg(test)]
+use std::collections::BTreeMap;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 
-use axum::extract::{Extension, State};
+use axum::extract::{Extension, Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
-use crate::notify::{send_test_notifications, ChannelDeliveryResult};
+use crate::config::{
+    default_external_notify_events, AgentConfig, CommandNotifyConfig, EmailNotifyConfig,
+    EmailSecurity, WebhookNotifyConfig, WebhookPreset,
+};
+use crate::events::EventKind;
+use crate::notify::{resolve_hostname, send_test_notifications, ChannelDeliveryResult};
 
+use super::config_routes::{
+    persist_config_file, remove_section_setting, rewrite_section_setting, CONFIG_WRITE_LOCK,
+};
 use super::{require_api_writes, ApiError, ApiState, AuthenticatedKey};
+
+const ALL_NOTIFY_EVENTS: &[&str] = &[
+    "online",
+    "on_battery",
+    "low_battery",
+    "runtime_low",
+    "output_load_high",
+    "communication_lost",
+    "shutdown_scheduled",
+    "shutdown_started",
+    "runtime_calibration_started",
+    "runtime_calibration_finished",
+    "runtime_calibration_aborted",
+    "runtime_calibration_failed",
+    "info",
+];
+
+const WEBHOOK_PRESETS: &[&str] = &[
+    "generic", "bark", "ntfy", "gotify", "wecom", "feishu", "dingtalk", "discord", "slack",
+    "telegram",
+];
+
+const EMAIL_SECURITIES: &[&str] = &["starttls", "tls", "none"];
 
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct NotifyTestRequest {
@@ -17,6 +51,384 @@ pub(super) struct NotifyTestRequest {
 #[derive(Debug, Serialize)]
 pub(super) struct NotifyTestResponse {
     results: Vec<ChannelDeliveryResult>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct NotifySettingsUpdateRequest {
+    all: bool,
+    hostname: Option<String>,
+    timeout_secs: u64,
+    cooldown_secs: u64,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct NotifyChannelUpsertRequest {
+    name: Option<String>,
+    kind: String,
+    #[serde(default = "default_enabled_true")]
+    enabled: bool,
+    events: Option<Vec<String>>,
+    timeout_secs: Option<u64>,
+    cooldown_secs: Option<u64>,
+    webhook: Option<WebhookChannelInput>,
+    email: Option<EmailChannelInput>,
+}
+
+fn default_enabled_true() -> bool {
+    true
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct WebhookChannelInput {
+    preset: Option<String>,
+    url: Option<String>,
+    url_file: Option<String>,
+    bearer_token: Option<String>,
+    bearer_token_file: Option<String>,
+    #[serde(default)]
+    clear_bearer_token: bool,
+    chat_id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct EmailChannelInput {
+    host: String,
+    port: Option<u16>,
+    security: Option<String>,
+    username: Option<String>,
+    password: Option<String>,
+    password_file: Option<String>,
+    #[serde(default)]
+    clear_password: bool,
+    from: String,
+    to: Vec<String>,
+    subject_prefix: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct NotifyManagementResponse {
+    all: bool,
+    hostname: Option<String>,
+    effective_hostname: String,
+    timeout_secs: u64,
+    cooldown_secs: u64,
+    persisted: bool,
+    available_events: &'static [&'static str],
+    default_events: Vec<String>,
+    webhook_presets: &'static [&'static str],
+    email_securities: &'static [&'static str],
+    channels: Vec<NotifyChannelDetailResponse>,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct NotifyChannelDetailResponse {
+    name: String,
+    kind: &'static str,
+    enabled: bool,
+    editable: bool,
+    detail: String,
+    events: Vec<String>,
+    timeout_secs: Option<u64>,
+    cooldown_secs: Option<u64>,
+    effective_cooldown_secs: u64,
+    webhook: Option<WebhookChannelDetailResponse>,
+    command: Option<CommandChannelDetailResponse>,
+    email: Option<EmailChannelDetailResponse>,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct WebhookChannelDetailResponse {
+    preset: &'static str,
+    url_configured: bool,
+    url_source: &'static str,
+    url_file: Option<String>,
+    url_preview: Option<String>,
+    bearer_token_configured: bool,
+    bearer_token_file: Option<String>,
+    chat_id: Option<String>,
+    header_names: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct CommandChannelDetailResponse {
+    program: String,
+    args_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct EmailChannelDetailResponse {
+    host: String,
+    port: Option<u16>,
+    effective_port: u16,
+    security: &'static str,
+    username: Option<String>,
+    password_configured: bool,
+    password_file: Option<String>,
+    from: String,
+    to: Vec<String>,
+    subject_prefix: Option<String>,
+}
+
+pub(super) async fn get_notify_config(
+    State(state): State<Arc<ApiState>>,
+) -> Json<NotifyManagementResponse> {
+    let config = state.config();
+    Json(NotifyManagementResponse::from_config(
+        &config,
+        state.config_path.is_some(),
+    ))
+}
+
+pub(super) async fn update_notify_settings(
+    State(state): State<Arc<ApiState>>,
+    Extension(key): Extension<AuthenticatedKey>,
+    Json(body): Json<NotifySettingsUpdateRequest>,
+) -> Result<Json<NotifyManagementResponse>, ApiError> {
+    require_api_writes(&state.config(), &key)?;
+    let _write_guard = CONFIG_WRITE_LOCK.lock().map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "config write lock is poisoned",
+        )
+    })?;
+
+    let mut next_config = state.config();
+    next_config.notify_all = body.all;
+    next_config.notify_hostname = normalize_optional_string(body.hostname);
+    next_config.notify_timeout_secs = body.timeout_secs;
+    next_config.notify_cooldown_secs = body.cooldown_secs;
+    next_config
+        .validate()
+        .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err.to_string()))?;
+
+    if let Some(path) = &state.config_path {
+        let updated = next_config.clone();
+        persist_config_file(path, |contents| {
+            Ok(rewrite_notify_settings(contents, &updated))
+        })
+        .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    }
+
+    state
+        .shared_state
+        .replace_config(next_config.clone())
+        .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+
+    Ok(Json(NotifyManagementResponse::from_config(
+        &next_config,
+        state.config_path.is_some(),
+    )))
+}
+
+pub(super) async fn create_notify_channel(
+    State(state): State<Arc<ApiState>>,
+    Extension(key): Extension<AuthenticatedKey>,
+    Json(body): Json<NotifyChannelUpsertRequest>,
+) -> Result<Json<NotifyManagementResponse>, ApiError> {
+    require_api_writes(&state.config(), &key)?;
+    let _write_guard = CONFIG_WRITE_LOCK.lock().map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "config write lock is poisoned",
+        )
+    })?;
+
+    let name = body
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "channel name is required"))?
+        .to_string();
+
+    let mut next_config = state.config();
+    if channel_exists(&next_config, &name) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            format!("notification channel {name:?} already exists"),
+        ));
+    }
+
+    match body.kind.trim().to_ascii_lowercase().as_str() {
+        "webhook" => {
+            let webhook = build_webhook_config(&name, &body, None)?;
+            next_config.notify_webhooks.push(webhook);
+        }
+        "email" => {
+            let email = build_email_config(&name, &body, None)?;
+            next_config.notify_emails.push(email);
+        }
+        "command" => {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "command hook channels execute local programs and must be configured in openapc.toml",
+            ));
+        }
+        other => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("unsupported notification channel kind: {other}"),
+            ));
+        }
+    }
+
+    next_config
+        .validate()
+        .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err.to_string()))?;
+
+    if let Some(path) = &state.config_path {
+        persist_notify_channels(path, &next_config)?;
+    }
+
+    state
+        .shared_state
+        .replace_config(next_config.clone())
+        .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+
+    Ok(Json(NotifyManagementResponse::from_config(
+        &next_config,
+        state.config_path.is_some(),
+    )))
+}
+
+pub(super) async fn update_notify_channel(
+    State(state): State<Arc<ApiState>>,
+    Extension(key): Extension<AuthenticatedKey>,
+    Path(name): Path<String>,
+    Json(body): Json<NotifyChannelUpsertRequest>,
+) -> Result<Json<NotifyManagementResponse>, ApiError> {
+    require_api_writes(&state.config(), &key)?;
+    let _write_guard = CONFIG_WRITE_LOCK.lock().map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "config write lock is poisoned",
+        )
+    })?;
+
+    let mut next_config = state.config();
+    if next_config
+        .notify_commands
+        .iter()
+        .any(|command| command.name == name)
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "command hook channels execute local programs and must be edited in openapc.toml",
+        ));
+    }
+
+    if let Some(index) = next_config
+        .notify_webhooks
+        .iter()
+        .position(|webhook| webhook.name == name)
+    {
+        if !body.kind.trim().eq_ignore_ascii_case("webhook") {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "channel {name:?} is a webhook channel; delete and recreate to change kind"
+                ),
+            ));
+        }
+        let existing = next_config.notify_webhooks[index].clone();
+        next_config.notify_webhooks[index] = build_webhook_config(&name, &body, Some(&existing))?;
+    } else if let Some(index) = next_config
+        .notify_emails
+        .iter()
+        .position(|email| email.name == name)
+    {
+        if !body.kind.trim().eq_ignore_ascii_case("email") {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("channel {name:?} is an email channel; delete and recreate to change kind"),
+            ));
+        }
+        let existing = next_config.notify_emails[index].clone();
+        next_config.notify_emails[index] = build_email_config(&name, &body, Some(&existing))?;
+    } else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("unknown notification channel: {name}"),
+        ));
+    }
+
+    next_config
+        .validate()
+        .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err.to_string()))?;
+
+    if let Some(path) = &state.config_path {
+        persist_notify_channels(path, &next_config)?;
+    }
+
+    state
+        .shared_state
+        .replace_config(next_config.clone())
+        .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+
+    Ok(Json(NotifyManagementResponse::from_config(
+        &next_config,
+        state.config_path.is_some(),
+    )))
+}
+
+pub(super) async fn delete_notify_channel(
+    State(state): State<Arc<ApiState>>,
+    Extension(key): Extension<AuthenticatedKey>,
+    Path(name): Path<String>,
+) -> Result<Json<NotifyManagementResponse>, ApiError> {
+    require_api_writes(&state.config(), &key)?;
+    let _write_guard = CONFIG_WRITE_LOCK.lock().map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "config write lock is poisoned",
+        )
+    })?;
+
+    let mut next_config = state.config();
+    if next_config
+        .notify_commands
+        .iter()
+        .any(|command| command.name == name)
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "command hook channels must be removed from openapc.toml",
+        ));
+    }
+
+    let webhooks_before = next_config.notify_webhooks.len();
+    next_config
+        .notify_webhooks
+        .retain(|webhook| webhook.name != name);
+    let emails_before = next_config.notify_emails.len();
+    next_config.notify_emails.retain(|email| email.name != name);
+
+    if next_config.notify_webhooks.len() == webhooks_before
+        && next_config.notify_emails.len() == emails_before
+    {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("unknown notification channel: {name}"),
+        ));
+    }
+
+    next_config
+        .validate()
+        .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err.to_string()))?;
+
+    if let Some(path) = &state.config_path {
+        persist_notify_channels(path, &next_config)?;
+    }
+
+    state
+        .shared_state
+        .replace_config(next_config.clone())
+        .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+
+    Ok(Json(NotifyManagementResponse::from_config(
+        &next_config,
+        state.config_path.is_some(),
+    )))
 }
 
 pub(super) async fn send_test_notification(
@@ -55,4 +467,658 @@ pub(super) async fn send_test_notification(
     })?;
 
     Ok(Json(NotifyTestResponse { results }))
+}
+
+impl NotifyManagementResponse {
+    fn from_config(config: &AgentConfig, persisted: bool) -> Self {
+        let mut channels = Vec::with_capacity(
+            config.notify_webhooks.len()
+                + config.notify_commands.len()
+                + config.notify_emails.len(),
+        );
+        for webhook in &config.notify_webhooks {
+            channels.push(webhook_detail_response(
+                webhook,
+                config.notify_cooldown_secs,
+            ));
+        }
+        for email in &config.notify_emails {
+            channels.push(email_detail_response(email, config.notify_cooldown_secs));
+        }
+        for command in &config.notify_commands {
+            channels.push(command_detail_response(
+                command,
+                config.notify_cooldown_secs,
+            ));
+        }
+
+        Self {
+            all: config.notify_all,
+            hostname: config.notify_hostname.clone(),
+            effective_hostname: resolve_hostname(config.notify_hostname.as_deref()),
+            timeout_secs: config.notify_timeout_secs,
+            cooldown_secs: config.notify_cooldown_secs,
+            persisted,
+            available_events: ALL_NOTIFY_EVENTS,
+            default_events: default_external_notify_events()
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+            webhook_presets: WEBHOOK_PRESETS,
+            email_securities: EMAIL_SECURITIES,
+            channels,
+        }
+    }
+}
+
+fn webhook_detail_response(
+    webhook: &WebhookNotifyConfig,
+    default_cooldown_secs: u64,
+) -> NotifyChannelDetailResponse {
+    let url_source = if webhook.url_file.is_some() {
+        "file"
+    } else if webhook.url.is_some() {
+        "inline"
+    } else {
+        "none"
+    };
+    let url_preview = webhook.url.as_deref().map(mask_webhook_url);
+    let url_file = webhook
+        .url_file
+        .as_ref()
+        .map(|path| path.display().to_string());
+    let detail = match (&url_preview, &url_file) {
+        (Some(preview), _) => format!("preset={} · {preview}", webhook.preset.as_str()),
+        (None, Some(path)) => format!("preset={} · file:{path}", webhook.preset.as_str()),
+        (None, None) => format!("preset={}", webhook.preset.as_str()),
+    };
+
+    NotifyChannelDetailResponse {
+        name: webhook.name.clone(),
+        kind: "webhook",
+        enabled: webhook.enabled,
+        editable: true,
+        detail,
+        events: webhook.events.iter().map(ToString::to_string).collect(),
+        timeout_secs: webhook.timeout_secs,
+        cooldown_secs: webhook.cooldown_secs,
+        effective_cooldown_secs: webhook.cooldown_secs.unwrap_or(default_cooldown_secs),
+        webhook: Some(WebhookChannelDetailResponse {
+            preset: webhook.preset.as_str(),
+            url_configured: webhook.url.is_some() || webhook.url_file.is_some(),
+            url_source,
+            url_file,
+            url_preview,
+            bearer_token_configured: webhook.bearer_token.is_some()
+                || webhook.bearer_token_file.is_some(),
+            bearer_token_file: webhook
+                .bearer_token_file
+                .as_ref()
+                .map(|path| path.display().to_string()),
+            chat_id: webhook.chat_id.clone(),
+            header_names: webhook.headers.keys().cloned().collect(),
+        }),
+        command: None,
+        email: None,
+    }
+}
+
+fn command_detail_response(
+    command: &CommandNotifyConfig,
+    default_cooldown_secs: u64,
+) -> NotifyChannelDetailResponse {
+    NotifyChannelDetailResponse {
+        name: command.name.clone(),
+        kind: "command",
+        enabled: command.enabled,
+        editable: false,
+        detail: command.program.clone(),
+        events: command.events.iter().map(ToString::to_string).collect(),
+        timeout_secs: command.timeout_secs,
+        cooldown_secs: command.cooldown_secs,
+        effective_cooldown_secs: command.cooldown_secs.unwrap_or(default_cooldown_secs),
+        webhook: None,
+        command: Some(CommandChannelDetailResponse {
+            program: command.program.clone(),
+            args_count: command.args.len(),
+        }),
+        email: None,
+    }
+}
+
+fn email_detail_response(
+    email: &EmailNotifyConfig,
+    default_cooldown_secs: u64,
+) -> NotifyChannelDetailResponse {
+    NotifyChannelDetailResponse {
+        name: email.name.clone(),
+        kind: "email",
+        enabled: email.enabled,
+        editable: true,
+        detail: format!(
+            "{}:{} ({}, {} recipient(s))",
+            email.host,
+            email.effective_port(),
+            email.security.as_str(),
+            email.to.len()
+        ),
+        events: email.events.iter().map(ToString::to_string).collect(),
+        timeout_secs: email.timeout_secs,
+        cooldown_secs: email.cooldown_secs,
+        effective_cooldown_secs: email.cooldown_secs.unwrap_or(default_cooldown_secs),
+        webhook: None,
+        command: None,
+        email: Some(EmailChannelDetailResponse {
+            host: email.host.clone(),
+            port: email.port,
+            effective_port: email.effective_port(),
+            security: email.security.as_str(),
+            username: email.username.clone(),
+            password_configured: email.password.is_some() || email.password_file.is_some(),
+            password_file: email
+                .password_file
+                .as_ref()
+                .map(|path| path.display().to_string()),
+            from: email.from.clone(),
+            to: email.to.clone(),
+            subject_prefix: email.subject_prefix.clone(),
+        }),
+    }
+}
+
+fn channel_exists(config: &AgentConfig, name: &str) -> bool {
+    config.notify_webhooks.iter().any(|item| item.name == name)
+        || config.notify_commands.iter().any(|item| item.name == name)
+        || config.notify_emails.iter().any(|item| item.name == name)
+}
+
+fn build_webhook_config(
+    name: &str,
+    body: &NotifyChannelUpsertRequest,
+    existing: Option<&WebhookNotifyConfig>,
+) -> Result<WebhookNotifyConfig, ApiError> {
+    let input = body.webhook.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "webhook configuration payload is required",
+        )
+    })?;
+    let preset = match &input.preset {
+        Some(value) => WebhookPreset::parse(value)
+            .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err.to_string()))?,
+        None => existing.map(|item| item.preset).unwrap_or_default(),
+    };
+    let events = parse_event_list(body.events.as_deref())?;
+
+    let input_url = normalize_optional_string(input.url.clone());
+    let input_url_file = normalize_optional_string(input.url_file.clone()).map(PathBuf::from);
+    let (url, url_file) = match (input_url, input_url_file) {
+        (Some(url), _) => (Some(url), None),
+        (None, Some(path)) => (None, Some(path)),
+        (None, None) => existing
+            .map(|item| (item.url.clone(), item.url_file.clone()))
+            .unwrap_or((None, None)),
+    };
+
+    let input_token = normalize_optional_string(input.bearer_token.clone());
+    let input_token_file =
+        normalize_optional_string(input.bearer_token_file.clone()).map(PathBuf::from);
+    let (bearer_token, bearer_token_file) = if input.clear_bearer_token {
+        (None, None)
+    } else {
+        match (input_token, input_token_file) {
+            (Some(token), _) => (Some(token), None),
+            (None, Some(path)) => (None, Some(path)),
+            (None, None) => existing
+                .map(|item| (item.bearer_token.clone(), item.bearer_token_file.clone()))
+                .unwrap_or((None, None)),
+        }
+    };
+
+    Ok(WebhookNotifyConfig {
+        name: name.to_string(),
+        enabled: body.enabled,
+        preset,
+        url,
+        url_file,
+        bearer_token,
+        bearer_token_file,
+        chat_id: normalize_optional_string(input.chat_id.clone()),
+        headers: existing
+            .map(|item| item.headers.clone())
+            .unwrap_or_default(),
+        events,
+        timeout_secs: body.timeout_secs,
+        cooldown_secs: body.cooldown_secs,
+    })
+}
+
+fn build_email_config(
+    name: &str,
+    body: &NotifyChannelUpsertRequest,
+    existing: Option<&EmailNotifyConfig>,
+) -> Result<EmailNotifyConfig, ApiError> {
+    let input = body.email.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "email configuration payload is required",
+        )
+    })?;
+    let security = match &input.security {
+        Some(value) => EmailSecurity::parse(value)
+            .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err.to_string()))?,
+        None => existing.map(|item| item.security).unwrap_or_default(),
+    };
+    let events = parse_event_list(body.events.as_deref())?;
+
+    let input_password = normalize_optional_string(input.password.clone());
+    let input_password_file =
+        normalize_optional_string(input.password_file.clone()).map(PathBuf::from);
+    let (password, password_file) = if input.clear_password {
+        (None, None)
+    } else {
+        match (input_password, input_password_file) {
+            (Some(password), _) => (Some(password), None),
+            (None, Some(path)) => (None, Some(path)),
+            (None, None) => existing
+                .map(|item| (item.password.clone(), item.password_file.clone()))
+                .unwrap_or((None, None)),
+        }
+    };
+
+    let to = input
+        .to
+        .iter()
+        .map(|recipient| recipient.trim().to_string())
+        .filter(|recipient| !recipient.is_empty())
+        .collect::<Vec<_>>();
+
+    Ok(EmailNotifyConfig {
+        name: name.to_string(),
+        enabled: body.enabled,
+        host: input.host.trim().to_string(),
+        port: input.port,
+        security,
+        username: normalize_optional_string(input.username.clone()),
+        password,
+        password_file,
+        from: input.from.trim().to_string(),
+        to,
+        subject_prefix: normalize_optional_string(input.subject_prefix.clone()),
+        events,
+        timeout_secs: body.timeout_secs,
+        cooldown_secs: body.cooldown_secs,
+    })
+}
+
+fn parse_event_list(events: Option<&[String]>) -> Result<Vec<EventKind>, ApiError> {
+    let Some(raw_events) = events else {
+        return Ok(default_external_notify_events());
+    };
+    let mut parsed = Vec::with_capacity(raw_events.len());
+    for raw in raw_events {
+        let normalized = raw.trim().to_ascii_lowercase().replace('-', "_");
+        let kind = EventKind::parse(&normalized).ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("unknown notification event kind: {raw}"),
+            )
+        })?;
+        if !parsed.contains(&kind) {
+            parsed.push(kind);
+        }
+    }
+    Ok(parsed)
+}
+
+fn normalize_optional_string(value: Option<String>) -> Option<String> {
+    value.and_then(|text| {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    })
+}
+
+fn mask_webhook_url(url: &str) -> String {
+    let Some(scheme_pos) = url.find("://") else {
+        return "configured".to_string();
+    };
+    let after_scheme = &url[scheme_pos + 3..];
+    let host_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let host = &after_scheme[..host_end];
+    let host = host.rsplit('@').next().unwrap_or(host);
+    if host.is_empty() {
+        return "configured".to_string();
+    }
+    format!("{}://{host}/...", &url[..scheme_pos])
+}
+
+fn persist_notify_channels(path: &FsPath, config: &AgentConfig) -> Result<(), ApiError> {
+    if path.extension().and_then(|ext| ext.to_str()) != Some("toml") {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "external notification channel management requires a .toml config file",
+        ));
+    }
+    let updated = config.clone();
+    persist_config_file(path, |contents| {
+        Ok(rewrite_notify_channels_toml(contents, &updated))
+    })
+    .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))
+}
+
+fn rewrite_notify_settings(contents: &str, config: &AgentConfig) -> String {
+    let mut next = rewrite_section_setting(
+        contents,
+        "notify",
+        "all",
+        if config.notify_all { "true" } else { "false" },
+    );
+    next = match &config.notify_hostname {
+        Some(hostname) => {
+            rewrite_section_setting(&next, "notify", "hostname", &toml_string(hostname))
+        }
+        None => remove_section_setting(&next, "notify", "hostname"),
+    };
+    next = rewrite_section_setting(
+        &next,
+        "notify",
+        "timeout_secs",
+        &config.notify_timeout_secs.to_string(),
+    );
+    rewrite_section_setting(
+        &next,
+        "notify",
+        "cooldown_secs",
+        &config.notify_cooldown_secs.to_string(),
+    )
+}
+
+fn rewrite_notify_channels_toml(contents: &str, config: &AgentConfig) -> String {
+    let stripped = strip_toml_array_tables(contents, &["notify.webhooks", "notify.emails"]);
+    let mut rendered_blocks = Vec::new();
+    for webhook in &config.notify_webhooks {
+        rendered_blocks.push(render_webhook_toml(webhook));
+    }
+    for email in &config.notify_emails {
+        rendered_blocks.push(render_email_toml(email));
+    }
+    if rendered_blocks.is_empty() {
+        return stripped;
+    }
+
+    let mut result = stripped.trim_end_matches('\n').to_string();
+    if !result.is_empty() {
+        result.push_str("\n\n");
+    }
+    result.push_str(&rendered_blocks.join("\n\n"));
+    result.push('\n');
+    result
+}
+
+fn strip_toml_array_tables(contents: &str, targets: &[&str]) -> String {
+    let mut output: Vec<String> = Vec::new();
+    let mut skipping = false;
+    let mut pending_trailing: Vec<String> = Vec::new();
+
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if let Some(array_name) = parse_array_table_header(trimmed) {
+            if skipping {
+                output.append(&mut pending_trailing);
+            }
+            skipping = targets.contains(&array_name.as_str());
+            if !skipping {
+                output.push(line.to_string());
+            }
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if skipping {
+                output.append(&mut pending_trailing);
+                skipping = false;
+            }
+            output.push(line.to_string());
+            continue;
+        }
+
+        if skipping {
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                pending_trailing.push(line.to_string());
+            } else {
+                pending_trailing.clear();
+            }
+        } else {
+            output.push(line.to_string());
+        }
+    }
+
+    if skipping {
+        for line in pending_trailing {
+            if !line.trim().is_empty() {
+                output.push(line);
+            }
+        }
+    }
+
+    while output.last().is_some_and(|line| line.trim().is_empty()) {
+        output.pop();
+    }
+    if output.is_empty() {
+        String::new()
+    } else {
+        let mut joined = output.join("\n");
+        joined.push('\n');
+        joined
+    }
+}
+
+fn parse_array_table_header(trimmed: &str) -> Option<String> {
+    let inner = trimmed.strip_prefix("[[")?.strip_suffix("]]")?;
+    Some(inner.trim().to_ascii_lowercase())
+}
+
+fn render_webhook_toml(webhook: &WebhookNotifyConfig) -> String {
+    let mut lines = vec![
+        "[[notify.webhooks]]".to_string(),
+        format!("name = {}", toml_string(&webhook.name)),
+        format!("enabled = {}", webhook.enabled),
+        format!("preset = {}", toml_string(webhook.preset.as_str())),
+    ];
+    if let Some(url) = &webhook.url {
+        lines.push(format!("url = {}", toml_string(url)));
+    }
+    if let Some(url_file) = &webhook.url_file {
+        lines.push(format!(
+            "url_file = {}",
+            toml_string(&url_file.display().to_string())
+        ));
+    }
+    if let Some(token) = &webhook.bearer_token {
+        lines.push(format!("bearer_token = {}", toml_string(token)));
+    }
+    if let Some(token_file) = &webhook.bearer_token_file {
+        lines.push(format!(
+            "bearer_token_file = {}",
+            toml_string(&token_file.display().to_string())
+        ));
+    }
+    if let Some(chat_id) = &webhook.chat_id {
+        lines.push(format!("chat_id = {}", toml_string(chat_id)));
+    }
+    if !webhook.headers.is_empty() {
+        let entries = webhook
+            .headers
+            .iter()
+            .map(|(k, v)| format!("{} = {}", toml_string(k), toml_string(v)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!("headers = {{ {entries} }}"));
+    }
+    lines.push(format!("events = {}", render_events_array(&webhook.events)));
+    if let Some(timeout) = webhook.timeout_secs {
+        lines.push(format!("timeout_secs = {timeout}"));
+    }
+    if let Some(cooldown) = webhook.cooldown_secs {
+        lines.push(format!("cooldown_secs = {cooldown}"));
+    }
+    lines.join("\n")
+}
+
+fn render_email_toml(email: &EmailNotifyConfig) -> String {
+    let mut lines = vec![
+        "[[notify.emails]]".to_string(),
+        format!("name = {}", toml_string(&email.name)),
+        format!("enabled = {}", email.enabled),
+        format!("host = {}", toml_string(&email.host)),
+    ];
+    if let Some(port) = email.port {
+        lines.push(format!("port = {port}"));
+    }
+    lines.push(format!(
+        "security = {}",
+        toml_string(email.security.as_str())
+    ));
+    if let Some(username) = &email.username {
+        lines.push(format!("username = {}", toml_string(username)));
+    }
+    if let Some(password) = &email.password {
+        lines.push(format!("password = {}", toml_string(password)));
+    }
+    if let Some(password_file) = &email.password_file {
+        lines.push(format!(
+            "password_file = {}",
+            toml_string(&password_file.display().to_string())
+        ));
+    }
+    lines.push(format!("from = {}", toml_string(&email.from)));
+    let recipients = email
+        .to
+        .iter()
+        .map(|recipient| toml_string(recipient))
+        .collect::<Vec<_>>()
+        .join(", ");
+    lines.push(format!("to = [{recipients}]"));
+    if let Some(prefix) = &email.subject_prefix {
+        lines.push(format!("subject_prefix = {}", toml_string(prefix)));
+    }
+    lines.push(format!("events = {}", render_events_array(&email.events)));
+    if let Some(timeout) = email.timeout_secs {
+        lines.push(format!("timeout_secs = {timeout}"));
+    }
+    if let Some(cooldown) = email.cooldown_secs {
+        lines.push(format!("cooldown_secs = {cooldown}"));
+    }
+    lines.join("\n")
+}
+
+fn render_events_array(events: &[EventKind]) -> String {
+    let items = events
+        .iter()
+        .map(|kind| toml_string(&kind.to_string()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("[{items}]")
+}
+
+fn toml_string(value: &str) -> String {
+    toml::Value::String(value.to_string()).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn masks_webhook_url_path_and_query() {
+        assert_eq!(
+            mask_webhook_url("https://open.feishu.cn/open-apis/bot/v2/hook/secret-123"),
+            "https://open.feishu.cn/..."
+        );
+        assert_eq!(
+            mask_webhook_url("https://user:pass@api.day.app/device-key?sound=alarm"),
+            "https://api.day.app/..."
+        );
+    }
+
+    #[test]
+    fn rewrites_notify_channels_while_preserving_other_sections_and_comments() {
+        let original = r#"# Top comment
+[notify]
+all = false
+
+# Example commented webhook
+# [[notify.webhooks]]
+# name = "example"
+
+[[notify.webhooks]]
+name = "old"
+preset = "generic"
+url = "https://old.example/hook"
+
+[[notify.commands]]
+name = "keep-cmd"
+program = "/bin/true"
+
+# Web API section comment
+[web]
+enabled = true
+bind = "127.0.0.1:6547"
+"#;
+
+        let mut config = AgentConfig::from_toml_str(original).expect("parse original");
+        config.notify_webhooks = vec![WebhookNotifyConfig {
+            name: "feishu".to_string(),
+            enabled: true,
+            preset: WebhookPreset::Feishu,
+            url: Some("https://open.feishu.cn/open-apis/bot/v2/hook/abc".to_string()),
+            url_file: None,
+            bearer_token: None,
+            bearer_token_file: None,
+            chat_id: None,
+            headers: BTreeMap::new(),
+            events: vec![EventKind::OnBattery, EventKind::Online],
+            timeout_secs: None,
+            cooldown_secs: Some(30),
+        }];
+
+        let rewritten = rewrite_notify_channels_toml(original, &config);
+        assert!(rewritten.contains("# Top comment"));
+        assert!(rewritten.contains("# Example commented webhook"));
+        assert!(rewritten.contains("# Web API section comment"));
+        assert!(rewritten.contains("[[notify.commands]]"));
+        assert!(rewritten.contains("name = \"keep-cmd\""));
+        assert!(!rewritten.contains("name = \"old\""));
+        assert!(rewritten.contains("name = \"feishu\""));
+
+        let reparsed = AgentConfig::from_toml_str(&rewritten).expect("reparse rewritten");
+        assert_eq!(reparsed.notify_webhooks.len(), 1);
+        assert_eq!(reparsed.notify_webhooks[0].name, "feishu");
+        assert_eq!(reparsed.notify_webhooks[0].preset, WebhookPreset::Feishu);
+        assert_eq!(reparsed.notify_commands.len(), 1);
+        assert_eq!(reparsed.notify_commands[0].name, "keep-cmd");
+    }
+
+    #[test]
+    fn rewrites_notify_settings_and_removes_cleared_hostname() {
+        let original = "[notify]\nall = false\nhostname = \"old-host\"\ntimeout_secs = 8\n";
+        let config = AgentConfig {
+            notify_all: true,
+            notify_hostname: None,
+            notify_timeout_secs: 12,
+            notify_cooldown_secs: 45,
+            ..AgentConfig::default()
+        };
+        let next = rewrite_notify_settings(original, &config);
+        let parsed = AgentConfig::from_toml_str(&next).expect("parse updated notify settings");
+        assert!(parsed.notify_all);
+        assert_eq!(parsed.notify_hostname, None);
+        assert_eq!(parsed.notify_timeout_secs, 12);
+        assert_eq!(parsed.notify_cooldown_secs, 45);
+    }
 }
