@@ -219,9 +219,7 @@ impl AgentConfig {
         }
 
         if self.web_enabled {
-            self.web_bind.parse::<SocketAddr>().map_err(|err| {
-                app_error(format!("invalid web.bind address {}: {err}", self.web_bind))
-            })?;
+            self.web_bind_addrs()?;
         }
 
         for (name, key) in &self.web_keys {
@@ -354,7 +352,9 @@ impl AgentConfig {
             }
             "notify.all" | "notify_all" => self.notify_all = parse_bool(value)?,
             "web.enabled" | "web_enable" | "web_enabled" => self.web_enabled = parse_bool(value)?,
-            "web.bind" | "web_bind" => self.web_bind = parse_non_empty_string(value)?,
+            "web.bind" | "web_bind" | "web.binds" | "web_binds" => {
+                self.web_bind = parse_web_bind_list(value)?
+            }
             "web.static_dir" | "web.ui_dir" | "web_static_dir" | "web_ui_dir" => {
                 self.web_static_dir = non_empty_path(value)
             }
@@ -414,6 +414,40 @@ impl AgentConfig {
     pub fn history_retention_secs(&self) -> u64 {
         self.history_retention_hours.saturating_mul(60 * 60)
     }
+
+    pub fn web_bind_strings(&self) -> Vec<String> {
+        self.web_bind
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    pub fn web_bind_addrs(&self) -> AppResult<Vec<SocketAddr>> {
+        let mut addrs = Vec::new();
+        for raw in self.web_bind.split(',') {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(app_error(
+                    "web.bind must contain non-empty IP:port addresses",
+                ));
+            }
+            let addr = trimmed
+                .parse::<SocketAddr>()
+                .map_err(|err| app_error(format!("invalid web.bind address {trimmed}: {err}")))?;
+            if addr.port() != 0 && addrs.contains(&addr) {
+                return Err(app_error(format!("duplicate web.bind address {addr}")));
+            }
+            addrs.push(addr);
+        }
+        if addrs.is_empty() {
+            return Err(app_error(
+                "web.bind must specify at least one IP:port address",
+            ));
+        }
+        Ok(addrs)
+    }
 }
 
 fn apply_toml_value(config: &mut AgentConfig, prefix: &str, value: &toml::Value) -> AppResult<()> {
@@ -435,10 +469,52 @@ fn apply_toml_value(config: &mut AgentConfig, prefix: &str, value: &toml::Value)
             config.apply(prefix, &value.to_string())
         }
         toml::Value::Boolean(value) => config.apply(prefix, if *value { "true" } else { "false" }),
+        toml::Value::Array(items)
+            if matches!(prefix, "web.bind" | "web_bind" | "web.binds" | "web_binds") =>
+        {
+            if items.is_empty() {
+                return Err(app_error(format!(
+                    "invalid config value for {prefix}: expected at least one IP:port string"
+                )));
+            }
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(text) = item.as_str() else {
+                    return Err(app_error(format!(
+                        "invalid config value for {prefix}: array entries must be strings"
+                    )));
+                };
+                let trimmed = text.trim();
+                if trimmed.is_empty() || trimmed.contains(',') {
+                    return Err(app_error(format!(
+                        "invalid config value for {prefix}: array entries must be single non-empty IP:port strings"
+                    )));
+                }
+                values.push(trimmed);
+            }
+            config.apply(prefix, &values.join(", "))
+        }
         toml::Value::Float(_) | toml::Value::Datetime(_) | toml::Value::Array(_) => Err(app_error(
             format!("invalid config value for {prefix}: expected string, integer, or boolean"),
         )),
     }
+}
+
+fn parse_web_bind_list(value: &str) -> AppResult<String> {
+    let mut entries = Vec::new();
+    for raw in value.split(',') {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(app_error(
+                "expected non-empty IP:port value(s) for web.bind",
+            ));
+        }
+        entries.push(trimmed);
+    }
+    if entries.is_empty() {
+        return Err(app_error("expected non-empty value"));
+    }
+    Ok(entries.join(", "))
 }
 
 fn normalize_key(section: &str, raw_key: &str) -> String {
@@ -489,15 +565,6 @@ fn parse_u32(value: &str) -> AppResult<u32> {
 
 fn parse_usize(value: &str) -> AppResult<usize> {
     Ok(value.parse::<usize>()?)
-}
-
-fn parse_non_empty_string(value: &str) -> AppResult<String> {
-    let value = value.trim();
-    if value.is_empty() {
-        Err(app_error("expected non-empty value"))
-    } else {
-        Ok(value.to_string())
-    }
 }
 
 fn non_empty_u32(value: &str) -> AppResult<Option<u32>> {
@@ -866,5 +933,53 @@ mod tests {
         assert!(invalid_access
             .to_string()
             .contains("read-only, write, or power-off"));
+    }
+
+    #[test]
+    fn parses_multiple_web_bind_addresses_from_toml_array_and_ini() {
+        let toml_config = AgentConfig::from_toml_str(
+            r#"
+            [web]
+            enabled = true
+            bind = ["127.0.0.1:6547", "10.0.0.3:6547"]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(toml_config.web_bind, "127.0.0.1:6547, 10.0.0.3:6547");
+        assert_eq!(
+            toml_config.web_bind_strings(),
+            vec!["127.0.0.1:6547", "10.0.0.3:6547"]
+        );
+        assert_eq!(toml_config.web_bind_addrs().unwrap().len(), 2);
+
+        let ini_config = AgentConfig::from_ini_str(
+            r#"
+            [web]
+            enabled = true
+            bind = 127.0.0.1:6547, 10.0.0.3:6547
+            "#,
+        )
+        .unwrap();
+        assert_eq!(ini_config.web_bind_addrs().unwrap().len(), 2);
+
+        let duplicate = AgentConfig::from_toml_str(
+            r#"
+            [web]
+            enabled = true
+            bind = ["127.0.0.1:6547", "127.0.0.1:6547"]
+            "#,
+        )
+        .unwrap_err();
+        assert!(duplicate.to_string().contains("duplicate web.bind address"));
+
+        let empty = AgentConfig::from_toml_str(
+            r#"
+            [web]
+            enabled = true
+            bind = []
+            "#,
+        )
+        .unwrap_err();
+        assert!(empty.to_string().contains("at least one IP:port"));
     }
 }

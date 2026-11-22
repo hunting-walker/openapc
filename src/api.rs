@@ -72,17 +72,23 @@ pub fn spawn_api_server(
     config: &AgentConfig,
     config_path: Option<PathBuf>,
     shared_state: SharedAgentState,
-) -> AppResult<Option<SocketAddr>> {
+) -> AppResult<Option<Vec<SocketAddr>>> {
     if !config.web_enabled {
         return Ok(None);
     }
 
     let api_keys = load_api_keys(config)?;
     let frontend = FrontendAssets::from_config(config)?;
-    let addr = config.web_bind.parse::<SocketAddr>()?;
-    let listener = TcpListener::bind(addr)?;
-    listener.set_nonblocking(true)?;
-    let local_addr = listener.local_addr()?;
+    let bind_addrs = config.web_bind_addrs()?;
+    let mut listeners = Vec::with_capacity(bind_addrs.len());
+    let mut local_addrs = Vec::with_capacity(bind_addrs.len());
+    for addr in bind_addrs {
+        let listener = TcpListener::bind(addr)
+            .map_err(|err| app_error(format!("failed to bind web.bind address {addr}: {err}")))?;
+        listener.set_nonblocking(true)?;
+        local_addrs.push(listener.local_addr()?);
+        listeners.push(listener);
+    }
 
     let state = Arc::new(ApiState {
         config_path,
@@ -93,12 +99,12 @@ pub fn spawn_api_server(
 
     let _handle = thread::Builder::new()
         .name("openapc-api".to_string())
-        .spawn(move || run_api_thread(listener, state))?;
+        .spawn(move || run_api_thread(listeners, state))?;
 
-    Ok(Some(local_addr))
+    Ok(Some(local_addrs))
 }
 
-fn run_api_thread(listener: TcpListener, state: Arc<ApiState>) {
+fn run_api_thread(listeners: Vec<TcpListener>, state: Arc<ApiState>) {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -111,16 +117,25 @@ fn run_api_thread(listener: TcpListener, state: Arc<ApiState>) {
     };
 
     runtime.block_on(async move {
-        let listener = match tokio::net::TcpListener::from_std(listener) {
-            Ok(listener) => listener,
-            Err(err) => {
-                eprintln!("openapc-api: failed to adopt TCP listener: {err}");
-                return;
-            }
-        };
+        let mut handles = Vec::with_capacity(listeners.len());
+        for listener in listeners {
+            let listener = match tokio::net::TcpListener::from_std(listener) {
+                Ok(listener) => listener,
+                Err(err) => {
+                    eprintln!("openapc-api: failed to adopt TCP listener: {err}");
+                    return;
+                }
+            };
+            let router = api_router(state.clone());
+            handles.push(tokio::spawn(async move {
+                if let Err(err) = axum::serve(listener, router).await {
+                    eprintln!("openapc-api: server stopped: {err}");
+                }
+            }));
+        }
 
-        if let Err(err) = axum::serve(listener, api_router(state)).await {
-            eprintln!("openapc-api: server stopped: {err}");
+        for handle in handles {
+            let _ = handle.await;
         }
     });
 }
@@ -1207,6 +1222,36 @@ mod tests {
         std::fs::create_dir_all(&empty_dir).expect("create empty frontend dir");
         assert!(FrontendAssets::from_directory(&empty_dir).is_err());
         let _ = std::fs::remove_dir_all(empty_dir);
+    }
+
+    #[tokio::test]
+    async fn spawn_api_server_serves_multiple_bind_addresses() {
+        let token_path = temp_path("multi-bind-token", "token");
+        std::fs::write(&token_path, "multi-bind-secret\n").expect("write token file");
+        let config = AgentConfig {
+            web_enabled: true,
+            web_bind: "127.0.0.1:0, 127.0.0.1:0".to_string(),
+            web_token_file: Some(token_path.clone()),
+            ..AgentConfig::default()
+        };
+        let shared_state = SharedAgentState::new(config.clone());
+        let addrs = spawn_api_server(&config, None, shared_state)
+            .expect("spawn multi-bind API server")
+            .expect("listening addresses");
+        assert_eq!(addrs.len(), 2);
+        assert_ne!(addrs[0], addrs[1]);
+
+        for addr in addrs {
+            let (status, _, body) = send_http_request(
+                addr,
+                "GET /api/v1/config HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer multi-bind-secret\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+            assert_eq!(status, 200);
+            assert!(body.contains("\"binds\":[\"127.0.0.1:0\",\"127.0.0.1:0\"]"));
+        }
+
+        let _ = std::fs::remove_file(token_path);
     }
 
     #[cfg(feature = "embedded-ui")]

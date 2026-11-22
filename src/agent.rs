@@ -215,13 +215,18 @@ pub fn run_from_options(options: AgentOptions) -> AppResult<()> {
     }
     let logger = EventLogger::new(config.event_log.clone()).with_history(event_history);
     if !options.once {
-        if let Some(addr) =
+        if let Some(addrs) =
             crate::api::spawn_api_server(&config, config_path.clone(), shared_state.clone())?
         {
+            let endpoints = addrs
+                .iter()
+                .map(|addr| format!("http://{addr}"))
+                .collect::<Vec<_>>()
+                .join(", ");
             let ui_summary = crate::api::describe_web_ui_mode(&config);
             logger.log(&Event::new(
                 EventKind::Info,
-                format!("OpenAPC REST API listening on http://{addr} ({ui_summary})"),
+                format!("OpenAPC REST API listening on {endpoints} ({ui_summary})"),
             ))?;
         }
     }

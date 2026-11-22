@@ -581,6 +581,7 @@ impl ConfigResponse {
             web: WebConfigResponse {
                 enabled: config.web_enabled,
                 bind: config.web_bind.clone(),
+                binds: config.web_bind_strings(),
                 ui_mode: super::ui::configured_ui_mode(config),
                 static_dir: display_path(config.web_static_dir.as_ref()),
                 token_configured: std::env::var_os("OPENAPC_API_TOKEN_FILE").is_some()
@@ -636,6 +637,7 @@ pub(super) struct NotifyConfigResponse {
 pub(super) struct WebConfigResponse {
     enabled: bool,
     bind: String,
+    binds: Vec<String>,
     ui_mode: &'static str,
     static_dir: Option<String>,
     token_configured: bool,

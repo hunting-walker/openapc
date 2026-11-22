@@ -134,6 +134,7 @@ export interface ConfigResponse {
   web: {
     enabled: boolean
     bind: string
+    binds?: string[]
     ui_mode?: 'directory' | 'embedded' | 'disabled'
     static_dir?: string | null
     token_configured: boolean
