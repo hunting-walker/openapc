@@ -22,6 +22,7 @@ mod auth;
 mod config_routes;
 mod event_routes;
 mod health;
+mod ui;
 mod ups_routes;
 
 use auth::{load_api_keys, require_bearer_token, session, ApiKey, AuthenticatedKey};
@@ -41,6 +42,7 @@ use event_routes::{EventReadRequest, EventsQuery};
 #[cfg(test)]
 use health::classify_health;
 use health::health;
+use ui::FrontendAssets;
 #[cfg(test)]
 use ups_routes::require_api_power_off;
 use ups_routes::{
@@ -53,12 +55,17 @@ struct ApiState {
     config_path: Option<PathBuf>,
     shared_state: SharedAgentState,
     api_keys: Arc<[ApiKey]>,
+    frontend: FrontendAssets,
 }
 
 impl ApiState {
     fn config(&self) -> AgentConfig {
         self.shared_state.config()
     }
+}
+
+pub fn describe_web_ui_mode(config: &AgentConfig) -> String {
+    ui::describe_ui_mode(config)
 }
 
 pub fn spawn_api_server(
@@ -71,6 +78,7 @@ pub fn spawn_api_server(
     }
 
     let api_keys = load_api_keys(config)?;
+    let frontend = FrontendAssets::from_config(config)?;
     let addr = config.web_bind.parse::<SocketAddr>()?;
     let listener = TcpListener::bind(addr)?;
     listener.set_nonblocking(true)?;
@@ -80,6 +88,7 @@ pub fn spawn_api_server(
         config_path,
         shared_state,
         api_keys: api_keys.into(),
+        frontend,
     });
 
     let _handle = thread::Builder::new()
@@ -117,48 +126,56 @@ fn run_api_thread(listener: TcpListener, state: Arc<ApiState>) {
 }
 
 fn api_router(state: Arc<ApiState>) -> Router {
-    Router::new()
-        .route("/api/v1/health", get(health))
-        .route("/api/v1/auth/session", get(session))
-        .route("/api/v1/config", get(config))
+    let api_v1 = Router::new()
+        .route("/health", get(health))
+        .route("/auth/session", get(session))
+        .route("/config", get(config))
         .route(
-            "/api/v1/config/general-settings",
+            "/config/general-settings",
             get(list_general_config_settings),
         )
         .route(
-            "/api/v1/config/general-settings/{name}",
+            "/config/general-settings/{name}",
             get(read_general_config_setting).put(write_general_config_setting),
         )
-        .route("/api/v1/events", get(list_events).delete(delete_all_events))
-        .route("/api/v1/events/read", post(mark_all_events_read))
+        .route("/events", get(list_events).delete(delete_all_events))
+        .route("/events/read", post(mark_all_events_read))
+        .route("/events/{id}", delete(delete_event).put(update_event_read))
+        .route("/ups/snapshot", get(snapshot))
+        .route("/ups/history", get(history))
+        .route("/ups/energy-resets", post(create_energy_reset))
+        .route("/powerchute/settings", get(list_settings))
         .route(
-            "/api/v1/events/{id}",
-            delete(delete_event).put(update_event_read),
-        )
-        .route("/api/v1/ups/snapshot", get(snapshot))
-        .route("/api/v1/ups/history", get(history))
-        .route("/api/v1/ups/energy-resets", post(create_energy_reset))
-        .route("/api/v1/powerchute/settings", get(list_settings))
-        .route(
-            "/api/v1/powerchute/settings/{name}",
+            "/powerchute/settings/{name}",
             get(read_setting).put(write_setting),
         )
-        .route("/api/v1/ups/shutdown-target", get(shutdown_target))
-        .route("/api/v1/ups/output-shutdowns", post(create_output_shutdown))
-        .route("/api/v1/ups/self-tests", post(create_self_test))
+        .route("/ups/shutdown-target", get(shutdown_target))
+        .route("/ups/output-shutdowns", post(create_output_shutdown))
+        .route("/ups/self-tests", post(create_self_test))
         .route(
-            "/api/v1/ups/runtime-calibrations",
+            "/ups/runtime-calibrations",
             post(create_runtime_calibration),
         )
         .route(
-            "/api/v1/ups/runtime-calibrations/current",
+            "/ups/runtime-calibrations/current",
             delete(abort_runtime_calibration),
         )
+        .fallback(api_not_found)
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_bearer_token,
-        ))
-        .with_state(state)
+        ));
+
+    let api_scope = Router::new().nest("/v1", api_v1).fallback(api_not_found);
+    let mut router = Router::new().nest("/api", api_scope);
+    if state.frontend.is_enabled() {
+        router = router.fallback(ui::serve_frontend);
+    }
+    router.with_state(state)
+}
+
+async fn api_not_found() -> ApiError {
+    ApiError::new(StatusCode::NOT_FOUND, "API endpoint not found")
 }
 
 async fn list_settings(
@@ -610,6 +627,7 @@ mod tests {
             config_path: None,
             shared_state,
             api_keys: test_api_keys(),
+            frontend: FrontendAssets::None,
         });
 
         let _ = update_event_read(
@@ -676,6 +694,7 @@ mod tests {
             config_path: None,
             shared_state,
             api_keys: test_api_keys(),
+            frontend: FrontendAssets::None,
         });
 
         let read_error = update_event_read(
@@ -733,6 +752,7 @@ mod tests {
             config_path: None,
             shared_state,
             api_keys: test_api_keys(),
+            frontend: FrontendAssets::None,
         });
 
         let Json(response) = health(State(state.clone())).await;
@@ -830,6 +850,7 @@ mod tests {
             config_path: None,
             shared_state: shared_state.clone(),
             api_keys: test_api_keys(),
+            frontend: FrontendAssets::None,
         });
 
         let Json(response) = write_general_config_setting(
@@ -852,6 +873,7 @@ mod tests {
                 config_path: None,
                 shared_state: shared_state.clone(),
                 api_keys: test_api_keys(),
+                frontend: FrontendAssets::None,
             })),
             test_key(WebKeyAccess::Write),
             Path("ups.output_load_threshold_percent".to_string()),
@@ -871,6 +893,7 @@ mod tests {
                 config_path: None,
                 shared_state: shared_state.clone(),
                 api_keys: test_api_keys(),
+                frontend: FrontendAssets::None,
             })),
             test_key(WebKeyAccess::Write),
             Path("history.retention_hours".to_string()),
@@ -890,6 +913,7 @@ mod tests {
                 config_path: None,
                 shared_state: shared_state.clone(),
                 api_keys: test_api_keys(),
+                frontend: FrontendAssets::None,
             })),
             test_key(WebKeyAccess::Write),
             Path("shutdown.delay_secs".to_string()),
@@ -920,6 +944,7 @@ mod tests {
             config_path: None,
             shared_state: shared_state.clone(),
             api_keys: test_api_keys(),
+            frontend: FrontendAssets::None,
         });
 
         let denied = create_energy_reset(State(state), test_key(WebKeyAccess::Write))
@@ -937,6 +962,7 @@ mod tests {
             config_path: None,
             shared_state,
             api_keys: test_api_keys(),
+            frontend: FrontendAssets::None,
         });
 
         let Json(response) = create_energy_reset(State(state), test_key(WebKeyAccess::Write))
@@ -950,6 +976,7 @@ mod tests {
         assert!(find_general_config_setting("shutdown.execute").is_none());
         assert!(find_general_config_setting("web.allow_writes").is_none());
         assert!(find_general_config_setting("web.allow_power_off").is_none());
+        assert!(find_general_config_setting("web.static_dir").is_none());
         assert!(find_general_config_setting("ups.turn_off_on_shutdown").is_none());
     }
 
@@ -1010,6 +1037,289 @@ mod tests {
         );
         assert!(!backup_path.exists());
         let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn directory_frontend_serves_assets_spa_fallback_and_protects_api() {
+        let dir = temp_dir("frontend-dir");
+        std::fs::create_dir_all(dir.join("assets")).expect("create assets dir");
+        std::fs::write(
+            dir.join("index.html"),
+            "<!doctype html><div id=\"app\"></div>",
+        )
+        .expect("write index.html");
+        std::fs::write(dir.join("openapc-logo.svg"), "<svg></svg>").expect("write logo");
+        std::fs::write(dir.join("assets/app-123.js"), "console.log('ok');").expect("write bundle");
+
+        let config = AgentConfig {
+            web_enabled: true,
+            web_static_dir: Some(dir.clone()),
+            ..AgentConfig::default()
+        };
+        let frontend = FrontendAssets::from_config(&config).expect("directory frontend");
+        let addr = spawn_test_router(config, frontend).await;
+
+        let (status, head, body) = send_http_request(
+            addr,
+            "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(head
+            .to_ascii_lowercase()
+            .contains("content-type: text/html; charset=utf-8"));
+        assert!(head
+            .to_ascii_lowercase()
+            .contains("cache-control: no-cache"));
+        assert!(head
+            .to_ascii_lowercase()
+            .contains("x-content-type-options: nosniff"));
+        assert_eq!(body, "<!doctype html><div id=\"app\"></div>");
+
+        let (status, head, body) = send_http_request(
+            addr,
+            "HEAD / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(head.to_ascii_lowercase().contains("content-length: 35"));
+        assert!(body.is_empty());
+
+        let (status, head, body) = send_http_request(
+            addr,
+            "GET /assets/app-123.js HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(head
+            .to_ascii_lowercase()
+            .contains("content-type: text/javascript; charset=utf-8"));
+        assert!(head
+            .to_ascii_lowercase()
+            .contains("cache-control: public, max-age=31536000, immutable"));
+        assert_eq!(body, "console.log('ok');");
+
+        let (status, _, body) = send_http_request(
+            addr,
+            "GET /settings/controls HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body, "<!doctype html><div id=\"app\"></div>");
+
+        let (status, _, _) = send_http_request(
+            addr,
+            "GET /assets/missing.js HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 404);
+
+        let (status, _, _) = send_http_request(
+            addr,
+            "GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 404);
+
+        let (status, _, _) = send_http_request(
+            addr,
+            "GET /%2e%2e/Cargo.toml HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 400);
+
+        let (status, head, _) = send_http_request(
+            addr,
+            "POST /settings HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 405);
+        assert!(head.to_ascii_lowercase().contains("allow: get, head"));
+
+        let (status, head, body) = send_http_request(
+            addr,
+            "GET /api/v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 401);
+        assert!(head
+            .to_ascii_lowercase()
+            .contains("content-type: application/json"));
+        assert!(body.contains("missing or invalid bearer token"));
+
+        let (status, head, body) = send_http_request(addr, "GET /api/v1/config HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nConnection: close\r\n\r\n").await;
+        assert_eq!(status, 200);
+        assert!(head
+            .to_ascii_lowercase()
+            .contains("content-type: application/json"));
+        assert!(body.contains("\"ui_mode\":\"directory\""));
+
+        let (status, head, body) = send_http_request(addr, "GET /api/v1/unknown HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nConnection: close\r\n\r\n").await;
+        assert_eq!(status, 404);
+        assert!(head
+            .to_ascii_lowercase()
+            .contains("content-type: application/json"));
+        assert!(body.contains("API endpoint not found"));
+
+        let (status, head, body) = send_http_request(
+            addr,
+            "GET /api/unknown HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 404);
+        assert!(head
+            .to_ascii_lowercase()
+            .contains("content-type: application/json"));
+        assert!(body.contains("API endpoint not found"));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn api_only_mode_keeps_non_api_paths_disabled() {
+        let addr = spawn_test_router(AgentConfig::default(), FrontendAssets::None).await;
+
+        let (status, _, _) = send_http_request(
+            addr,
+            "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 404);
+
+        let (status, _, _) = send_http_request(
+            addr,
+            "GET /api/v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 401);
+
+        let (status, _, body) = send_http_request(addr, "GET /api/v1/health HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nConnection: close\r\n\r\n").await;
+        assert_eq!(status, 200);
+        assert!(body.contains("\"service\":\"openapc\""));
+    }
+
+    #[test]
+    fn static_dir_validation_requires_existing_directory_with_index_html() {
+        let missing = temp_dir("missing-frontend");
+        assert!(FrontendAssets::from_directory(&missing).is_err());
+
+        let empty_dir = temp_dir("empty-frontend");
+        std::fs::create_dir_all(&empty_dir).expect("create empty frontend dir");
+        assert!(FrontendAssets::from_directory(&empty_dir).is_err());
+        let _ = std::fs::remove_dir_all(empty_dir);
+    }
+
+    #[cfg(feature = "embedded-ui")]
+    #[tokio::test]
+    async fn embedded_frontend_serves_built_ui_and_directory_overrides_it() {
+        let config = AgentConfig {
+            web_enabled: true,
+            ..AgentConfig::default()
+        };
+        let frontend = FrontendAssets::from_config(&config).expect("embedded frontend");
+        let addr = spawn_test_router(config, frontend).await;
+
+        let (status, head, body) = send_http_request(
+            addr,
+            "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(head
+            .to_ascii_lowercase()
+            .contains("content-type: text/html; charset=utf-8"));
+        assert!(body.to_ascii_lowercase().contains("<!doctype html>"));
+
+        let (status, _, body) = send_http_request(
+            addr,
+            "GET /events HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(body.to_ascii_lowercase().contains("<!doctype html>"));
+
+        let (status, _, _) = send_http_request(addr, "GET /assets/does-not-exist.js HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await;
+        assert_eq!(status, 404);
+
+        let (status, _, body) = send_http_request(addr, "GET /api/v1/config HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nConnection: close\r\n\r\n").await;
+        assert_eq!(status, 200);
+        assert!(body.contains("\"ui_mode\":\"embedded\""));
+
+        let override_dir = temp_dir("override-frontend");
+        std::fs::create_dir_all(&override_dir).expect("create override dir");
+        std::fs::write(override_dir.join("index.html"), "<html>override</html>")
+            .expect("write override index");
+        let override_config = AgentConfig {
+            web_enabled: true,
+            web_static_dir: Some(override_dir.clone()),
+            ..AgentConfig::default()
+        };
+        let override_frontend =
+            FrontendAssets::from_config(&override_config).expect("override directory frontend");
+        let override_addr = spawn_test_router(override_config, override_frontend).await;
+
+        let (status, _, body) = send_http_request(
+            override_addr,
+            "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body, "<html>override</html>");
+        let _ = std::fs::remove_dir_all(override_dir);
+    }
+
+    async fn spawn_test_router(config: AgentConfig, frontend: FrontendAssets) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let state = Arc::new(ApiState {
+            config_path: None,
+            shared_state: SharedAgentState::new(config),
+            api_keys: test_api_keys(),
+            frontend,
+        });
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, api_router(state)).await;
+        });
+        addr
+    }
+
+    async fn send_http_request(addr: SocketAddr, request: &str) -> (u16, String, String) {
+        let request = request.to_string();
+        tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Write};
+            let mut stream = std::net::TcpStream::connect(addr).expect("connect test server");
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .expect("set read timeout");
+            stream
+                .write_all(request.as_bytes())
+                .expect("write HTTP request");
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).expect("read HTTP response");
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            let (head, body) = text
+                .split_once("\r\n\r\n")
+                .expect("HTTP header/body separator");
+            let status = head
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .and_then(|code| code.parse::<u16>().ok())
+                .expect("HTTP status code");
+            (status, head.to_string(), body.to_string())
+        })
+        .await
+        .expect("join HTTP client task")
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("openapc-{name}-{}-{nanos}", std::process::id()))
     }
 
     fn test_api_keys() -> Arc<[ApiKey]> {

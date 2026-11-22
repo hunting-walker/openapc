@@ -100,6 +100,7 @@ pub struct AgentConfig {
     pub execute_shutdown: bool,
     pub web_enabled: bool,
     pub web_bind: String,
+    pub web_static_dir: Option<PathBuf>,
     pub web_token_file: Option<PathBuf>,
     pub web_token_access: Option<WebKeyAccess>,
     pub web_allow_writes: bool,
@@ -132,6 +133,7 @@ impl Default for AgentConfig {
             execute_shutdown: false,
             web_enabled: false,
             web_bind: "127.0.0.1:6547".to_string(),
+            web_static_dir: None,
             web_token_file: None,
             web_token_access: None,
             web_allow_writes: false,
@@ -353,6 +355,9 @@ impl AgentConfig {
             "notify.all" | "notify_all" => self.notify_all = parse_bool(value)?,
             "web.enabled" | "web_enable" | "web_enabled" => self.web_enabled = parse_bool(value)?,
             "web.bind" | "web_bind" => self.web_bind = parse_non_empty_string(value)?,
+            "web.static_dir" | "web.ui_dir" | "web_static_dir" | "web_ui_dir" => {
+                self.web_static_dir = non_empty_path(value)
+            }
             "web.auth.token_file" | "web.token_file" | "web_token_file" => {
                 self.web_token_file = non_empty_path(value)
             }
@@ -562,6 +567,7 @@ mod tests {
             [web]
             enabled = true
             bind = "127.0.0.1:6547"
+            static_dir = "/usr/share/openapc/frontend"
             allow_writes = true
             allow_power_off = false
 
@@ -587,6 +593,10 @@ mod tests {
         assert!(config.notify_all);
         assert!(config.web_enabled);
         assert_eq!(config.web_bind, "127.0.0.1:6547");
+        assert_eq!(
+            config.web_static_dir,
+            Some(PathBuf::from("/usr/share/openapc/frontend"))
+        );
         assert_eq!(
             config.web_token_file,
             Some(PathBuf::from("/etc/openapc/api.token"))
@@ -668,6 +678,7 @@ mod tests {
             [web]
             enabled = true
             bind = "127.0.0.1:6547"
+            static_dir = "/usr/share/openapc/frontend"
             allow_writes = true
             allow_power_off = false
 
@@ -699,6 +710,10 @@ mod tests {
         assert!(config.notify_all);
         assert!(config.web_enabled);
         assert_eq!(config.web_bind, "127.0.0.1:6547");
+        assert_eq!(
+            config.web_static_dir,
+            Some(PathBuf::from("/usr/share/openapc/frontend"))
+        );
         assert_eq!(
             config.web_token_file,
             Some(PathBuf::from("/etc/openapc/api.token"))

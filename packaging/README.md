@@ -94,19 +94,26 @@ View logs:
 journalctl -u openapc-agent -f
 ```
 
-## Frontend With nginx
+## Built-in Frontend & Optional nginx Proxy
 
-The frontend is `frontend/`. The recommended setup keeps `openapc-agent`
-installed from the deb package and uses host nginx to serve the static frontend
-and proxy `/api/` to the local agent API.
+The dashboard in `frontend/` can now be served directly by `openapc-agent` on
+`http://127.0.0.1:6547`, so nginx is no longer required for local use.
 
-Build and install the frontend static files:
-
-```bash
-(cd frontend && ./deploy.sh)
-```
-
-Install the nginx example and reload nginx:
+- **Single-binary embedded UI (default for `scripts/build-deb.sh`)**:
+  `scripts/build-deb.sh` builds `frontend/dist` and compiles `openapc-agent`
+  with `--features embedded-ui`. Installing the `.deb` and enabling
+  `openapc-agent.service` serves both the dashboard and `/api/v1/*` directly.
+  Set `EMBED_UI=0` when calling `scripts/build-deb.sh` if you want an API-only
+  package without building the frontend.
+- **External static directory override**:
+  Set `[web] static_dir = "/path/to/frontend/dist"` (or pass
+  `--web-static-dir PATH`) to serve static files from disk instead of the
+  embedded bundle. Keep the directory outside `/home` so it stays compatible
+  with `ProtectHome=true` in the systemd unit.
+- **Optional reverse proxy (nginx / Docker `cloudflared`)**:
+  If you want nginx in front of `openapc-agent` (for example, IP allowlisting
+  or bridging to a Docker `cloudflared` container), install the simplified
+  reverse-proxy example:
 
 ```bash
 sudo install -Dm644 packaging/nginx/openapc-frontend.conf.example \

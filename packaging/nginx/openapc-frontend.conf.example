@@ -1,9 +1,11 @@
-# OpenAPC frontend for a host nginx instance.
+# Optional nginx reverse proxy for OpenAPC.
 #
-# This assumes:
-# - openapc-agent is installed from the deb package and listens on 127.0.0.1:6547
-# - frontend/deploy.sh installed the active frontend to /var/www/openapc
-# - cloudflared stays in Docker bridge mode and connects to this nginx listener
+# When openapc-agent is built with `--features embedded-ui` (the default for
+# scripts/build-deb.sh) or configured with `[web] static_dir`, openapc-agent
+# serves both the dashboard UI and `/api/v1/*` directly on 127.0.0.1:6547.
+# nginx is only needed when you want an extra reverse proxy layer (for example,
+# TLS termination, IP allowlisting, or exposing the dashboard to a Docker
+# bridge cloudflared container).
 #
 # Listen on a stable address instead of a specific Docker bridge gateway.
 # Binding directly to 172.x.0.1 can fail during boot if nginx starts before
@@ -13,9 +15,6 @@ server {
     listen 8080;
     server_name _;
 
-    root /var/www/openapc;
-    index index.html;
-
     # Keep this listener reachable from Docker's default bridge ranges but
     # closed to ordinary LAN clients. Add your actual Docker subnet here if it
     # is outside 172.16.0.0/12.
@@ -23,17 +22,7 @@ server {
     allow 127.0.0.1;
     deny all;
 
-    location /assets/ {
-        try_files $uri =404;
-    }
-
-    # Keep API requests out of the SPA fallback. Without this block, /api/v1/*
-    # can return index.html and the frontend will report a non-JSON API response.
-    location = /api {
-        return 308 /api/;
-    }
-
-    location /api/ {
+    location / {
         proxy_pass http://127.0.0.1:6547;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
@@ -41,9 +30,5 @@ server {
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header Authorization $http_authorization;
-    }
-
-    location / {
-        try_files $uri $uri/ /index.html;
     }
 }

@@ -7,6 +7,7 @@ entry points.
 ## Rust backend
 
 ```text
+build.rs                  Optional compile-time asset table generator for `embedded-ui`
 src/
 ├── agent.rs              Agent startup, driver selection and public facade
 ├── agent/
@@ -19,6 +20,7 @@ src/
 │   ├── config_routes.rs  Configuration reads, validation and atomic writes
 │   ├── event_routes.rs   Event queries and mutations
 │   ├── health.rs         Agent and UPS health reporting
+│   ├── ui.rs             Built-in static directory and embedded SPA frontend hosting
 │   └── ups_routes.rs     UPS telemetry, tests, calibration and power controls
 ├── events.rs             Event model and persistent event history
 ├── persistence.rs        Atomic file replacement shared by persistence code

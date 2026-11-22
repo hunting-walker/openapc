@@ -53,6 +53,7 @@ pub struct AgentOptions {
     pub execute_shutdown: bool,
     pub poll_interval_secs: Option<u64>,
     pub shutdown_delay_secs: Option<u64>,
+    pub web_static_dir: Option<PathBuf>,
 }
 
 impl AgentOptions {
@@ -71,6 +72,7 @@ impl AgentOptions {
             execute_shutdown: false,
             poll_interval_secs: None,
             shutdown_delay_secs: None,
+            web_static_dir: None,
         };
 
         let mut args = std::env::args().skip(1);
@@ -116,6 +118,10 @@ impl AgentOptions {
                 "--shutdown-delay" => {
                     options.shutdown_delay_secs =
                         Some(expect_u64_value("--shutdown-delay", args.next())?)
+                }
+                "--web-static-dir" | "--web-ui-dir" => {
+                    options.web_static_dir =
+                        Some(PathBuf::from(expect_string_value(&arg, args.next())?))
                 }
                 "-h" | "--help" => {
                     print_agent_usage();
@@ -170,6 +176,9 @@ pub fn run_from_options(options: AgentOptions) -> AppResult<()> {
     if let Some(seconds) = options.shutdown_delay_secs {
         config.shutdown_delay_secs = seconds;
     }
+    if let Some(path) = options.web_static_dir {
+        config.web_static_dir = Some(path);
+    }
     if options.execute_shutdown {
         config.execute_shutdown = true;
     }
@@ -209,9 +218,10 @@ pub fn run_from_options(options: AgentOptions) -> AppResult<()> {
         if let Some(addr) =
             crate::api::spawn_api_server(&config, config_path.clone(), shared_state.clone())?
         {
+            let ui_summary = crate::api::describe_web_ui_mode(&config);
             logger.log(&Event::new(
                 EventKind::Info,
-                format!("OpenAPC REST API listening on http://{addr}"),
+                format!("OpenAPC REST API listening on http://{addr} ({ui_summary})"),
             ))?;
         }
     }
@@ -392,7 +402,7 @@ fn expect_usize_value(name: &str, value: Option<String>) -> AppResult<usize> {
 
 pub fn print_agent_usage() {
     println!(
-        "Usage: openapc-agent [--config PATH] [--driver mock|serial|usb] [--serial-port PATH] [--serial-baud N] [--usb-device PATH] [--probe] [--once] [--poll-seconds N] [--shutdown-delay N] [--execute-shutdown]"
+        "Usage: openapc-agent [--config PATH] [--driver mock|serial|usb] [--serial-port PATH] [--serial-baud N] [--usb-device PATH] [--web-static-dir PATH] [--probe] [--once] [--poll-seconds N] [--shutdown-delay N] [--execute-shutdown]"
     );
 }
 

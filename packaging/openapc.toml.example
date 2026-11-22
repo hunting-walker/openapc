@@ -79,11 +79,17 @@ retention_hours = 24
 all = false
 
 [web]
-# Local dashboard REST API. false disables all web endpoints.
+# Local dashboard and REST API. false disables all web endpoints.
 enabled = true
 # Socket address in IP:port form. Keep loopback-only unless a trusted reverse
 # proxy or equivalent network controls protect the API.
 bind = "127.0.0.1:6547"
+# Optional path to a built frontend directory containing index.html.
+# When set, OpenAPC serves the dashboard directly from this directory (taking
+# precedence over any compile-time embedded UI). When omitted, builds with
+# `--features embedded-ui` (including the default .deb package) serve the
+# embedded dashboard automatically, while plain builds run in API-only mode.
+# static_dir = "/usr/share/openapc/frontend"
 # Global safety cap for configuration, event, diagnostic, and reset mutations.
 # The authenticated key must also have "write" or "power-off" access.
 allow_writes = false

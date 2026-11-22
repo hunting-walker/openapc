@@ -20,14 +20,14 @@ describe('OpenApcApi', () => {
     }))
   })
 
-  it('reports an actionable error when nginx returns HTML', async () => {
+  it('reports an actionable error when an HTML response is returned for API requests', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('<html>not the API</html>', {
       status: 200,
       headers: { 'Content-Type': 'text/html' }
     })))
 
     await expect(new OpenApcApi('secret').get('/api/v1/health')).rejects.toMatchObject({
-      message: expect.stringContaining('check the nginx /api/ proxy configuration')
+      message: expect.stringContaining('check the OpenAPC server or reverse proxy /api/ configuration')
     })
   })
 

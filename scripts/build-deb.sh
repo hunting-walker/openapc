@@ -8,6 +8,8 @@ ARCH="${ARCH:-$(dpkg --print-architecture)}"
 OUT_DIR="${OUT_DIR:-target/deb}"
 BUILD_DIR="${BUILD_DIR:-target/release}"
 BUILD_RELEASE="${BUILD_RELEASE:-1}"
+EMBED_UI="${EMBED_UI:-1}"
+BUILD_FRONTEND="${BUILD_FRONTEND:-1}"
 STRIP_BINARIES="${STRIP_BINARIES:-1}"
 DEPENDS="${DEPENDS:-libc6 (>= 2.34), libgcc-s1 (>= 4.2), init-system-helpers (>= 1.54)}"
 
@@ -16,8 +18,24 @@ if [ -z "$VERSION" ]; then
     exit 1
 fi
 
+if [ "$EMBED_UI" = "1" ] && [ "$BUILD_FRONTEND" = "1" ]; then
+    if ! command -v pnpm >/dev/null 2>&1; then
+        echo "pnpm is required to build the embedded frontend (or set EMBED_UI=0 for an API-only deb)" >&2
+        exit 1
+    fi
+    (
+        cd frontend
+        pnpm install --frozen-lockfile
+        pnpm run build
+    )
+fi
+
 if [ "$BUILD_RELEASE" = "1" ]; then
-    cargo build --release --locked --bins
+    if [ "$EMBED_UI" = "1" ]; then
+        cargo build --release --locked --bins --features embedded-ui
+    else
+        cargo build --release --locked --bins
+    fi
 fi
 
 for binary in openapc openapc-agent openapc-notify openapc-shutdown openapc-upsctl; do
@@ -127,6 +145,7 @@ openapc-agent \- monitor an APC UPS and schedule local shutdown
 [\fB--serial-port\fR \fIPATH\fR]
 [\fB--serial-baud\fR \fIN\fR]
 [\fB--usb-device\fR \fIPATH\fR]
+[\fB--web-static-dir\fR \fIPATH\fR]
 [\fB--probe\fR]
 [\fB--once\fR]
 [\fB--poll-seconds\fR \fIN\fR]

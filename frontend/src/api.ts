@@ -89,7 +89,7 @@ async function responseMessage(response: Response): Promise<string> {
 function unexpectedResponseMessage(contentType: string, text: string): string {
   const normalizedType = contentType || 'unknown content type'
   if (/^\s*</.test(text)) {
-    return `Expected API JSON but received HTML (${normalizedType}); check the nginx /api/ proxy configuration.`
+    return `Expected API JSON but received HTML (${normalizedType}); check the OpenAPC server or reverse proxy /api/ configuration.`
   }
 
   return `Expected API JSON but received ${normalizedType}: ${summarizeText(text)}`

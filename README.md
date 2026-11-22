@@ -461,9 +461,10 @@ scripts/build-deb.sh
 
 ## Web UI
 
-The Vue 3 dashboard lives in `frontend/`.
+The Vue 3 dashboard lives in `frontend/` and can be served directly by
+`openapc-agent` without nginx.
 
-Build and run:
+Development build and run:
 
 ```bash
 cd frontend
@@ -474,26 +475,52 @@ pnpm run dev
 Production build:
 
 ```bash
+cd frontend
+pnpm install --frozen-lockfile
 pnpm run build
 ```
 
-For the recommended deb plus nginx deployment, install the frontend static
-files and use the nginx example:
+Built-in hosting modes in `openapc-agent`:
 
-```bash
-cd frontend
-./deploy.sh
-sudo install -Dm644 ../packaging/nginx/openapc-frontend.conf.example \
-  /etc/nginx/sites-available/openapc
-sudo ln -sf /etc/nginx/sites-available/openapc /etc/nginx/sites-enabled/openapc
-sudo nginx -t
-sudo systemctl reload nginx
-```
+1. **Single-binary embedded UI (recommended for deployment)**:
+   Build `frontend/dist` first, then build Rust with `--features embedded-ui`:
 
-The `.deb` updates the agent and CLI tools only. Re-run `frontend/deploy.sh`
-after frontend changes so nginx serves the new dashboard assets.
+   ```bash
+   cargo build --release --bins --features embedded-ui
+   ```
 
-When cloudflared runs in Docker bridge mode, keep `openapc-agent` bound to
-`127.0.0.1:6547`, point the Cloudflare Tunnel origin at nginx on the host
-gateway, and avoid binding nginx to a specific Docker bridge IP. The bridge may
-not exist yet when nginx starts during boot.
+   `scripts/build-deb.sh` enables `EMBED_UI=1` by default, so installing the
+   `.deb` serves both the dashboard and `/api/v1/*` directly at
+   `http://127.0.0.1:6547` without nginx. Pass `EMBED_UI=0` to build an
+   API-only `.deb` without Node/pnpm.
+
+2. **External static directory (`web.static_dir` / `--web-static-dir`)**:
+   Point `openapc-agent` at any built frontend directory containing
+   `index.html`:
+
+   ```toml
+   [web]
+   enabled = true
+   bind = "127.0.0.1:6547"
+   static_dir = "/usr/share/openapc/frontend"
+   ```
+
+   When `static_dir` is set, it takes precedence over the embedded UI.
+
+3. **Optional reverse proxy (nginx / Cloudflare Tunnel)**:
+   nginx is no longer required for local hosting. If you still place nginx in
+   front of `openapc-agent` (for example, TLS termination, IP allowlisting, or
+   bridging to Docker `cloudflared`), use the simplified reverse-proxy example:
+
+   ```bash
+   sudo install -Dm644 packaging/nginx/openapc-frontend.conf.example \
+     /etc/nginx/sites-available/openapc
+   sudo ln -sf /etc/nginx/sites-available/openapc /etc/nginx/sites-enabled/openapc
+   sudo nginx -t
+   sudo systemctl reload nginx
+   ```
+
+   When `cloudflared` runs in Docker bridge mode, keep `openapc-agent` bound to
+   `127.0.0.1:6547`, point the Cloudflare Tunnel origin at nginx on the host
+   gateway, and avoid binding nginx to a specific Docker bridge IP. The bridge
+   may not exist yet when nginx starts during boot.
