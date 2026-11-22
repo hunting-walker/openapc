@@ -10,6 +10,7 @@ BINDIR="$PREFIX/bin"
 DOCDIR="$PREFIX/share/doc/openapc"
 CONFIG_DIR="$SYSCONFDIR/openapc"
 CONFIG_FILE="$CONFIG_DIR/openapc.toml"
+NOTIFY_CONFIG_FILE="$CONFIG_DIR/notifications.toml"
 TOKEN_FILE="$CONFIG_DIR/api.token"
 SERVICE_FILE="$SYSTEMD_DIR/openapc-agent.service"
 LOG_DIR="${LOG_DIR:-/var/log/openapc}"
@@ -61,6 +62,14 @@ else
     echo "kept existing config: $CONFIG_FILE"
 fi
 
+if [ ! -f "$NOTIFY_CONFIG_FILE" ]; then
+    install -m600 packaging/notifications.toml.example "$NOTIFY_CONFIG_FILE"
+    echo "installed default notification config: $NOTIFY_CONFIG_FILE"
+else
+    chmod 600 "$NOTIFY_CONFIG_FILE"
+    echo "kept existing notification config: $NOTIFY_CONFIG_FILE"
+fi
+
 if [ ! -f "$TOKEN_FILE" ]; then
     generate_token
     echo "generated bearer token: $TOKEN_FILE"
@@ -72,6 +81,7 @@ fi
 install -Dm644 README.md "$DOCDIR/README.md"
 install -Dm644 packaging/README.md "$DOCDIR/deployment.md"
 install -Dm644 packaging/openapc.toml.example "$DOCDIR/openapc.toml.example"
+install -Dm644 packaging/notifications.toml.example "$DOCDIR/notifications.toml.example"
 install -Dm644 packaging/openapc-agent.service "$SERVICE_FILE"
 
 if command -v systemctl >/dev/null 2>&1; then

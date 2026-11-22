@@ -71,6 +71,7 @@ install -Dm644 packaging/openapc.toml.example "$PKG_ROOT/etc/openapc/openapc.tom
 install -Dm644 README.md "$PKG_ROOT/usr/share/doc/openapc/README.md"
 install -Dm644 packaging/README.md "$PKG_ROOT/usr/share/doc/openapc/deployment.md"
 install -Dm644 packaging/openapc.toml.example "$PKG_ROOT/usr/share/doc/openapc/openapc.toml.example"
+install -Dm644 packaging/notifications.toml.example "$PKG_ROOT/usr/share/doc/openapc/notifications.toml.example"
 install -d -m755 "$PKG_ROOT/var/log/openapc"
 
 cat >"$PKG_ROOT/usr/share/doc/openapc/copyright" <<'EOF'
@@ -168,6 +169,9 @@ real host shutdown is enabled.
 .TP
 .I /etc/openapc/openapc.toml
 Default agent configuration.
+.TP
+.I /etc/openapc/notifications.toml
+External notification defaults and channels (mode 0600).
 .TP
 .I /etc/openapc/api.token
 Bearer token file for the local REST API. The systemd unit loads it via systemd
@@ -345,6 +349,14 @@ case "$1" in
         fi
         chown root:root /etc/openapc/api.token
         chmod 0600 /etc/openapc/api.token
+        if [ ! -f /etc/openapc/notifications.toml ]; then
+            install -m 0600 -o root -g root \
+                /usr/share/doc/openapc/notifications.toml.example \
+                /etc/openapc/notifications.toml
+        else
+            chown root:root /etc/openapc/notifications.toml
+            chmod 0600 /etc/openapc/notifications.toml
+        fi
         if command -v systemctl >/dev/null 2>&1; then
             systemctl daemon-reload >/dev/null 2>&1 || true
         fi
@@ -383,7 +395,7 @@ case "$1" in
         if command -v deb-systemd-helper >/dev/null 2>&1; then
             deb-systemd-helper purge openapc-agent.service >/dev/null || true
         fi
-        rm -f /etc/openapc/api.token
+        rm -f /etc/openapc/api.token /etc/openapc/notifications.toml /etc/openapc/notifications.toml.bak
         rmdir /etc/openapc 2>/dev/null || true
         rmdir /var/log/openapc 2>/dev/null || true
         ;;

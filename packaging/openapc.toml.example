@@ -77,63 +77,11 @@ retention_hours = 24
 # false disables terminal broadcasts. true sends agent notifications to all
 # logged-in users through the system wall command. Event logging is unaffected.
 all = false
-# Optional hostname override included in external notifications. Defaults to
-# the system hostname.
-# hostname = "nas-01"
-# Default delivery timeout in seconds for external webhooks, commands, and SMTP.
-# timeout_secs = 8
-# Default per-(channel, event) cooldown in seconds to suppress rapid duplicates.
-# Set 0 to disable cooldown. `shutdown_started` always bypasses cooldown.
-# cooldown_secs = 60
-
-# Optional external webhook channels (repeat `[[notify.webhooks]]` for multiple
-# targets). Secrets can be loaded from mode 0600 files via `url_file` or
-# `bearer_token_file` instead of embedding them directly in openapc.toml.
-# Supported presets:
-#   "generic" (default JSON), "bark", "ntfy", "gotify",
-#   "wecom", "feishu", "dingtalk", "discord", "slack", "telegram"
-# [[notify.webhooks]]
-# name = "bark"
-# enabled = true
-# preset = "bark"
-# url_file = "/etc/openapc/notify/bark.url"
-# # url = "https://example.invalid/webhook"
-# # bearer_token_file = "/etc/openapc/notify/webhook.token"
-# # chat_id = "123456789" # required for preset = "telegram" unless in URL
-# # headers = { X-OpenAPC-Env = "prod" }
-# # events = ["online", "on_battery", "low_battery", "runtime_low", "output_load_high", "communication_lost", "shutdown_scheduled", "shutdown_started"]
-# # timeout_secs = 8
-# # cooldown_secs = 60
-
-# Optional external command/script hooks (PowerChute command-file equivalent).
-# Event metadata and latest UPS metrics are passed through `OPENAPC_*` env vars.
-# Keep scripts outside `/home` when running under systemd (`ProtectHome=true`).
-# [[notify.commands]]
-# name = "custom-hook"
-# enabled = true
-# program = "/usr/local/bin/openapc-hook.sh"
-# args = ["--notify"]
-# # events = ["on_battery", "online", "low_battery", "shutdown_started"]
-# # timeout_secs = 10
-# # cooldown_secs = 60
-
-# Optional SMTP email channels.
-# Security options: "starttls" (default port 587), "tls" (SMTPS, port 465),
-# or "none" (port 25, for trusted local relays).
-# [[notify.emails]]
-# name = "ops-mail"
-# enabled = true
-# host = "smtp.example.com"
-# port = 587
-# security = "starttls"
-# username = "alerts@example.com"
-# password_file = "/etc/openapc/notify/smtp.pass"
-# from = "OpenAPC <alerts@example.com>"
-# to = ["admin@example.com"]
-# # subject_prefix = "[OpenAPC]"
-# # events = ["online", "on_battery", "low_battery", "runtime_low", "output_load_high", "communication_lost", "shutdown_scheduled", "shutdown_started"]
-# # timeout_secs = 10
-# # cooldown_secs = 60
+# Dedicated mode 0600 file for external notification defaults and channels
+# (webhooks, SMTP email, command hooks). Changes made in the Web UI are written
+# here instead of openapc.toml so secrets stay out of this file.
+# See notifications.toml.example for full channel syntax.
+config_file = "/etc/openapc/notifications.toml"
 
 [web]
 # Local dashboard and REST API. false disables all web endpoints.

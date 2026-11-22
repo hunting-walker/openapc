@@ -9,7 +9,8 @@ mod notify;
 
 pub use notify::{
     default_external_notify_events, CommandNotifyConfig, EmailNotifyConfig, EmailSecurity,
-    WebhookNotifyConfig, WebhookPreset, DEFAULT_NOTIFY_COOLDOWN_SECS, DEFAULT_NOTIFY_TIMEOUT_SECS,
+    NotificationsFileConfig, WebhookNotifyConfig, WebhookPreset, DEFAULT_NOTIFY_COOLDOWN_SECS,
+    DEFAULT_NOTIFY_TIMEOUT_SECS,
 };
 
 pub const DEFAULT_HISTORY_RETENTION_HOURS: u64 = 24;
@@ -104,6 +105,7 @@ pub struct AgentConfig {
     pub usb_report_id: u8,
     pub usb_report_size: usize,
     pub notify_all: bool,
+    pub notify_config_file: Option<PathBuf>,
     pub notify_hostname: Option<String>,
     pub notify_timeout_secs: u64,
     pub notify_cooldown_secs: u64,
@@ -143,6 +145,7 @@ impl Default for AgentConfig {
             usb_report_id: 0,
             usb_report_size: 64,
             notify_all: false,
+            notify_config_file: None,
             notify_hostname: None,
             notify_timeout_secs: DEFAULT_NOTIFY_TIMEOUT_SECS,
             notify_cooldown_secs: DEFAULT_NOTIFY_COOLDOWN_SECS,
@@ -172,11 +175,17 @@ impl AgentConfig {
 
     pub fn from_file(path: &Path) -> AppResult<Self> {
         let contents = fs::read_to_string(path)?;
-        if path.extension().and_then(|value| value.to_str()) == Some("toml") {
-            Self::from_toml_str(&contents)
+        let mut config = if path.extension().and_then(|value| value.to_str()) == Some("toml") {
+            Self::from_toml_str(&contents)?
         } else {
-            Self::from_ini_str(&contents)
+            Self::from_ini_str(&contents)?
+        };
+        if let Some(raw_notify_path) = config.notify_config_file.clone() {
+            let resolved = resolve_relative_config_path(path, &raw_notify_path);
+            config.notify_config_file = Some(resolved.clone());
+            config.load_notifications_file(&resolved)?;
         }
+        Ok(config)
     }
 
     pub fn from_toml_str(contents: &str) -> AppResult<Self> {
@@ -184,13 +193,20 @@ impl AgentConfig {
             .parse::<toml::Value>()
             .map_err(|err| app_error(format!("invalid TOML config: {err}")))?;
         let mut config = Self::default();
-        apply_toml_value(&mut config, "", &value)?;
+        let mut has_inline_external_notify = false;
+        apply_toml_value(&mut config, "", &value, &mut has_inline_external_notify)?;
+        if config.notify_config_file.is_some() && has_inline_external_notify {
+            return Err(app_error(
+                "notify.config_file cannot be combined with inline external notification settings or channels in openapc.toml; move them into the notification config file",
+            ));
+        }
         config.validate()?;
         Ok(config)
     }
 
     pub fn from_ini_str(contents: &str) -> AppResult<Self> {
         let mut config = Self::default();
+        let mut has_inline_external_notify = false;
         let mut section = String::new();
 
         for (index, raw_line) in contents.lines().enumerate() {
@@ -212,6 +228,9 @@ impl AgentConfig {
             };
 
             let key = normalize_key(&section, raw_key);
+            if is_inline_external_notify_key(&key) {
+                has_inline_external_notify = true;
+            }
             let value = clean_value(raw_value);
             config.apply(&key, &value).map_err(|err| {
                 app_error(format!(
@@ -221,8 +240,36 @@ impl AgentConfig {
             })?;
         }
 
+        if config.notify_config_file.is_some() && has_inline_external_notify {
+            return Err(app_error(
+                "notify.config_file cannot be combined with inline external notification settings or channels in openapc.toml; move them into the notification config file",
+            ));
+        }
+
         config.validate()?;
         Ok(config)
+    }
+
+    fn load_notifications_file(&mut self, path: &Path) -> AppResult<()> {
+        let contents = match fs::read_to_string(path) {
+            Ok(contents) => contents,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                return Err(app_error(format!(
+                    "failed to read notification config {}: {err}",
+                    path.display()
+                )));
+            }
+        };
+        let notify_config = NotificationsFileConfig::from_toml_str(&contents).map_err(|err| {
+            app_error(format!(
+                "invalid notification config {}: {err}",
+                path.display()
+            ))
+        })?;
+        notify_config.apply_to(self);
+        self.validate()?;
+        Ok(())
     }
 
     pub fn validate(&self) -> AppResult<()> {
@@ -372,6 +419,9 @@ impl AgentConfig {
                 self.usb_report_size = parse_usize(value)?
             }
             "notify.all" | "notify_all" => self.notify_all = parse_bool(value)?,
+            "notify.config_file" | "notify.file" | "notify_config_file" => {
+                self.notify_config_file = non_empty_path(value)
+            }
             "notify.hostname" | "notify_hostname" => {
                 self.notify_hostname = non_empty_string_option(value)
             }
@@ -480,34 +530,55 @@ impl AgentConfig {
     }
 }
 
-fn apply_toml_value(config: &mut AgentConfig, prefix: &str, value: &toml::Value) -> AppResult<()> {
+fn apply_toml_value(
+    config: &mut AgentConfig,
+    prefix: &str,
+    value: &toml::Value,
+    has_inline_external_notify: &mut bool,
+) -> AppResult<()> {
     match value {
         toml::Value::Table(table) => {
             for (key, value) in table {
                 let normalized = normalize_key(prefix, key);
-                apply_toml_value(config, &normalized, value)?;
+                apply_toml_value(config, &normalized, value, has_inline_external_notify)?;
             }
             Ok(())
         }
-        toml::Value::String(value) => config.apply(prefix, value),
+        toml::Value::String(value) => {
+            if is_inline_external_notify_key(prefix) {
+                *has_inline_external_notify = true;
+            }
+            config.apply(prefix, value)
+        }
         toml::Value::Integer(value) => {
             if *value < 0 {
                 return Err(app_error(format!(
                     "invalid config value for {prefix}: expected non-negative integer"
                 )));
             }
+            if is_inline_external_notify_key(prefix) {
+                *has_inline_external_notify = true;
+            }
             config.apply(prefix, &value.to_string())
         }
-        toml::Value::Boolean(value) => config.apply(prefix, if *value { "true" } else { "false" }),
+        toml::Value::Boolean(value) => {
+            if is_inline_external_notify_key(prefix) {
+                *has_inline_external_notify = true;
+            }
+            config.apply(prefix, if *value { "true" } else { "false" })
+        }
         toml::Value::Array(items) if prefix == "notify.webhooks" => {
+            *has_inline_external_notify = true;
             config.notify_webhooks = notify::parse_webhooks_toml(items)?;
             Ok(())
         }
         toml::Value::Array(items) if prefix == "notify.commands" => {
+            *has_inline_external_notify = true;
             config.notify_commands = notify::parse_commands_toml(items)?;
             Ok(())
         }
         toml::Value::Array(items) if prefix == "notify.emails" => {
+            *has_inline_external_notify = true;
             config.notify_emails = notify::parse_emails_toml(items)?;
             Ok(())
         }
@@ -539,6 +610,32 @@ fn apply_toml_value(config: &mut AgentConfig, prefix: &str, value: &toml::Value)
         toml::Value::Float(_) | toml::Value::Datetime(_) | toml::Value::Array(_) => Err(app_error(
             format!("invalid config value for {prefix}: expected string, integer, or boolean"),
         )),
+    }
+}
+
+fn is_inline_external_notify_key(key: &str) -> bool {
+    matches!(
+        key,
+        "notify.hostname"
+            | "notify_hostname"
+            | "notify.timeout_secs"
+            | "notify.timeout"
+            | "notify_timeout_secs"
+            | "notify.cooldown_secs"
+            | "notify.cooldown"
+            | "notify_cooldown_secs"
+    )
+}
+
+fn resolve_relative_config_path(base_config_path: &Path, target: &Path) -> PathBuf {
+    if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        base_config_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(|parent| parent.join(target))
+            .unwrap_or_else(|| target.to_path_buf())
     }
 }
 
@@ -923,6 +1020,25 @@ mod tests {
         assert!(config.web_enabled);
         assert_eq!(config.web_token_access, Some(WebKeyAccess::ReadOnly));
         assert!(config.web_keys.is_empty());
+        assert_eq!(
+            config.notify_config_file,
+            Some(PathBuf::from("/etc/openapc/notifications.toml"))
+        );
+    }
+
+    #[test]
+    fn parses_packaged_notifications_example_config() {
+        let notify = NotificationsFileConfig::from_toml_str(include_str!(
+            "../packaging/notifications.toml.example"
+        ))
+        .expect("packaged notifications example config");
+
+        assert_eq!(notify.hostname, None);
+        assert_eq!(notify.timeout_secs, 8);
+        assert_eq!(notify.cooldown_secs, 60);
+        assert!(notify.webhooks.is_empty());
+        assert!(notify.commands.is_empty());
+        assert!(notify.emails.is_empty());
     }
 
     #[test]
@@ -1152,5 +1268,105 @@ mod tests {
         )
         .unwrap_err();
         assert!(bad_event.to_string().contains("unknown event kind"));
+    }
+
+    #[test]
+    fn loads_external_notifications_from_separate_file_and_rejects_mixed_inline() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "openapc-notify-split-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let main_path = dir.join("openapc.toml");
+        let notify_path = dir.join("notifications.toml");
+
+        fs::write(
+            &main_path,
+            "[ups]\ndriver = \"mock\"\n\n[notify]\nall = false\nconfig_file = \"notifications.toml\"\n",
+        )
+        .expect("write main config");
+
+        // Missing notifications.toml succeeds with default external settings.
+        let missing_ok = AgentConfig::from_file(&main_path).expect("missing notify file ok");
+        assert_eq!(missing_ok.notify_config_file, Some(notify_path.clone()));
+        assert_eq!(missing_ok.notify_timeout_secs, DEFAULT_NOTIFY_TIMEOUT_SECS);
+        assert!(missing_ok.notify_webhooks.is_empty());
+
+        fs::write(
+            &notify_path,
+            r#"
+hostname = "lab-nas"
+timeout_secs = 12
+cooldown_secs = 30
+
+[[webhooks]]
+name = "feishu"
+preset = "feishu"
+url = "https://open.feishu.cn/open-apis/bot/v2/hook/secret"
+
+[[commands]]
+name = "local-script"
+program = "/bin/true"
+
+[[emails]]
+name = "ops"
+host = "smtp.example.com"
+from = "OpenAPC <alerts@example.com>"
+to = ["admin@example.com"]
+"#,
+        )
+        .expect("write notifications.toml");
+
+        let loaded = AgentConfig::from_file(&main_path).expect("load split config");
+        assert_eq!(loaded.notify_hostname.as_deref(), Some("lab-nas"));
+        assert_eq!(loaded.notify_timeout_secs, 12);
+        assert_eq!(loaded.notify_cooldown_secs, 30);
+        assert_eq!(loaded.notify_webhooks.len(), 1);
+        assert_eq!(loaded.notify_webhooks[0].name, "feishu");
+        assert_eq!(loaded.notify_commands.len(), 1);
+        assert_eq!(loaded.notify_emails.len(), 1);
+
+        // Wrapped [notify] syntax copied from legacy openapc.toml is also accepted.
+        let wrapped = NotificationsFileConfig::from_toml_str(
+            r#"
+[notify]
+hostname = "copied-host"
+timeout_secs = 9
+
+[[notify.webhooks]]
+name = "bark"
+preset = "bark"
+url = "https://api.day.app/key"
+"#,
+        )
+        .expect("parse wrapped notifications toml");
+        assert_eq!(wrapped.hostname.as_deref(), Some("copied-host"));
+        assert_eq!(wrapped.timeout_secs, 9);
+        assert_eq!(wrapped.webhooks.len(), 1);
+
+        // Reject notify.all inside notifications.toml.
+        let err_all = NotificationsFileConfig::from_toml_str("all = true\n").unwrap_err();
+        assert!(err_all.to_string().contains("openapc.toml"));
+
+        // Reject combining notify.config_file with inline external settings/channels in openapc.toml.
+        let mixed = AgentConfig::from_toml_str(
+            r#"
+[notify]
+all = false
+config_file = "/etc/openapc/notifications.toml"
+
+[[notify.webhooks]]
+name = "dup"
+url = "https://example.invalid/hook"
+"#,
+        )
+        .unwrap_err();
+        assert!(mixed.to_string().contains("cannot be combined"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

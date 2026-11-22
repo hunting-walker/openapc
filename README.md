@@ -286,24 +286,31 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/jso
 ## External Notifications
 
 Beyond local event logs and optional `wall` broadcasts, `openapc-agent` can
-deliver power and shutdown alerts asynchronously through three channel types
-configured in `openapc.toml` (see [packaging/openapc.toml.example](packaging/openapc.toml.example)
-for full examples):
+deliver power and shutdown alerts asynchronously through three channel types.
+In the packaged setup, `openapc.toml` references a dedicated mode `0600` file
+via `[notify] config_file = "/etc/openapc/notifications.toml"` (see
+[packaging/notifications.toml.example](packaging/notifications.toml.example)
+for full examples), keeping webhook URLs and SMTP credentials out of
+`openapc.toml` while remaining backward-compatible with inline `[[notify.*]]`
+tables:
 
-- **Webhooks (`[[notify.webhooks]]`)**: supports `generic` (structured JSON),
-  `bark`, `ntfy`, `gotify`, `wecom`, `feishu`, `dingtalk`, `discord`, `slack`,
-  and `telegram` presets, plus `url_file` / `bearer_token_file` secret loading.
-- **Command / script hooks (`[[notify.commands]]`)**: runs external scripts with
-  enforced timeout and `OPENAPC_*` event/snapshot environment variables.
-- **SMTP email (`[[notify.emails]]`)**: supports `starttls`, `tls` (SMTPS),
-  and plain local relays, with `password_file` secret loading.
+- **Webhooks (`[[webhooks]]`)**: supports `generic` (structured JSON),
+  `feishu`, `bark`, `ntfy`, `gotify`, `wecom`, `dingtalk`, `discord`, `slack`,
+  and `telegram` presets, plus optional `url_file` / `bearer_token_file` secret
+  loading.
+- **Command / script hooks (`[[commands]]`)**: runs external scripts with
+  enforced timeout and `OPENAPC_*` event/snapshot environment variables
+  (read-only in the Web UI for security).
+- **SMTP email (`[[emails]]`)**: supports `starttls`, `tls` (SMTPS),
+  and plain local relays, with inline `password` or `password_file` loading.
 
 External delivery runs on a dedicated non-blocking background worker with
 per-channel cooldowns so unreachable networks during a power outage never delay
 polling or host shutdown. Initial startup `online` samples are suppressed while
-recoveries from `on_battery` or `communication_lost` notify normally. Use
-`POST /api/v1/notify/test` (or the **Send test** buttons in Settings) to verify
-channels ahead of time.
+recoveries from `on_battery` or `communication_lost` notify normally. Webhook
+and SMTP channels can be managed live from **Settings → Notifications** in the
+Web UI (persisted atomically with mode `0600`) or tested via
+`POST /api/v1/notify/test`.
 
 `/api/v1/health` reports `starting`, `healthy`, `degraded`, or `stale`. It also
 includes the current line state, snapshot age, and the last successful UPS
@@ -466,6 +473,7 @@ sudo ./target/debug/openapc-agent --driver serial --serial-port /dev/ttyUSB0 --s
 Packaging examples are provided under `packaging/`:
 
 - `openapc.toml.example`: conservative default config with dry-run shutdown.
+- `notifications.toml.example`: annotated mode `0600` external notification config reference.
 - `openapc-agent.service`: systemd service using `/etc/openapc/openapc.toml`.
 - `install.sh`: installs release binaries, config, systemd unit, docs, and a
   local bearer token file.

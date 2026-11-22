@@ -339,6 +339,7 @@ function jsonResponse(body: unknown, status = 200): Response {
 function mockNotifyManagementResponse() {
   return {
     all: false,
+    config_file: '/etc/openapc/notifications.toml',
     hostname: 'nas-01',
     effective_hostname: 'nas-01',
     timeout_secs: 8,

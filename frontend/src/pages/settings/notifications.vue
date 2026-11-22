@@ -135,6 +135,7 @@ const hasEnabledChannel = computed(() =>
 )
 
 const isEditing = computed(() => editingChannelName.value !== null)
+const notifyConfigFileLabel = computed(() => notifyConfig.value?.config_file ?? 'openapc.toml')
 
 onMounted(() => {
   if (!notifyConfig.value) {
@@ -422,7 +423,7 @@ async function confirmDeleteChannel() {
 
     <UPageCard
       title="Defaults"
-      description="Shared delivery settings applied immediately to outgoing alerts and persisted to openapc.toml."
+      :description="`Shared delivery settings applied immediately to outgoing alerts and persisted to ${notifyConfigFileLabel}.`"
       variant="naked"
       orientation="horizontal"
       class="mb-4"
@@ -509,7 +510,7 @@ async function confirmDeleteChannel() {
 
     <UPageCard
       title="Channels"
-      description="Webhook and SMTP email channels can be managed here; command hooks are read-only for safety and configured in openapc.toml."
+      :description="`Webhook and SMTP email channels can be managed here; command hooks are read-only for safety and configured in ${notifyConfigFileLabel}.`"
       variant="naked"
       class="mb-4 mt-8"
     />
@@ -583,7 +584,7 @@ async function confirmDeleteChannel() {
     <UModal
       v-model:open="channelModalOpen"
       :title="isEditing ? `Edit channel · ${editingChannelName}` : 'Add notification channel'"
-      description="Changes take effect immediately and are persisted atomically to openapc.toml."
+      :description="`Changes take effect immediately and are persisted atomically to ${notifyConfigFileLabel}.`"
     >
       <template #body>
         <div class="space-y-4">
@@ -861,7 +862,7 @@ async function confirmDeleteChannel() {
     <UModal
       v-model:open="deleteModalOpen"
       title="Delete notification channel"
-      :description="`Remove channel ${pendingDeleteName ?? ''} from openapc.toml and stop sending alerts to it?`"
+      :description="`Remove channel ${pendingDeleteName ?? ''} from ${notifyConfigFileLabel} and stop sending alerts to it?`"
     >
       <template #footer>
         <div class="flex w-full justify-end gap-2">

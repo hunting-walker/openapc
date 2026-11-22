@@ -607,6 +607,7 @@ impl ConfigResponse {
             },
             notify: NotifyConfigResponse {
                 all: config.notify_all,
+                config_file: display_path(config.notify_config_file.as_ref()),
                 hostname: config.notify_hostname.clone(),
                 timeout_secs: config.notify_timeout_secs,
                 cooldown_secs: config.notify_cooldown_secs,
@@ -665,6 +666,7 @@ pub(super) struct ShutdownConfigResponse {
 #[derive(Debug, Serialize)]
 pub(super) struct NotifyConfigResponse {
     all: bool,
+    config_file: Option<String>,
     hostname: Option<String>,
     timeout_secs: u64,
     cooldown_secs: u64,

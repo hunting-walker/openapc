@@ -130,6 +130,7 @@ export interface ConfigResponse {
   }
   notify: {
     all: boolean
+    config_file?: string | null
     hostname?: string | null
     timeout_secs?: number
     cooldown_secs?: number
@@ -296,6 +297,7 @@ export interface NotifyChannelDetailResponse {
 
 export interface NotifyManagementResponse {
   all: boolean
+  config_file?: string | null
   hostname: string | null
   effective_hostname: string
   timeout_secs: number

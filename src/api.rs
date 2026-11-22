@@ -1444,6 +1444,135 @@ mod tests {
         let _ = std::fs::remove_file(backup_path);
     }
 
+    #[tokio::test]
+    async fn notify_management_endpoints_persist_to_separate_notifications_file_with_0600_mode() {
+        let dir = temp_dir("notify-split-api");
+        std::fs::create_dir_all(&dir).expect("create split test dir");
+        let main_path = dir.join("openapc.toml");
+        let notify_path = dir.join("notifications.toml");
+        let main_original = "[ups]\ndriver = \"mock\"\n\n[notify]\nall = false\nconfig_file = \"notifications.toml\"\n\n[web]\nenabled = true\nallow_writes = true\n";
+        std::fs::write(&main_path, main_original).expect("write main config");
+
+        let config = AgentConfig::from_file(&main_path).expect("load split config");
+        let shared_state = SharedAgentState::new(config);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let state = Arc::new(ApiState {
+            config_path: Some(main_path.clone()),
+            shared_state: shared_state.clone(),
+            api_keys: test_api_keys(),
+            frontend: FrontendAssets::default_without_directory(),
+        });
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, api_router(state)).await;
+        });
+
+        let (status, _, body) = send_http_request(
+            addr,
+            "GET /api/v1/notify/config HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(body.contains("notifications.toml"));
+
+        // Updating external defaults without changing `all` writes notifications.toml (0600)
+        // and leaves openapc.toml completely untouched.
+        let settings_body =
+            r#"{"all":false,"hostname":"split-nas","timeout_secs":12,"cooldown_secs":45}"#;
+        let (status, _, _) = send_http_request(
+            addr,
+            &format!(
+                "PUT /api/v1/notify/settings HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                settings_body.len(),
+                settings_body
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(notify_path.exists());
+        assert!(!config_backup_path(&main_path).exists());
+        assert_eq!(
+            std::fs::read_to_string(&main_path).expect("read main"),
+            main_original
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&notify_path)
+                .expect("notify metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Creating a channel writes ONLY to notifications.toml (and keeps 0600 on file + .bak).
+        let create_body = r#"{"name":"feishu","kind":"webhook","enabled":true,"events":["on_battery","online"],"webhook":{"preset":"feishu","url":"https://open.feishu.cn/open-apis/bot/v2/hook/split-secret"}}"#;
+        let (status, _, body) = send_http_request(
+            addr,
+            &format!(
+                "POST /api/v1/notify/channels HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                create_body.len(),
+                create_body
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(body.contains("\"name\":\"feishu\""));
+        assert!(!config_backup_path(&main_path).exists());
+        assert!(config_backup_path(&notify_path).exists());
+        let notify_contents = std::fs::read_to_string(&notify_path).expect("read notify file");
+        assert!(notify_contents.contains("[[webhooks]]"));
+        assert!(!notify_contents.contains("[[notify.webhooks]]"));
+        assert!(notify_contents.contains("split-secret"));
+        assert!(!std::fs::read_to_string(&main_path)
+            .expect("read main again")
+            .contains("split-secret"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for file in [&notify_path, &config_backup_path(&notify_path)] {
+                let mode = std::fs::metadata(file)
+                    .expect("file metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+        }
+
+        // Changing `all` updates openapc.toml without disturbing notifications.toml channels.
+        let toggle_all_body =
+            r#"{"all":true,"hostname":"split-nas","timeout_secs":12,"cooldown_secs":45}"#;
+        let (status, _, _) = send_http_request(
+            addr,
+            &format!(
+                "PUT /api/v1/notify/settings HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                toggle_all_body.len(),
+                toggle_all_body
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+
+        let reloaded = AgentConfig::from_file(&main_path).expect("reload split config");
+        assert!(reloaded.notify_all);
+        assert_eq!(reloaded.notify_hostname.as_deref(), Some("split-nas"));
+        assert_eq!(reloaded.notify_timeout_secs, 12);
+        assert_eq!(reloaded.notify_cooldown_secs, 45);
+        assert_eq!(reloaded.notify_webhooks.len(), 1);
+        assert_eq!(
+            reloaded.notify_webhooks[0].url.as_deref(),
+            Some("https://open.feishu.cn/open-apis/bot/v2/hook/split-secret")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(feature = "embedded-ui")]
     #[tokio::test]
     async fn embedded_frontend_serves_built_ui_and_directory_overrides_it() {

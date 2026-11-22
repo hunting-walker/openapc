@@ -30,14 +30,16 @@ sudo packaging/install.sh
 ```
 
 The installer places binaries under `/usr/local/bin`, installs the systemd unit
-under `/etc/systemd/system`, creates `/etc/openapc/openapc.toml` if missing, and
-generates `/etc/openapc/api.token` if missing. It also creates
-`/etc/openapc/keys` for named key files and `/var/log/openapc` for the default
-persistent event and telemetry logs.
+under `/etc/systemd/system`, creates `/etc/openapc/openapc.toml` and
+`/etc/openapc/notifications.toml` (mode `0600`) if missing, and generates
+`/etc/openapc/api.token` if missing. It also creates `/etc/openapc/keys` for
+named key files and `/var/log/openapc` for the default persistent event and
+telemetry logs.
 Existing config and token files are preserved.
-The fully annotated configuration reference is installed as
-`/usr/local/share/doc/openapc/openapc.toml.example`, so an existing config can
-be compared with new options after an upgrade.
+The fully annotated configuration references are installed as
+`/usr/local/share/doc/openapc/openapc.toml.example` and
+`/usr/local/share/doc/openapc/notifications.toml.example`, so existing configs
+can be compared with new options after an upgrade.
 
 The local REST API is enabled in the packaged example config on PowerChute's
 familiar local port:

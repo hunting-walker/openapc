@@ -1,5 +1,6 @@
 #[cfg(test)]
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 
@@ -10,13 +11,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{
     default_external_notify_events, AgentConfig, CommandNotifyConfig, EmailNotifyConfig,
-    EmailSecurity, WebhookNotifyConfig, WebhookPreset,
+    EmailSecurity, NotificationsFileConfig, WebhookNotifyConfig, WebhookPreset,
 };
 use crate::events::EventKind;
 use crate::notify::{resolve_hostname, send_test_notifications, ChannelDeliveryResult};
+use crate::AppResult;
 
 use super::config_routes::{
-    persist_config_file, remove_section_setting, rewrite_section_setting, CONFIG_WRITE_LOCK,
+    config_backup_path, display_path, join_config_lines, persist_config_file,
+    remove_section_setting, rewrite_section_setting, setting_line_key, CONFIG_WRITE_LOCK,
 };
 use super::{require_api_writes, ApiError, ApiState, AuthenticatedKey};
 
@@ -108,6 +111,7 @@ pub(super) struct EmailChannelInput {
 #[derive(Debug, Serialize)]
 pub(super) struct NotifyManagementResponse {
     all: bool,
+    config_file: Option<String>,
     hostname: Option<String>,
     effective_hostname: String,
     timeout_secs: u64,
@@ -175,7 +179,7 @@ pub(super) async fn get_notify_config(
     let config = state.config();
     Json(NotifyManagementResponse::from_config(
         &config,
-        state.config_path.is_some(),
+        state.config_path.as_deref(),
     ))
 }
 
@@ -193,6 +197,7 @@ pub(super) async fn update_notify_settings(
     })?;
 
     let mut next_config = state.config();
+    let previous_all = next_config.notify_all;
     next_config.notify_all = body.all;
     next_config.notify_hostname = normalize_optional_string(body.hostname);
     next_config.notify_timeout_secs = body.timeout_secs;
@@ -201,13 +206,7 @@ pub(super) async fn update_notify_settings(
         .validate()
         .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err.to_string()))?;
 
-    if let Some(path) = &state.config_path {
-        let updated = next_config.clone();
-        persist_config_file(path, |contents| {
-            Ok(rewrite_notify_settings(contents, &updated))
-        })
-        .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
-    }
+    persist_notify_settings(state.config_path.as_deref(), &next_config, previous_all)?;
 
     state
         .shared_state
@@ -216,7 +215,7 @@ pub(super) async fn update_notify_settings(
 
     Ok(Json(NotifyManagementResponse::from_config(
         &next_config,
-        state.config_path.is_some(),
+        state.config_path.as_deref(),
     )))
 }
 
@@ -259,9 +258,12 @@ pub(super) async fn create_notify_channel(
             next_config.notify_emails.push(email);
         }
         "command" => {
+            let target = notify_config_target_label(&next_config);
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
-                "command hook channels execute local programs and must be configured in openapc.toml",
+                format!(
+                    "command hook channels execute local programs and must be configured in {target}"
+                ),
             ));
         }
         other => {
@@ -276,9 +278,7 @@ pub(super) async fn create_notify_channel(
         .validate()
         .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err.to_string()))?;
 
-    if let Some(path) = &state.config_path {
-        persist_notify_channels(path, &next_config)?;
-    }
+    persist_notify_channels(state.config_path.as_deref(), &next_config)?;
 
     state
         .shared_state
@@ -287,7 +287,7 @@ pub(super) async fn create_notify_channel(
 
     Ok(Json(NotifyManagementResponse::from_config(
         &next_config,
-        state.config_path.is_some(),
+        state.config_path.as_deref(),
     )))
 }
 
@@ -311,9 +311,10 @@ pub(super) async fn update_notify_channel(
         .iter()
         .any(|command| command.name == name)
     {
+        let target = notify_config_target_label(&next_config);
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "command hook channels execute local programs and must be edited in openapc.toml",
+            format!("command hook channels execute local programs and must be edited in {target}"),
         ));
     }
 
@@ -356,9 +357,7 @@ pub(super) async fn update_notify_channel(
         .validate()
         .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err.to_string()))?;
 
-    if let Some(path) = &state.config_path {
-        persist_notify_channels(path, &next_config)?;
-    }
+    persist_notify_channels(state.config_path.as_deref(), &next_config)?;
 
     state
         .shared_state
@@ -367,7 +366,7 @@ pub(super) async fn update_notify_channel(
 
     Ok(Json(NotifyManagementResponse::from_config(
         &next_config,
-        state.config_path.is_some(),
+        state.config_path.as_deref(),
     )))
 }
 
@@ -390,9 +389,10 @@ pub(super) async fn delete_notify_channel(
         .iter()
         .any(|command| command.name == name)
     {
+        let target = notify_config_target_label(&next_config);
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "command hook channels must be removed from openapc.toml",
+            format!("command hook channels must be removed from {target}"),
         ));
     }
 
@@ -416,9 +416,7 @@ pub(super) async fn delete_notify_channel(
         .validate()
         .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err.to_string()))?;
 
-    if let Some(path) = &state.config_path {
-        persist_notify_channels(path, &next_config)?;
-    }
+    persist_notify_channels(state.config_path.as_deref(), &next_config)?;
 
     state
         .shared_state
@@ -427,7 +425,7 @@ pub(super) async fn delete_notify_channel(
 
     Ok(Json(NotifyManagementResponse::from_config(
         &next_config,
-        state.config_path.is_some(),
+        state.config_path.as_deref(),
     )))
 }
 
@@ -470,7 +468,7 @@ pub(super) async fn send_test_notification(
 }
 
 impl NotifyManagementResponse {
-    fn from_config(config: &AgentConfig, persisted: bool) -> Self {
+    fn from_config(config: &AgentConfig, main_config_path: Option<&FsPath>) -> Self {
         let mut channels = Vec::with_capacity(
             config.notify_webhooks.len()
                 + config.notify_commands.len()
@@ -494,11 +492,12 @@ impl NotifyManagementResponse {
 
         Self {
             all: config.notify_all,
+            config_file: display_path(config.notify_config_file.as_ref()),
             hostname: config.notify_hostname.clone(),
             effective_hostname: resolve_hostname(config.notify_hostname.as_deref()),
             timeout_secs: config.notify_timeout_secs,
             cooldown_secs: config.notify_cooldown_secs,
-            persisted,
+            persisted: config.notify_config_file.is_some() || main_config_path.is_some(),
             available_events: ALL_NOTIFY_EVENTS,
             default_events: default_external_notify_events()
                 .iter()
@@ -798,18 +797,113 @@ fn mask_webhook_url(url: &str) -> String {
     format!("{}://{host}/...", &url[..scheme_pos])
 }
 
-fn persist_notify_channels(path: &FsPath, config: &AgentConfig) -> Result<(), ApiError> {
-    if path.extension().and_then(|ext| ext.to_str()) != Some("toml") {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "external notification channel management requires a .toml config file",
-        ));
-    }
+const DEFAULT_NOTIFICATIONS_TOML_TEMPLATE: &str = "\
+# OpenAPC external notification configuration (mode 0600).
+# Managed by OpenAPC Web UI or edited manually.
+
+timeout_secs = 8
+cooldown_secs = 60
+";
+
+fn notify_config_target_label(config: &AgentConfig) -> String {
+    config
+        .notify_config_file
+        .as_deref()
+        .and_then(|path| path.file_name())
+        .and_then(|name| name.to_str())
+        .unwrap_or("openapc.toml")
+        .to_string()
+}
+
+fn persist_notify_settings(
+    main_path: Option<&FsPath>,
+    config: &AgentConfig,
+    previous_all: bool,
+) -> Result<(), ApiError> {
     let updated = config.clone();
-    persist_config_file(path, |contents| {
-        Ok(rewrite_notify_channels_toml(contents, &updated))
-    })
-    .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))
+    if let Some(notify_path) = &config.notify_config_file {
+        persist_notifications_file(notify_path, |contents| {
+            Ok(rewrite_notifications_file_settings(contents, &updated))
+        })
+        .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+
+        if config.notify_all != previous_all {
+            if let Some(path) = main_path {
+                let all_value = if config.notify_all { "true" } else { "false" };
+                persist_config_file(path, |contents| {
+                    Ok(rewrite_section_setting(
+                        contents, "notify", "all", all_value,
+                    ))
+                })
+                .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+            }
+        }
+        return Ok(());
+    }
+
+    if let Some(path) = main_path {
+        persist_config_file(path, |contents| {
+            Ok(rewrite_notify_settings(contents, &updated))
+        })
+        .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    }
+    Ok(())
+}
+
+fn persist_notify_channels(
+    main_path: Option<&FsPath>,
+    config: &AgentConfig,
+) -> Result<(), ApiError> {
+    let updated = config.clone();
+    if let Some(notify_path) = &config.notify_config_file {
+        persist_notifications_file(notify_path, |contents| {
+            Ok(rewrite_notifications_file_channels_toml(contents, &updated))
+        })
+        .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+        return Ok(());
+    }
+
+    if let Some(path) = main_path {
+        if path.extension().and_then(|ext| ext.to_str()) != Some("toml") {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "external notification channel management requires a .toml config file",
+            ));
+        }
+        persist_config_file(path, |contents| {
+            Ok(rewrite_notify_channels_toml(contents, &updated))
+        })
+        .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    }
+    Ok(())
+}
+
+fn persist_notifications_file<F>(path: &FsPath, transform: F) -> AppResult<()>
+where
+    F: FnOnce(&str) -> AppResult<String>,
+{
+    let (contents, had_existing) = match fs::read_to_string(path) {
+        Ok(contents) => (contents, true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            (DEFAULT_NOTIFICATIONS_TOML_TEMPLATE.to_string(), false)
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let next = transform(&contents)?;
+    NotificationsFileConfig::from_toml_str(&next)?;
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let permissions = crate::persistence::private_file_permissions();
+    if had_existing {
+        let backup_path = config_backup_path(path);
+        crate::persistence::atomic_write(&backup_path, contents.as_bytes(), permissions.clone())?;
+    }
+    crate::persistence::atomic_write(path, next.as_bytes(), permissions)?;
+    Ok(())
 }
 
 fn rewrite_notify_settings(contents: &str, config: &AgentConfig) -> String {
@@ -839,14 +933,129 @@ fn rewrite_notify_settings(contents: &str, config: &AgentConfig) -> String {
     )
 }
 
+fn rewrite_notifications_file_settings(contents: &str, config: &AgentConfig) -> String {
+    let mut next = remove_section_setting(contents, "notify", "hostname");
+    next = remove_section_setting(&next, "notify", "timeout_secs");
+    next = remove_section_setting(&next, "notify", "timeout");
+    next = remove_section_setting(&next, "notify", "cooldown_secs");
+    next = remove_section_setting(&next, "notify", "cooldown");
+
+    next = match &config.notify_hostname {
+        Some(hostname) => rewrite_top_level_setting(&next, "hostname", &toml_string(hostname)),
+        None => remove_top_level_setting(&next, "hostname"),
+    };
+    next = remove_top_level_setting(&next, "timeout");
+    next = rewrite_top_level_setting(
+        &next,
+        "timeout_secs",
+        &config.notify_timeout_secs.to_string(),
+    );
+    next = remove_top_level_setting(&next, "cooldown");
+    rewrite_top_level_setting(
+        &next,
+        "cooldown_secs",
+        &config.notify_cooldown_secs.to_string(),
+    )
+}
+
+fn rewrite_top_level_setting(contents: &str, key: &str, value: &str) -> String {
+    let had_trailing_newline = contents.ends_with('\n');
+    let mut lines = contents.lines().map(str::to_string).collect::<Vec<_>>();
+    let first_table_idx = lines
+        .iter()
+        .position(|line| {
+            let trimmed = line.trim();
+            trimmed.starts_with('[') && trimmed.ends_with(']')
+        })
+        .unwrap_or(lines.len());
+
+    let mut last_setting_idx = None;
+    for (index, line) in lines.iter_mut().enumerate().take(first_table_idx) {
+        let trimmed = line.trim();
+        if let Some(found_key) = setting_line_key(trimmed) {
+            if found_key == key {
+                *line = format!("{key} = {value}");
+                return join_config_lines(lines, had_trailing_newline || !contents.is_empty());
+            }
+            last_setting_idx = Some(index);
+        }
+    }
+
+    let insert_at = if let Some(last_idx) = last_setting_idx {
+        last_idx + 1
+    } else {
+        let mut idx = first_table_idx;
+        while idx > 0 && lines[idx - 1].trim().is_empty() {
+            idx -= 1;
+        }
+        idx
+    };
+
+    lines.insert(insert_at, format!("{key} = {value}"));
+    if insert_at + 1 < lines.len() {
+        let next_trimmed = lines[insert_at + 1].trim();
+        if next_trimmed.starts_with('[') && next_trimmed.ends_with(']') {
+            lines.insert(insert_at + 1, String::new());
+        }
+    }
+    join_config_lines(lines, true)
+}
+
+fn remove_top_level_setting(contents: &str, key: &str) -> String {
+    let had_trailing_newline = contents.ends_with('\n');
+    let mut lines = Vec::new();
+    let mut in_table = false;
+
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_table = true;
+            lines.push(line.to_string());
+            continue;
+        }
+        if !in_table && setting_line_key(trimmed).as_deref() == Some(key) {
+            continue;
+        }
+        lines.push(line.to_string());
+    }
+
+    join_config_lines(lines, had_trailing_newline)
+}
+
 fn rewrite_notify_channels_toml(contents: &str, config: &AgentConfig) -> String {
-    let stripped = strip_toml_array_tables(contents, &["notify.webhooks", "notify.emails"]);
+    rewrite_channels_toml_with_headers(
+        contents,
+        config,
+        &["notify.webhooks", "notify.emails"],
+        "[[notify.webhooks]]",
+        "[[notify.emails]]",
+    )
+}
+
+fn rewrite_notifications_file_channels_toml(contents: &str, config: &AgentConfig) -> String {
+    rewrite_channels_toml_with_headers(
+        contents,
+        config,
+        &["webhooks", "emails", "notify.webhooks", "notify.emails"],
+        "[[webhooks]]",
+        "[[emails]]",
+    )
+}
+
+fn rewrite_channels_toml_with_headers(
+    contents: &str,
+    config: &AgentConfig,
+    strip_targets: &[&str],
+    webhook_header: &str,
+    email_header: &str,
+) -> String {
+    let stripped = strip_toml_array_tables(contents, strip_targets);
     let mut rendered_blocks = Vec::new();
     for webhook in &config.notify_webhooks {
-        rendered_blocks.push(render_webhook_toml(webhook));
+        rendered_blocks.push(render_webhook_toml(webhook, webhook_header));
     }
     for email in &config.notify_emails {
-        rendered_blocks.push(render_email_toml(email));
+        rendered_blocks.push(render_email_toml(email, email_header));
     }
     if rendered_blocks.is_empty() {
         return stripped;
@@ -923,9 +1132,9 @@ fn parse_array_table_header(trimmed: &str) -> Option<String> {
     Some(inner.trim().to_ascii_lowercase())
 }
 
-fn render_webhook_toml(webhook: &WebhookNotifyConfig) -> String {
+fn render_webhook_toml(webhook: &WebhookNotifyConfig, header: &str) -> String {
     let mut lines = vec![
-        "[[notify.webhooks]]".to_string(),
+        header.to_string(),
         format!("name = {}", toml_string(&webhook.name)),
         format!("enabled = {}", webhook.enabled),
         format!("preset = {}", toml_string(webhook.preset.as_str())),
@@ -970,9 +1179,9 @@ fn render_webhook_toml(webhook: &WebhookNotifyConfig) -> String {
     lines.join("\n")
 }
 
-fn render_email_toml(email: &EmailNotifyConfig) -> String {
+fn render_email_toml(email: &EmailNotifyConfig, header: &str) -> String {
     let mut lines = vec![
-        "[[notify.emails]]".to_string(),
+        header.to_string(),
         format!("name = {}", toml_string(&email.name)),
         format!("enabled = {}", email.enabled),
         format!("host = {}", toml_string(&email.host)),
@@ -1120,5 +1329,73 @@ bind = "127.0.0.1:6547"
         assert_eq!(parsed.notify_hostname, None);
         assert_eq!(parsed.notify_timeout_secs, 12);
         assert_eq!(parsed.notify_cooldown_secs, 45);
+    }
+
+    #[test]
+    fn rewrites_standalone_notifications_file_settings_and_channels() {
+        let original = r#"# Standalone notifications file
+timeout_secs = 8
+cooldown_secs = 60
+
+# Commented example
+# [[webhooks]]
+# name = "example"
+
+[[commands]]
+name = "keep-hook"
+program = "/bin/true"
+"#;
+
+        let config = AgentConfig {
+            notify_hostname: Some("home-nas".to_string()),
+            notify_timeout_secs: 15,
+            notify_cooldown_secs: 30,
+            notify_webhooks: vec![WebhookNotifyConfig {
+                name: "feishu".to_string(),
+                enabled: true,
+                preset: WebhookPreset::Feishu,
+                url: Some("https://open.feishu.cn/open-apis/bot/v2/hook/secret".to_string()),
+                url_file: None,
+                bearer_token: None,
+                bearer_token_file: None,
+                chat_id: None,
+                headers: BTreeMap::new(),
+                events: vec![EventKind::OnBattery, EventKind::Online],
+                timeout_secs: None,
+                cooldown_secs: None,
+            }],
+            ..AgentConfig::default()
+        };
+
+        let with_settings = rewrite_notifications_file_settings(original, &config);
+        let with_channels = rewrite_notifications_file_channels_toml(&with_settings, &config);
+        assert!(with_channels.contains("# Standalone notifications file"));
+        assert!(with_channels.contains("# Commented example"));
+        assert!(with_channels.contains("[[commands]]"));
+        assert!(with_channels.contains("[[webhooks]]"));
+        assert!(!with_channels.contains("[[notify.webhooks]]"));
+
+        let parsed =
+            NotificationsFileConfig::from_toml_str(&with_channels).expect("parse standalone");
+        assert_eq!(parsed.hostname.as_deref(), Some("home-nas"));
+        assert_eq!(parsed.timeout_secs, 15);
+        assert_eq!(parsed.cooldown_secs, 30);
+        assert_eq!(parsed.commands.len(), 1);
+        assert_eq!(parsed.commands[0].name, "keep-hook");
+        assert_eq!(parsed.webhooks.len(), 1);
+        assert_eq!(parsed.webhooks[0].name, "feishu");
+
+        let cleared_config = AgentConfig {
+            notify_hostname: None,
+            notify_timeout_secs: 8,
+            notify_cooldown_secs: 60,
+            ..config
+        };
+        let cleared = rewrite_notifications_file_settings(&with_channels, &cleared_config);
+        let reparsed = NotificationsFileConfig::from_toml_str(&cleared).expect("parse cleared");
+        assert_eq!(reparsed.hostname, None);
+        assert_eq!(reparsed.timeout_secs, 8);
+        assert_eq!(reparsed.cooldown_secs, 60);
+        assert_eq!(reparsed.webhooks.len(), 1);
     }
 }

@@ -158,6 +158,123 @@ impl EmailNotifyConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationsFileConfig {
+    pub hostname: Option<String>,
+    pub timeout_secs: u64,
+    pub cooldown_secs: u64,
+    pub webhooks: Vec<WebhookNotifyConfig>,
+    pub commands: Vec<CommandNotifyConfig>,
+    pub emails: Vec<EmailNotifyConfig>,
+}
+
+impl Default for NotificationsFileConfig {
+    fn default() -> Self {
+        Self {
+            hostname: None,
+            timeout_secs: DEFAULT_NOTIFY_TIMEOUT_SECS,
+            cooldown_secs: DEFAULT_NOTIFY_COOLDOWN_SECS,
+            webhooks: Vec::new(),
+            commands: Vec::new(),
+            emails: Vec::new(),
+        }
+    }
+}
+
+impl NotificationsFileConfig {
+    pub fn from_toml_str(contents: &str) -> AppResult<Self> {
+        let value = contents
+            .parse::<toml::Value>()
+            .map_err(|err| app_error(format!("invalid notification TOML config: {err}")))?;
+        let table = value
+            .as_table()
+            .ok_or_else(|| app_error("notification config root must be a TOML table"))?;
+        let mut parsed = Self::default();
+        apply_notifications_table(&mut parsed, table, true)?;
+        parsed.validate()?;
+        Ok(parsed)
+    }
+
+    pub fn validate(&self) -> AppResult<()> {
+        validate_notify_fields(
+            self.timeout_secs,
+            &self.webhooks,
+            &self.commands,
+            &self.emails,
+        )
+    }
+
+    pub fn apply_to(&self, config: &mut AgentConfig) {
+        config.notify_hostname = self.hostname.clone();
+        config.notify_timeout_secs = self.timeout_secs;
+        config.notify_cooldown_secs = self.cooldown_secs;
+        config.notify_webhooks = self.webhooks.clone();
+        config.notify_commands = self.commands.clone();
+        config.notify_emails = self.emails.clone();
+    }
+}
+
+fn apply_notifications_table(
+    target: &mut NotificationsFileConfig,
+    table: &toml::map::Map<String, toml::Value>,
+    allow_notify_section: bool,
+) -> AppResult<()> {
+    for (raw_key, value) in table {
+        let key = raw_key.trim().to_ascii_lowercase().replace('-', "_");
+        match key.as_str() {
+            "hostname" => {
+                target.hostname = optional_non_empty_string("notifications", &key, value)?;
+            }
+            "timeout_secs" | "timeout" => {
+                target.timeout_secs = expect_u64("notifications", &key, value)?;
+            }
+            "cooldown_secs" | "cooldown" => {
+                target.cooldown_secs = expect_u64("notifications", &key, value)?;
+            }
+            "webhooks" => {
+                let items = value.as_array().ok_or_else(|| {
+                    app_error("notifications.webhooks must be an array of tables")
+                })?;
+                target.webhooks.extend(parse_webhooks_toml(items)?);
+            }
+            "commands" => {
+                let items = value.as_array().ok_or_else(|| {
+                    app_error("notifications.commands must be an array of tables")
+                })?;
+                target.commands.extend(parse_commands_toml(items)?);
+            }
+            "emails" => {
+                let items = value
+                    .as_array()
+                    .ok_or_else(|| app_error("notifications.emails must be an array of tables"))?;
+                target.emails.extend(parse_emails_toml(items)?);
+            }
+            "notify" if allow_notify_section => {
+                let nested = value
+                    .as_table()
+                    .ok_or_else(|| app_error("notifications.notify must be a table"))?;
+                apply_notifications_table(target, nested, false)?;
+            }
+            "all" => {
+                return Err(app_error(
+                    "notify.all controls local wall broadcasts and belongs in openapc.toml, not notifications.toml",
+                ));
+            }
+            "config_file" | "file" => {
+                return Err(app_error(
+                    "notify.config_file belongs in openapc.toml, not notifications.toml",
+                ));
+            }
+            _ => {
+                return Err(app_error(format!(
+                    "unknown notification config key: {raw_key}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn parse_webhooks_toml(items: &[toml::Value]) -> AppResult<Vec<WebhookNotifyConfig>> {
     let mut webhooks = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
@@ -354,13 +471,27 @@ pub(super) fn parse_emails_toml(items: &[toml::Value]) -> AppResult<Vec<EmailNot
 }
 
 pub(super) fn validate_notify_config(config: &AgentConfig) -> AppResult<()> {
-    if config.notify_timeout_secs == 0 {
+    validate_notify_fields(
+        config.notify_timeout_secs,
+        &config.notify_webhooks,
+        &config.notify_commands,
+        &config.notify_emails,
+    )
+}
+
+fn validate_notify_fields(
+    timeout_secs: u64,
+    webhooks: &[WebhookNotifyConfig],
+    commands: &[CommandNotifyConfig],
+    emails: &[EmailNotifyConfig],
+) -> AppResult<()> {
+    if timeout_secs == 0 {
         return Err(app_error("notify.timeout_secs must be greater than zero"));
     }
 
     let mut seen_names = HashSet::new();
 
-    for (index, webhook) in config.notify_webhooks.iter().enumerate() {
+    for (index, webhook) in webhooks.iter().enumerate() {
         let context = format!("notify.webhooks[{index}]");
         validate_channel_name(&context, &webhook.name, &mut seen_names)?;
         validate_optional_timeout(&context, webhook.timeout_secs)?;
@@ -388,7 +519,7 @@ pub(super) fn validate_notify_config(config: &AgentConfig) -> AppResult<()> {
         }
     }
 
-    for (index, command) in config.notify_commands.iter().enumerate() {
+    for (index, command) in commands.iter().enumerate() {
         let context = format!("notify.commands[{index}]");
         validate_channel_name(&context, &command.name, &mut seen_names)?;
         validate_optional_timeout(&context, command.timeout_secs)?;
@@ -397,7 +528,7 @@ pub(super) fn validate_notify_config(config: &AgentConfig) -> AppResult<()> {
         }
     }
 
-    for (index, email) in config.notify_emails.iter().enumerate() {
+    for (index, email) in emails.iter().enumerate() {
         let context = format!("notify.emails[{index}]");
         validate_channel_name(&context, &email.name, &mut seen_names)?;
         validate_optional_timeout(&context, email.timeout_secs)?;

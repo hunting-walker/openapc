@@ -7,6 +7,18 @@ use crate::AppResult;
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
 
+pub fn private_file_permissions() -> Option<fs::Permissions> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Some(fs::Permissions::from_mode(0o600))
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 pub fn atomic_write(
     path: &Path,
     contents: &[u8],
@@ -25,10 +37,14 @@ pub fn atomic_write(
     ));
 
     let result = (|| -> AppResult<()> {
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temp_path)?;
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp_path)?;
         if let Some(permissions) = permissions {
             file.set_permissions(permissions)?;
         }
