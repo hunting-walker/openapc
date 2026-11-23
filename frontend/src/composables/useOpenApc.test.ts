@@ -3,6 +3,7 @@ import { defineComponent, h, nextTick } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { useOpenApc } from './useOpenApc'
+import { parseOptionalInt } from '../utils/openapc'
 
 type OpenApcStore = ReturnType<typeof useOpenApc>
 
@@ -225,6 +226,40 @@ describe('useOpenApc', () => {
     })
     expect(added).toBe(true)
     expect(countRequests(fetchMock, '/api/v1/notify/channels')).toBe(1)
+  })
+
+  it('handles numeric and cleared values in notification inputs and defaults', async () => {
+    expect(parseOptionalInt(465, 'Port', 1, 65535)).toBe(465)
+    expect(parseOptionalInt(0, 'Cooldown', 0)).toBe(0)
+    expect(parseOptionalInt(' 587 ', 'Port', 1, 65535)).toBe(587)
+    expect(parseOptionalInt('', 'Port', 1, 65535)).toBeNull()
+    expect(parseOptionalInt(null, 'Port', 1, 65535)).toBeNull()
+    expect(parseOptionalInt(undefined, 'Port', 1, 65535)).toBeNull()
+    expect(() => parseOptionalInt(0, 'Port', 1, 65535)).toThrow(/between 1 and 65535/)
+    expect(() => parseOptionalInt(65536, 'Port', 1, 65535)).toThrow(/between 1 and 65535/)
+    expect(() => parseOptionalInt(12.5, 'Port', 1, 65535)).toThrow(/integer/)
+    expect(() => parseOptionalInt('abc', 'Port', 1, 65535)).toThrow(/integer/)
+
+    const fetchMock = vi.fn().mockImplementation(successfulApiResponse)
+    vi.stubGlobal('fetch', fetchMock)
+    const store = mountStore()
+    store.tokenDraft.value = 'secret'
+    await store.connect()
+    await store.refreshNotifyConfig()
+    if (!store.authSession.value) {
+      throw new Error('auth session was not loaded')
+    }
+    store.authSession.value.can_write = true
+
+    store.notifyDefaultsDraft.timeout_secs = 15
+    store.notifyDefaultsDraft.cooldown_secs = 0
+    expect(await store.saveNotifySettings()).toBe(true)
+    expect(countRequests(fetchMock, '/api/v1/notify/settings')).toBe(1)
+
+    store.notifyDefaultsDraft.cooldown_secs = ''
+    expect(await store.saveNotifySettings()).toBe(false)
+    expect(store.error.value).toContain('Cooldown must be a non-negative integer')
+    expect(countRequests(fetchMock, '/api/v1/notify/settings')).toBe(1)
   })
 })
 

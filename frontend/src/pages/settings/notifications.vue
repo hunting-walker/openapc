@@ -5,6 +5,7 @@ import type {
   NotifyChannelDetailResponse,
   NotifyChannelUpsertRequest
 } from '../../types/openapc'
+import { parseOptionalInt } from '../../utils/openapc'
 
 const {
   loading,
@@ -36,8 +37,8 @@ const channelForm = reactive({
   kind: 'webhook' as 'webhook' | 'email',
   enabled: true,
   events: [] as string[],
-  timeout_secs: '',
-  cooldown_secs: '',
+  timeout_secs: '' as string | number | null,
+  cooldown_secs: '' as string | number | null,
   preset: 'feishu',
   url_mode: 'inline' as 'inline' | 'file',
   url: '',
@@ -49,7 +50,7 @@ const channelForm = reactive({
   clear_bearer_token: false,
   chat_id: '',
   host: '',
-  port: '',
+  port: '' as string | number | null,
   security: 'starttls',
   username: '',
   password: '',
@@ -239,18 +240,6 @@ function selectAllEvents() {
   channelForm.events = [...availableEvents.value]
 }
 
-function parseOptionalInt(raw: string, label: string, min: number): number | null {
-  const trimmed = raw.trim()
-  if (!trimmed) {
-    return null
-  }
-  const value = Number(trimmed)
-  if (!Number.isInteger(value) || value < min) {
-    throw new Error(`${label} must be an integer >= ${min}.`)
-  }
-  return value
-}
-
 async function submitChannelForm() {
   formValidationError.value = ''
   const trimmedName = channelForm.name.trim()
@@ -266,7 +255,7 @@ async function submitChannelForm() {
     timeoutSecs = parseOptionalInt(channelForm.timeout_secs, 'Timeout', 1)
     cooldownSecs = parseOptionalInt(channelForm.cooldown_secs, 'Cooldown', 0)
     if (channelForm.kind === 'email') {
-      port = parseOptionalInt(channelForm.port, 'Port', 1)
+      port = parseOptionalInt(channelForm.port, 'Port', 1, 65535)
     }
   } catch (err) {
     formValidationError.value = err instanceof Error ? err.message : String(err)

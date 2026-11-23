@@ -26,8 +26,8 @@ export function useOpenApcNotifications(context: OpenApcNotificationsContext) {
   const notifyDefaultsDraft = reactive({
     all: false,
     hostname: '',
-    timeout_secs: '8',
-    cooldown_secs: '60'
+    timeout_secs: '8' as string | number | null,
+    cooldown_secs: '60' as string | number | null
   })
 
   const notifyChannels = computed<NotifyChannelDetailResponse[]>(() =>
@@ -61,8 +61,10 @@ export function useOpenApcNotifications(context: OpenApcNotificationsContext) {
     if (!context.canWrite.value) {
       return false
     }
-    const timeoutSecs = Number(notifyDefaultsDraft.timeout_secs)
-    const cooldownSecs = Number(notifyDefaultsDraft.cooldown_secs)
+    const timeoutText = String(notifyDefaultsDraft.timeout_secs ?? '').trim()
+    const cooldownText = String(notifyDefaultsDraft.cooldown_secs ?? '').trim()
+    const timeoutSecs = timeoutText ? Number(timeoutText) : Number.NaN
+    const cooldownSecs = cooldownText ? Number(cooldownText) : Number.NaN
     if (!Number.isInteger(timeoutSecs) || timeoutSecs < 1) {
       context.error.value = 'Delivery timeout must be an integer of at least 1 second.'
       return false
@@ -78,7 +80,7 @@ export function useOpenApcNotifications(context: OpenApcNotificationsContext) {
     try {
       const payload: NotifySettingsUpdateRequest = {
         all: notifyDefaultsDraft.all,
-        hostname: notifyDefaultsDraft.hostname.trim() || null,
+        hostname: String(notifyDefaultsDraft.hostname ?? '').trim() || null,
         timeout_secs: timeoutSecs,
         cooldown_secs: cooldownSecs
       }

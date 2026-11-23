@@ -154,3 +154,24 @@ export function formatDuration(value: number | null | undefined): string {
 export function formatTime(value: number | null | undefined): string {
   return value == null ? '-' : new Date(value * 1000).toLocaleString()
 }
+
+export function parseOptionalInt(
+  raw: string | number | null | undefined,
+  label: string,
+  min: number,
+  max?: number
+): number | null {
+  const trimmed = String(raw ?? '').trim()
+  if (!trimmed) {
+    return null
+  }
+  const value = Number(trimmed)
+  if (!Number.isInteger(value) || value < min || (max !== undefined && value > max)) {
+    throw new Error(
+      max !== undefined
+        ? `${label} must be an integer between ${min} and ${max}.`
+        : `${label} must be an integer >= ${min}.`
+    )
+  }
+  return value
+}
