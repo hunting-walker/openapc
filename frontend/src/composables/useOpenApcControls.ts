@@ -13,10 +13,10 @@ interface OpenApcControlsContext {
   client: ComputedRef<OpenApcApi>
   canWrite: ComputedRef<boolean>
   canPowerOff: ComputedRef<boolean>
-  loading: Ref<boolean>
+  withPendingAction: <T>(key: string, fn: () => Promise<T>) => Promise<T>
   error: Ref<string>
   actionResult: Ref<string>
-  refreshAll: () => Promise<void>
+  refreshLiveData: (options?: { includeEvents?: boolean }) => Promise<void>
   refreshShutdownTarget: () => Promise<void>
 }
 
@@ -30,58 +30,59 @@ export function useOpenApcControls(context: OpenApcControlsContext) {
     if (!context.canWrite.value) {
       return
     }
-    context.actionResult.value = ''
-    context.error.value = ''
-    context.loading.value = true
-    try {
-      const response = kind === 'self-test'
-        ? await context.client.value.post<TestCommandResponse>('/api/v1/ups/self-tests')
-        : kind === 'runtime-calibration'
-          ? await context.client.value.post<TestCommandResponse>('/api/v1/ups/runtime-calibrations')
-          : await context.client.value.delete<TestCommandResponse>('/api/v1/ups/runtime-calibrations/current')
-      context.actionResult.value = `${response.command}: ${response.status}`
-    } catch (err) {
-      context.error.value = errorMessage(err)
-    }
-    context.loading.value = false
+    await context.withPendingAction(`control:${kind}`, async () => {
+      context.actionResult.value = ''
+      context.error.value = ''
+      try {
+        const response = kind === 'self-test'
+          ? await context.client.value.post<TestCommandResponse>('/api/v1/ups/self-tests')
+          : kind === 'runtime-calibration'
+            ? await context.client.value.post<TestCommandResponse>('/api/v1/ups/runtime-calibrations')
+            : await context.client.value.delete<TestCommandResponse>('/api/v1/ups/runtime-calibrations/current')
+        context.actionResult.value = `${response.command}: ${response.status}`
+        void context.refreshLiveData({ includeEvents: true })
+      } catch (err) {
+        context.error.value = errorMessage(err)
+      }
+    })
   }
 
   async function scheduleOutputShutdown() {
     if (!context.canPowerOff.value || !confirmPowerOff.value) {
       return
     }
-    context.actionResult.value = ''
-    context.error.value = ''
-    context.loading.value = true
-    try {
-      const response = await context.client.value.post<OutputShutdownResponse>(
-        '/api/v1/ups/output-shutdowns',
-        { seconds: Number(shutdownSeconds.value) }
-      )
-      context.actionResult.value = `UPS output shutdown scheduled at ${response.delay_secs}s`
-      confirmPowerOff.value = false
-      await context.refreshShutdownTarget()
-    } catch (err) {
-      context.error.value = errorMessage(err)
-    }
-    context.loading.value = false
+    await context.withPendingAction('control:output-shutdown', async () => {
+      context.actionResult.value = ''
+      context.error.value = ''
+      try {
+        const response = await context.client.value.post<OutputShutdownResponse>(
+          '/api/v1/ups/output-shutdowns',
+          { seconds: Number(shutdownSeconds.value) }
+        )
+        context.actionResult.value = `UPS output shutdown scheduled at ${response.delay_secs}s`
+        confirmPowerOff.value = false
+        await context.refreshShutdownTarget()
+      } catch (err) {
+        context.error.value = errorMessage(err)
+      }
+    })
   }
 
   async function resetEnergyCounter() {
     if (!context.canWrite.value) {
       return
     }
-    context.actionResult.value = ''
-    context.error.value = ''
-    context.loading.value = true
-    try {
-      await context.client.value.post<EnergyResetResponse>('/api/v1/ups/energy-resets')
-      context.actionResult.value = 'Energy counter reset'
-      await context.refreshAll()
-    } catch (err) {
-      context.error.value = errorMessage(err)
-    }
-    context.loading.value = false
+    await context.withPendingAction('control:energy-reset', async () => {
+      context.actionResult.value = ''
+      context.error.value = ''
+      try {
+        await context.client.value.post<EnergyResetResponse>('/api/v1/ups/energy-resets')
+        context.actionResult.value = 'Energy counter reset'
+        await context.refreshLiveData({ includeEvents: false })
+      } catch (err) {
+        context.error.value = errorMessage(err)
+      }
+    })
   }
 
   return {

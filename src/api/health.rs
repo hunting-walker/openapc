@@ -8,11 +8,15 @@ use serde::Serialize;
 use super::ApiState;
 
 pub(super) async fn health(State(state): State<Arc<ApiState>>) -> Json<HealthResponse> {
+    Json(build_health_response(&state))
+}
+
+pub(super) fn build_health_response(state: &ApiState) -> HealthResponse {
     let latest = state.shared_state.latest_snapshot();
     let now_secs = unix_now_secs();
     let stale_after_secs = state.config().poll_interval_secs.saturating_mul(3).max(15);
     let status = classify_health(latest.as_ref(), now_secs, stale_after_secs);
-    Json(HealthResponse {
+    HealthResponse {
         service: "openapc".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         api_version: "v1".to_string(),
@@ -29,7 +33,7 @@ pub(super) async fn health(State(state): State<Arc<ApiState>>) -> Json<HealthRes
             .as_ref()
             .map(|snapshot| now_secs.saturating_sub(snapshot.timestamp_secs)),
         stale_after_secs,
-    })
+    }
 }
 
 pub(super) fn classify_health(

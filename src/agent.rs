@@ -34,7 +34,7 @@ use shutdown_policy::{
 #[cfg(test)]
 use state::{retain_recent_history, EnergyAccumulator};
 pub use state::{
-    HistorySnapshot, LatestSnapshot, RuntimeCalibrationStatusKind, SharedAgentState,
+    AgentUpdate, HistorySnapshot, LatestSnapshot, RuntimeCalibrationStatusKind, SharedAgentState,
     SharedRuntimeCalibrationStatus, SharedShutdownStatus, ShutdownStatusKind,
 };
 

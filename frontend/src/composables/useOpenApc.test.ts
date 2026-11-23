@@ -18,6 +18,7 @@ beforeEach(() => {
 afterEach(() => {
   wrapper?.unmount()
   wrapper = null
+  vi.restoreAllMocks()
   vi.useRealTimers()
   vi.unstubAllGlobals()
 })
@@ -260,6 +261,270 @@ describe('useOpenApc', () => {
     expect(await store.saveNotifySettings()).toBe(false)
     expect(store.error.value).toContain('Cooldown must be a non-negative integer')
     expect(countRequests(fetchMock, '/api/v1/notify/settings')).toBe(1)
+  })
+
+  it('keeps refresh and action loading silent during background polling, uses incremental history, and skips hidden tabs', async () => {
+    const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const url = new URL(String(input), 'http://openapc.test')
+      if (url.pathname === '/api/v1/ups/history') {
+        const since = url.searchParams.get('since_secs')
+        return Promise.resolve(jsonResponse({
+          points: since
+            ? [{
+                timestamp_secs: 105,
+                battery_capacity_percent: 99,
+                runtime_remaining_secs: 3500,
+                load_percent: 12,
+                line_state: 'online'
+              }]
+            : [{
+                timestamp_secs: 100,
+                battery_capacity_percent: 100,
+                runtime_remaining_secs: 3600,
+                load_percent: 10,
+                line_state: 'online'
+              }]
+        }))
+      }
+      return successfulApiResponse(input)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const store = mountStore()
+    store.tokenDraft.value = 'secret'
+    await store.connect()
+    await flushPromises()
+
+    expect(store.liveTransport.value).toBe('polling')
+    expect(store.manualRefreshing.value).toBe(false)
+    const configCallsAfterConnect = countRequests(fetchMock, '/api/v1/config')
+    const shutdownTargetCallsAfterConnect = countRequests(fetchMock, '/api/v1/ups/shutdown-target')
+
+    await vi.advanceTimersByTimeAsync(5000)
+    await flushPromises()
+
+    expect(store.manualRefreshing.value).toBe(false)
+    expect(store.isActionPending('control:self-test')).toBe(false)
+    expect(countRequests(fetchMock, '/api/v1/config')).toBe(configCallsAfterConnect)
+    expect(countRequests(fetchMock, '/api/v1/ups/shutdown-target')).toBe(shutdownTargetCallsAfterConnect)
+    expect(countRequests(fetchMock, '/api/v1/ups/history?since_secs=100')).toBeGreaterThanOrEqual(1)
+    expect(store.history.value?.points.map(point => point.timestamp_secs)).toEqual([100, 105])
+
+    const visibilitySpy = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+    const healthCallsBeforeHidden = countRequests(fetchMock, '/api/v1/health')
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(countRequests(fetchMock, '/api/v1/health')).toBe(healthCallsBeforeHidden)
+    visibilitySpy.mockRestore()
+  })
+
+  it('streams SSE updates without polling and falls back to polling when the stream closes', async () => {
+    const encoder = new TextEncoder()
+    const streamHandle: { controller?: ReadableStreamDefaultController<Uint8Array> } = {}
+    let streamCalls = 0
+    const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const url = new URL(String(input), 'http://openapc.test')
+      if (url.pathname === '/api/v1/stream') {
+        streamCalls += 1
+        if (streamCalls === 1) {
+          const body = new ReadableStream<Uint8Array>({
+            start(controller) {
+              streamHandle.controller = controller
+            }
+          })
+          return Promise.resolve(new Response(body, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' }
+          }))
+        }
+        return Promise.resolve(jsonResponse({ error: 'temporary' }, 503))
+      }
+      return successfulApiResponse(input)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const store = mountStore()
+    store.tokenDraft.value = 'secret'
+    await store.connect()
+    await flushPromises()
+
+    expect(store.liveTransport.value).toBe('sse')
+    const healthCallsOnConnect = countRequests(fetchMock, '/api/v1/health')
+
+    await vi.advanceTimersByTimeAsync(10000)
+    expect(countRequests(fetchMock, '/api/v1/health')).toBe(healthCallsOnConnect)
+
+    streamHandle.controller?.enqueue(encoder.encode(
+      'event: snapshot\ndata: ' + JSON.stringify({
+        health: {
+          service: 'openapc',
+          version: '0.1.0',
+          api_version: 'v1',
+          status: 'healthy',
+          driver: 'mock',
+          line_state: 'online',
+          latest_snapshot_timestamp_secs: 200,
+          last_successful_snapshot_timestamp_secs: 200,
+          snapshot_age_secs: 0,
+          stale_after_secs: 15
+        },
+        snapshot: {
+          driver: 'mock',
+          timestamp_secs: 200,
+          snapshot: {
+            line_state: 'online',
+            battery_capacity_percent: 87,
+            battery_voltage_volts: 24,
+            runtime_remaining_secs: 3000,
+            load_percent: 18,
+            energy_kwh: 0.2,
+            model: 'Mock UPS',
+            serial: 'test',
+            raw_status: null
+          },
+          shutdown_status: {
+            kind: 'idle', scheduled_at_secs: null, due_at_secs: null, total_delay_secs: null
+          },
+          runtime_calibration_status: {
+            kind: 'idle', started_at_secs: null, finished_at_secs: null,
+            updated_at_secs: null, status_value: null, status: null
+          }
+        },
+        history_point: {
+          timestamp_secs: 200,
+          battery_capacity_percent: 87,
+          runtime_remaining_secs: 3000,
+          load_percent: 18,
+          line_state: 'online'
+        }
+      }) + '\n\n'
+    ))
+    streamHandle.controller?.enqueue(encoder.encode(
+      'event: events\ndata: ' + JSON.stringify({
+        kind: 'added',
+        event: {
+          id: 'event-2',
+          read: false,
+          timestamp_secs: 200,
+          kind: 'info',
+          severity: 'neutral',
+          message: 'stream added event'
+        }
+      }) + '\n\n'
+    ))
+    streamHandle.controller?.enqueue(encoder.encode(
+      'event: events\ndata: ' + JSON.stringify({
+        kind: 'read_changed',
+        id: 'event-1',
+        read: true
+      }) + '\n\n'
+    ))
+    streamHandle.controller?.enqueue(encoder.encode(
+      'event: config\ndata: ' + JSON.stringify({
+        config: {
+          agent: { poll_interval_secs: 10 },
+          history: { retention_hours: 24, log_file: null },
+          ups: {
+            driver: 'mock', low_runtime_secs: 300, low_battery_percent: 15,
+            output_load_threshold_percent: 100, turn_off_on_shutdown: false,
+            turn_off_delay_secs: 120, mock_state_file: null, serial_port: null,
+            serial_baud_rate: null, usb_device: null, usb_report_id: 0, usb_report_size: 64
+          },
+          shutdown: { execute: false, delay_secs: 60, grace_secs: 10 },
+          notify: { all: false },
+          web: {
+            enabled: true, bind: '127.0.0.1:6547', token_configured: true,
+            allow_writes: false, allow_power_off: false
+          }
+        }
+      }) + '\n\n'
+    ))
+    await flushPromises()
+
+    expect(store.snapshot.value?.battery_capacity_percent).toBe(87)
+    expect(store.history.value?.points.map(point => point.timestamp_secs)).toEqual([200])
+    expect(store.events.value.map(event => event.id)).toEqual(['event-1', 'event-2'])
+    expect(store.events.value.find(event => event.id === 'event-1')?.read).toBe(true)
+    expect(store.config.value?.agent.poll_interval_secs).toBe(10)
+    expect(store.manualRefreshing.value).toBe(false)
+
+    streamHandle.controller?.close()
+    await flushPromises()
+
+    expect(store.liveTransport.value).toBe('polling')
+    await vi.advanceTimersByTimeAsync(10000)
+    expect(countRequests(fetchMock, '/api/v1/health')).toBeGreaterThan(healthCallsOnConnect)
+  })
+
+  it('disconnects if the SSE stream returns 401', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const path = new URL(String(input), 'http://openapc.test').pathname
+      if (path === '/api/v1/stream') {
+        return Promise.resolve(jsonResponse({ error: 'missing or invalid bearer token' }, 401))
+      }
+      return successfulApiResponse(input)
+    }))
+
+    const store = mountStore()
+    store.tokenDraft.value = 'secret'
+    await store.connect()
+    await flushPromises()
+
+    expect(store.connected.value).toBe(false)
+    expect(store.liveTransport.value).toBe('idle')
+    expect(store.error.value).toBe('missing or invalid bearer token')
+  })
+
+  it('keeps existing events on transient live refresh failure and isolates per-action pending state', async () => {
+    let failLiveRefresh = false
+    let resolveSelfTest: ((response: Response) => void) | undefined
+    vi.stubGlobal('fetch', vi.fn().mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input), 'http://openapc.test').pathname
+      if (init?.method === 'POST' && path === '/api/v1/ups/self-tests') {
+        return new Promise<Response>((resolve) => {
+          resolveSelfTest = resolve
+        })
+      }
+      if (failLiveRefresh && (path === '/api/v1/health' || path === '/api/v1/events')) {
+        return Promise.resolve(jsonResponse({ error: 'backend hiccup' }, 500))
+      }
+      return successfulApiResponse(input)
+    }))
+
+    const store = mountStore()
+    store.tokenDraft.value = 'secret'
+    await store.connect()
+    await flushPromises()
+    expect(store.events.value).toHaveLength(1)
+
+    failLiveRefresh = true
+    await store.refreshLiveData({ includeEvents: true })
+    await flushPromises()
+    expect(store.error.value).toBe('backend hiccup')
+    expect(store.eventsError.value).toBe('backend hiccup')
+    expect(store.events.value).toHaveLength(1)
+
+    failLiveRefresh = false
+    if (!store.authSession.value) {
+      throw new Error('auth session was not loaded')
+    }
+    store.authSession.value.can_write = true
+
+    const commandPromise = store.runTestCommand('self-test')
+    expect(store.isActionPending('control:self-test')).toBe(true)
+    expect(store.isActionPending('control:runtime-calibration')).toBe(false)
+    expect(store.manualRefreshing.value).toBe(false)
+
+    resolveSelfTest?.(jsonResponse({
+      command: 'self-test',
+      target: 'mock',
+      written: 1,
+      current: 1,
+      status: 'running'
+    }))
+    await commandPromise
+    await flushPromises()
+
+    expect(store.isActionPending('control:self-test')).toBe(false)
   })
 })
 

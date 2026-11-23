@@ -4,7 +4,8 @@ import { useOpenApc } from '../../composables/useOpenApc'
 
 const router = useRouter()
 const {
-  loading,
+  settingsRefreshing,
+  isActionPending,
   error,
   actionResult,
   settingsError,
@@ -25,14 +26,9 @@ const {
   settingAvailabilityColor,
   writeGeneralConfigSetting,
   writeSetting,
-  refreshGeneralConfigSettings,
-  refreshSettings,
+  refreshAllSettings,
   openSettingsDomain
 } = useOpenApc()
-
-function refreshGeneralSettings() {
-  void Promise.all([refreshGeneralConfigSettings(), refreshSettings()])
-}
 
 function browseDomain(domain: string) {
   openSettingsDomain(domain)
@@ -54,9 +50,9 @@ function browseDomain(domain: string) {
         label="Refresh"
         color="neutral"
         variant="soft"
-        :loading="loading"
+        :loading="settingsRefreshing"
         class="w-fit lg:ms-auto"
-        @click="refreshGeneralSettings"
+        @click="refreshAllSettings({ manual: true })"
       />
     </UPageCard>
 
@@ -128,7 +124,7 @@ function browseDomain(domain: string) {
             color="neutral"
             variant="soft"
             :disabled="!canWriteGeneralConfig(setting)"
-            :loading="loading"
+            :loading="isActionPending(`general:${setting.name}`)"
             @click="writeGeneralConfigSetting(setting)"
           >
             Save
@@ -193,7 +189,7 @@ function browseDomain(domain: string) {
             color="neutral"
             variant="soft"
             :disabled="!canWriteSetting(setting)"
-            :loading="loading"
+            :loading="isActionPending(`setting:${setting.name}`)"
             @click="writeSetting(setting)"
           >
             Save

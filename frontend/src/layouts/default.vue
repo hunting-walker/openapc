@@ -13,7 +13,8 @@ const {
   canWrite,
   canPowerOff,
   unreadEventCount,
-  loading,
+  connecting,
+  manualRefreshing,
   error,
   connect,
   refreshAll
@@ -90,10 +91,10 @@ const links = computed<NavigationMenuItem[][]>(() => [[{
 }], [{
   label: connected.value ? 'Refresh' : 'Connect',
   icon: 'i-lucide-refresh-cw',
-  disabled: loading.value,
+  disabled: manualRefreshing.value,
   onSelect: () => {
     if (connected.value) {
-      void refreshAll()
+      void refreshAll({ manual: true })
     }
   }
 }, {
@@ -177,7 +178,7 @@ const groups = computed(() => [{
             type="submit"
             block
             icon="i-lucide-log-in"
-            :loading="loading"
+            :loading="connecting"
           >
             Connect
           </UButton>

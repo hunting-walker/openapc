@@ -11,7 +11,8 @@ type ChartSplitThreeLayout = 'large-small' | 'stacked'
 
 const { isNotificationsSlideoverOpen } = useDashboard()
 const {
-  loading,
+  manualRefreshing,
+  liveTransport,
   actionResult,
   autoRefresh,
   health,
@@ -146,6 +147,37 @@ const chartWindowLabel = computed(() => {
 
 const normalizedChartPanelCount = computed(() => Number(chartPanelCount.value) || 1)
 
+const liveStatusMeta = computed(() => {
+  switch (liveTransport.value) {
+    case 'sse':
+      return {
+        label: 'Live',
+        dotClass: 'bg-success',
+        tooltip: 'Streaming live updates (SSE)'
+      }
+    case 'polling': {
+      const intervalSecs = Math.max(5, Number(config.value?.agent.poll_interval_secs ?? 5))
+      return {
+        label: 'Polling',
+        dotClass: 'bg-warning',
+        tooltip: `Fallback polling every ${intervalSecs}s`
+      }
+    }
+    case 'paused':
+      return {
+        label: 'Paused',
+        dotClass: 'bg-muted',
+        tooltip: 'Live refresh paused'
+      }
+    default:
+      return {
+        label: 'Connecting',
+        dotClass: 'bg-muted',
+        tooltip: 'Establishing live connection'
+      }
+  }
+})
+
 const chartSeriesControlCount = computed(() => {
   if (normalizedChartPanelCount.value === 2 && chartSplitTwoMode.value === 'single-single') {
     return 2
@@ -233,8 +265,8 @@ function uniqueValueCount(points: HistoryPoint[], valueForPoint: (point: History
               color="neutral"
               variant="ghost"
               square
-              :loading="loading"
-              @click="refreshAll"
+              :loading="manualRefreshing"
+              @click="refreshAll({ manual: true })"
             />
           </UTooltip>
         </template>
@@ -259,7 +291,15 @@ function uniqueValueCount(points: HistoryPoint[], valueForPoint: (point: History
         </template>
 
         <template #right>
-          <UCheckbox v-model="autoRefresh" label="Live refresh" />
+          <div class="flex items-center gap-4">
+            <UTooltip :text="liveStatusMeta.tooltip">
+              <span class="inline-flex items-center gap-1.5 text-xs font-medium text-muted">
+                <span class="size-2 rounded-full" :class="liveStatusMeta.dotClass" />
+                <span>{{ liveStatusMeta.label }}</span>
+              </span>
+            </UTooltip>
+            <UCheckbox v-model="autoRefresh" label="Live refresh" />
+          </div>
         </template>
       </UDashboardToolbar>
 

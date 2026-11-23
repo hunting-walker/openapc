@@ -6,7 +6,7 @@ const { isNotificationsSlideoverOpen } = useDashboard()
 const {
   connected,
   canWrite,
-  loading,
+  eventsRefreshing,
   eventsError,
   eventStats,
   unreadEventCount,
@@ -72,9 +72,9 @@ const eventReadItems = [{
             color="neutral"
             variant="ghost"
             square
-            :loading="loading"
+            :loading="eventsRefreshing"
             :disabled="!connected"
-            @click="refreshEvents"
+            @click="refreshEvents({ manual: true })"
           />
         </template>
       </UDashboardNavbar>

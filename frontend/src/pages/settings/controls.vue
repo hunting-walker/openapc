@@ -1,10 +1,11 @@
 <script setup lang="ts">
+import { onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { useOpenApc } from '../../composables/useOpenApc'
 
 const router = useRouter()
 const {
-  loading,
+  isActionPending,
   error,
   actionResult,
   targetError,
@@ -15,6 +16,7 @@ const {
   shutdownTarget,
   shutdownSeconds,
   confirmPowerOff,
+  ensureShutdownTarget,
   canWriteSetting,
   settingOptions,
   settingInputAttrs,
@@ -29,6 +31,10 @@ const {
   settingRiskColor,
   settingAvailabilityColor
 } = useOpenApc()
+
+onMounted(() => {
+  ensureShutdownTarget()
+})
 </script>
 
 <template>
@@ -83,7 +89,7 @@ const {
         <UButton
           icon="i-lucide-play"
           :disabled="!canWrite"
-          :loading="loading"
+          :loading="isActionPending('control:self-test')"
           @click="runTestCommand('self-test')"
         >
           Start
@@ -105,7 +111,7 @@ const {
           <UButton
             icon="i-lucide-play"
             :disabled="!canWrite"
-            :loading="loading"
+            :loading="isActionPending('control:runtime-calibration')"
             @click="runTestCommand('runtime-calibration')"
           >
             Start
@@ -115,7 +121,7 @@ const {
             color="neutral"
             variant="soft"
             :disabled="!canWrite"
-            :loading="loading"
+            :loading="isActionPending('control:abort-runtime-calibration')"
             @click="runTestCommand('abort-runtime-calibration')"
           >
             Abort
@@ -153,7 +159,7 @@ const {
             icon="i-lucide-power-off"
             color="warning"
             :disabled="!canPowerOff || !confirmPowerOff"
-            :loading="loading"
+            :loading="isActionPending('control:output-shutdown')"
             @click="scheduleOutputShutdown"
           >
             Schedule
@@ -236,7 +242,7 @@ const {
               color="neutral"
               variant="soft"
               :disabled="!canWriteSetting(setting)"
-              :loading="loading"
+              :loading="isActionPending(`setting:${setting.name}`)"
               @click="writeSetting(setting)"
             >
               Write

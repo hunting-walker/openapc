@@ -1,14 +1,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Extension, State};
+use axum::extract::{Extension, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use crate::agent::{
-    RuntimeCalibrationStatusKind, SharedRuntimeCalibrationStatus, SharedShutdownStatus,
-    ShutdownStatusKind,
+    HistorySnapshot, RuntimeCalibrationStatusKind, SharedRuntimeCalibrationStatus,
+    SharedShutdownStatus, ShutdownStatusKind,
 };
 use crate::config::AgentConfig;
 use crate::events::{Event, EventKind};
@@ -19,16 +19,36 @@ use super::{open_powerchute_driver, require_api_writes, ApiError, ApiState, Auth
 pub(super) async fn snapshot(
     State(state): State<Arc<ApiState>>,
 ) -> Result<Json<SnapshotResponse>, ApiError> {
-    let latest = state.shared_state.latest_snapshot().ok_or_else(|| {
-        ApiError::new(
+    if state.shared_state.latest_snapshot().is_none() {
+        return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "UPS snapshot is not available yet",
-        )
-    })?;
+        ));
+    }
 
-    refresh_runtime_calibration_status(&state);
+    if state.shared_state.runtime_calibration_status().kind
+        == RuntimeCalibrationStatusKind::Running
+    {
+        let state_clone = state.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            refresh_runtime_calibration_status(&state_clone);
+        })
+        .await;
+    }
 
-    Ok(Json(SnapshotResponse {
+    build_snapshot_response(&state)
+        .map(Json)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "UPS snapshot is not available yet",
+            )
+        })
+}
+
+pub(super) fn build_snapshot_response(state: &ApiState) -> Option<SnapshotResponse> {
+    let latest = state.shared_state.latest_snapshot()?;
+    Some(SnapshotResponse {
         driver: latest.driver_name,
         timestamp_secs: latest.timestamp_secs,
         snapshot: latest.snapshot,
@@ -36,22 +56,21 @@ pub(super) async fn snapshot(
         runtime_calibration_status: RuntimeCalibrationStatusResponse::from_shared(
             state.shared_state.runtime_calibration_status(),
         ),
-    }))
+    })
 }
 
-pub(super) async fn history(State(state): State<Arc<ApiState>>) -> Json<HistoryResponse> {
-    let history = state.shared_state.history();
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct HistoryQuery {
+    pub(super) since_secs: Option<u64>,
+}
+
+pub(super) async fn history(
+    State(state): State<Arc<ApiState>>,
+    Query(query): Query<HistoryQuery>,
+) -> Json<HistoryResponse> {
+    let history = state.shared_state.history_since(query.since_secs);
     Json(HistoryResponse {
-        points: history
-            .iter()
-            .map(|point| HistoryPoint {
-                timestamp_secs: point.timestamp_secs,
-                battery_capacity_percent: point.battery_capacity_percent,
-                runtime_remaining_secs: point.runtime_remaining_secs,
-                load_percent: point.load_percent,
-                line_state: point.line_state,
-            })
-            .collect(),
+        points: history.into_iter().map(HistoryPoint::from_snapshot).collect(),
     })
 }
 
@@ -132,6 +151,7 @@ pub(super) async fn create_runtime_calibration(
     let response = run_test_command(&state, &key, 2, "runtime-calibration").await?;
     let current = response.current;
     set_runtime_calibration_running(&state, current);
+    spawn_runtime_calibration_watcher(state.clone());
     Ok(Json(response))
 }
 
@@ -205,6 +225,43 @@ fn test_command_status(current: Option<i32>) -> String {
         .unwrap_or_else(|| "command-written; status-read-unavailable".to_string())
 }
 
+struct CalibrationWatcherGuard(Arc<ApiState>);
+
+impl Drop for CalibrationWatcherGuard {
+    fn drop(&mut self) {
+        self.0.shared_state.release_calibration_watcher();
+    }
+}
+
+fn spawn_runtime_calibration_watcher(state: Arc<ApiState>) {
+    if !state.shared_state.try_claim_calibration_watcher() {
+        return;
+    }
+
+    tokio::spawn(async move {
+        let _guard = CalibrationWatcherGuard(state.clone());
+        loop {
+            if state.shared_state.runtime_calibration_status().kind
+                != RuntimeCalibrationStatusKind::Running
+            {
+                break;
+            }
+            let poll_secs = state.config().poll_interval_secs.max(1);
+            tokio::time::sleep(Duration::from_secs(poll_secs)).await;
+            if state.shared_state.runtime_calibration_status().kind
+                != RuntimeCalibrationStatusKind::Running
+            {
+                break;
+            }
+            let state_clone = state.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                refresh_runtime_calibration_status(&state_clone);
+            })
+            .await;
+        }
+    });
+}
+
 fn refresh_runtime_calibration_status(state: &ApiState) {
     let config = state.config();
     let Ok(driver) = open_powerchute_driver(&config) else {
@@ -228,6 +285,9 @@ fn update_runtime_calibration_from_ups(state: &ApiState, value: i32) {
         powerchute::RuntimeCalibrationTestState::Running => {
             let started_at_secs = previous.started_at_secs.unwrap_or(now);
             let was_running = previous.kind == RuntimeCalibrationStatusKind::Running;
+            if was_running && previous.status_value == Some(value) {
+                return;
+            }
             state
                 .shared_state
                 .set_runtime_calibration_status(SharedRuntimeCalibrationStatus {
@@ -482,16 +542,28 @@ pub(super) struct SnapshotResponse {
 
 #[derive(Debug, Serialize)]
 pub(super) struct HistoryResponse {
-    points: Vec<HistoryPoint>,
+    pub(super) points: Vec<HistoryPoint>,
 }
 
 #[derive(Debug, Serialize)]
-struct HistoryPoint {
+pub(super) struct HistoryPoint {
     timestamp_secs: u64,
     battery_capacity_percent: Option<u8>,
     runtime_remaining_secs: Option<u64>,
     load_percent: Option<u8>,
     line_state: crate::ups::LineState,
+}
+
+impl HistoryPoint {
+    pub(super) fn from_snapshot(point: HistorySnapshot) -> Self {
+        Self {
+            timestamp_secs: point.timestamp_secs,
+            battery_capacity_percent: point.battery_capacity_percent,
+            runtime_remaining_secs: point.runtime_remaining_secs,
+            load_percent: point.load_percent,
+            line_state: point.line_state,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]

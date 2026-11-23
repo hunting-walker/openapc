@@ -1,17 +1,32 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { ComputedRef, Ref } from 'vue'
 
-import { OpenApcApi } from '../api'
+import { ApiError, OpenApcApi } from '../api'
+import type {
+  LiveTransport,
+  StreamConfigPayload,
+  StreamEventsPayload,
+  StreamHealthPayload,
+  StreamSnapshotPayload
+} from '../types/openapc'
 
 const TOKEN_STORAGE_KEY = 'openapc.token'
 const API_BASE_STORAGE_KEY = 'openapc.apiBase'
 const REMEMBER_KEY_STORAGE_KEY = 'openapc.rememberKey'
+const SSE_MAX_BACKOFF_MS = 30_000
+const SSE_BASE_BACKOFF_MS = 1000
 
 interface OpenApcConnectionContext {
-  loading: Ref<boolean>
+  connecting: Ref<boolean>
+  liveRefreshing: Ref<boolean>
   pollIntervalSecs: ComputedRef<number>
   refreshAll: () => Promise<void>
-  refreshLiveData: () => Promise<void>
+  refreshLiveData: (options?: { includeEvents?: boolean }) => Promise<void>
+  onStreamSnapshot: (payload: StreamSnapshotPayload) => void
+  onStreamHealth: (payload: StreamHealthPayload) => void
+  onStreamEvent: (payload: StreamEventsPayload) => void
+  onStreamConfig: (payload: StreamConfigPayload) => void
+  onStreamResync: () => void
   clearData: () => void
   setError: (message: string) => void
 }
@@ -27,29 +42,59 @@ export function useOpenApcConnection(context: OpenApcConnectionContext) {
   const connected = computed(() => token.value.trim().length > 0)
   const client = computed(() => new OpenApcApi(token.value, apiBase.value))
   const refreshIntervalMs = computed(() => Math.max(5000, context.pollIntervalSecs.value * 1000))
+  const liveTransport = ref<LiveTransport>('idle')
+
   let refreshTimer: number | null = null
+  let sseAbortController: AbortController | null = null
+  let sseReconnectTimer: number | null = null
+  let sseRetryAttempt = 0
+  let sseUnsupported = false
+  let hasEverConnectedSse = false
+  let lastStreamActivityAt = 0
   let lastBrowserResumeRefreshAt = 0
+  let initialLoading = false
+  let unmounted = false
 
   onMounted(() => {
     if (connected.value) {
-      void context.refreshAll()
+      initialLoading = true
+      void context.refreshAll().finally(() => {
+        initialLoading = false
+        if (!unmounted && connected.value) {
+          startLiveUpdates()
+        }
+      })
+    } else {
+      startLiveUpdates()
     }
-    startAutoRefresh()
     window.addEventListener('focus', refreshAfterBrowserResume)
     window.addEventListener('pageshow', refreshAfterBrowserResume)
     document.addEventListener('visibilitychange', refreshAfterBrowserResume)
   })
 
   onBeforeUnmount(() => {
+    unmounted = true
     window.removeEventListener('focus', refreshAfterBrowserResume)
     window.removeEventListener('pageshow', refreshAfterBrowserResume)
     document.removeEventListener('visibilitychange', refreshAfterBrowserResume)
-    stopAutoRefresh()
+    stopLiveUpdates()
   })
 
-  watch([connected, autoRefresh, refreshIntervalMs], () => {
+  watch([connected, autoRefresh, client], ([nextConnected, , nextClient], [prevConnected, , prevClient]) => {
     sessionStorage.setItem('openapc.autoRefresh', autoRefresh.value ? 'true' : 'false')
-    startAutoRefresh()
+    if (nextConnected !== prevConnected || nextClient !== prevClient) {
+      sseUnsupported = false
+      hasEverConnectedSse = false
+      sseRetryAttempt = 0
+    }
+    startLiveUpdates()
+  })
+
+  watch(refreshIntervalMs, () => {
+    if (connected.value && autoRefresh.value && liveTransport.value === 'polling') {
+      stopPolling()
+      startPolling()
+    }
   })
 
   async function connect() {
@@ -60,10 +105,21 @@ export function useOpenApcConnection(context: OpenApcConnectionContext) {
       return
     }
 
-    token.value = nextToken
-    apiBase.value = nextBase
-    persistConnection(nextToken, nextBase)
-    await context.refreshAll()
+    context.connecting.value = true
+    sseUnsupported = false
+    hasEverConnectedSse = false
+    sseRetryAttempt = 0
+    try {
+      token.value = nextToken
+      apiBase.value = nextBase
+      persistConnection(nextToken, nextBase)
+      await context.refreshAll()
+    } finally {
+      context.connecting.value = false
+      if (!unmounted && connected.value) {
+        startLiveUpdates()
+      }
+    }
   }
 
   function disconnect() {
@@ -72,7 +128,11 @@ export function useOpenApcConnection(context: OpenApcConnectionContext) {
     rememberKey.value = false
     clearStoredConnection()
     context.clearData()
-    stopAutoRefresh()
+    sseUnsupported = false
+    hasEverConnectedSse = false
+    sseRetryAttempt = 0
+    stopLiveUpdates()
+    liveTransport.value = 'idle'
   }
 
   function persistConnection(nextToken: string, nextBase: string) {
@@ -93,19 +153,52 @@ export function useOpenApcConnection(context: OpenApcConnectionContext) {
     localStorage.removeItem(REMEMBER_KEY_STORAGE_KEY)
   }
 
-  function startAutoRefresh() {
-    stopAutoRefresh()
-    if (!connected.value || !autoRefresh.value) {
+  function startLiveUpdates() {
+    stopLiveUpdates()
+    if (unmounted || context.connecting.value || initialLoading) {
+      return
+    }
+    if (!connected.value) {
+      liveTransport.value = 'idle'
+      return
+    }
+    if (!autoRefresh.value) {
+      liveTransport.value = 'paused'
+      return
+    }
+    liveTransport.value = 'polling'
+    startPolling()
+    if (!sseUnsupported) {
+      void openSseLoop()
+    }
+  }
+
+  function stopLiveUpdates() {
+    stopSse()
+    stopPolling()
+  }
+
+  function startPolling() {
+    if (!connected.value || !autoRefresh.value || liveTransport.value === 'sse') {
+      stopPolling()
+      return
+    }
+    if (refreshTimer != null) {
       return
     }
     refreshTimer = window.setInterval(() => {
-      if (!context.loading.value) {
-        void context.refreshLiveData()
+      if (
+        document.visibilityState === 'hidden'
+        || context.liveRefreshing.value
+        || liveTransport.value === 'sse'
+      ) {
+        return
       }
+      void context.refreshLiveData({ includeEvents: true })
     }, refreshIntervalMs.value)
   }
 
-  function stopAutoRefresh() {
+  function stopPolling() {
     if (refreshTimer == null) {
       return
     }
@@ -113,11 +206,129 @@ export function useOpenApcConnection(context: OpenApcConnectionContext) {
     refreshTimer = null
   }
 
+  function stopSse() {
+    if (sseReconnectTimer != null) {
+      window.clearTimeout(sseReconnectTimer)
+      sseReconnectTimer = null
+    }
+    if (sseAbortController != null) {
+      sseAbortController.abort()
+      sseAbortController = null
+    }
+  }
+
+  async function openSseLoop() {
+    stopSse()
+    if (!connected.value || !autoRefresh.value || sseUnsupported) {
+      return
+    }
+
+    const controller = new AbortController()
+    sseAbortController = controller
+    const streamClient = client.value
+
+    try {
+      await streamClient.stream('/api/v1/stream', {
+        signal: controller.signal,
+        onOpen: () => {
+          if (controller.signal.aborted) {
+            return
+          }
+          const wasReconnect = hasEverConnectedSse
+          hasEverConnectedSse = true
+          sseRetryAttempt = 0
+          lastStreamActivityAt = Date.now()
+          liveTransport.value = 'sse'
+          stopPolling()
+          if (wasReconnect) {
+            void context.refreshLiveData({ includeEvents: true })
+          }
+        },
+        onEvent: (event, data) => {
+          lastStreamActivityAt = Date.now()
+          dispatchStreamEvent(event, data)
+        }
+      })
+
+      if (!controller.signal.aborted && connected.value && autoRefresh.value) {
+        scheduleSseReconnect()
+      }
+    } catch (err) {
+      if (controller.signal.aborted || !connected.value || !autoRefresh.value) {
+        return
+      }
+      if (err instanceof ApiError && err.status === 401) {
+        context.setError(err.message)
+        disconnect()
+        return
+      }
+      if (isSseUnsupportedError(err)) {
+        sseUnsupported = true
+        liveTransport.value = 'polling'
+        startPolling()
+        return
+      }
+      scheduleSseReconnect()
+    }
+  }
+
+  function scheduleSseReconnect() {
+    if (!connected.value || !autoRefresh.value || sseUnsupported) {
+      return
+    }
+    liveTransport.value = 'polling'
+    startPolling()
+
+    if (sseReconnectTimer != null) {
+      window.clearTimeout(sseReconnectTimer)
+    }
+    const delayMs = Math.min(SSE_MAX_BACKOFF_MS, SSE_BASE_BACKOFF_MS * (2 ** sseRetryAttempt))
+    sseRetryAttempt = Math.min(sseRetryAttempt + 1, 5)
+    sseReconnectTimer = window.setTimeout(() => {
+      sseReconnectTimer = null
+      void openSseLoop()
+    }, delayMs)
+  }
+
+  function dispatchStreamEvent(event: string, rawData: string) {
+    if (!rawData) {
+      if (event === 'resync') {
+        context.onStreamResync()
+      }
+      return
+    }
+
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(rawData)
+    } catch {
+      return
+    }
+
+    switch (event) {
+      case 'snapshot':
+        context.onStreamSnapshot(parsed as StreamSnapshotPayload)
+        break
+      case 'health':
+        context.onStreamHealth(parsed as StreamHealthPayload)
+        break
+      case 'events':
+        context.onStreamEvent(parsed as StreamEventsPayload)
+        break
+      case 'config':
+        context.onStreamConfig(parsed as StreamConfigPayload)
+        break
+      case 'resync':
+        context.onStreamResync()
+        break
+    }
+  }
+
   function refreshAfterBrowserResume() {
     if (document.visibilityState === 'hidden') {
       return
     }
-    if (!connected.value || !autoRefresh.value || context.loading.value) {
+    if (!connected.value || !autoRefresh.value) {
       return
     }
     const now = Date.now()
@@ -125,7 +336,22 @@ export function useOpenApcConnection(context: OpenApcConnectionContext) {
       return
     }
     lastBrowserResumeRefreshAt = now
-    void context.refreshLiveData()
+
+    if (liveTransport.value === 'sse') {
+      if (now - lastStreamActivityAt > refreshIntervalMs.value * 2 && !context.liveRefreshing.value) {
+        void context.refreshLiveData({ includeEvents: true })
+      }
+      return
+    }
+
+    if (!context.liveRefreshing.value) {
+      void context.refreshLiveData({ includeEvents: true })
+    }
+    if (!sseUnsupported && sseReconnectTimer != null) {
+      window.clearTimeout(sseReconnectTimer)
+      sseReconnectTimer = null
+      void openSseLoop()
+    }
   }
 
   return {
@@ -136,7 +362,18 @@ export function useOpenApcConnection(context: OpenApcConnectionContext) {
     autoRefresh,
     connected,
     client,
+    liveTransport,
     connect,
     disconnect
   }
+}
+
+function isSseUnsupportedError(err: unknown): boolean {
+  if (!(err instanceof ApiError)) {
+    return false
+  }
+  return err.status === 404
+    || err.status === 405
+    || err.status === 501
+    || err.message.includes('text/event-stream')
 }

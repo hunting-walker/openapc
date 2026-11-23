@@ -1,8 +1,10 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::broadcast;
 
 use crate::config::AgentConfig;
 use crate::events::EventHistory;
@@ -11,6 +13,15 @@ use crate::AppResult;
 
 const HISTORY_MAX_POINTS: usize = 100_000;
 const HISTORY_LOG_REWRITE_INTERVAL_SECS: u64 = 10 * 60;
+const AGENT_UPDATE_CHANNEL_CAPACITY: usize = 64;
+
+#[derive(Debug, Clone)]
+pub enum AgentUpdate {
+    SnapshotUpdated {
+        history_point: Option<HistorySnapshot>,
+    },
+    ConfigUpdated,
+}
 
 #[derive(Debug, Clone)]
 pub struct LatestSnapshot {
@@ -86,7 +97,7 @@ impl Default for SharedRuntimeCalibrationStatus {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SharedAgentState {
     config: Arc<RwLock<AgentConfig>>,
     latest_snapshot: Arc<RwLock<Option<LatestSnapshot>>>,
@@ -98,10 +109,19 @@ pub struct SharedAgentState {
     history_file_lock: Arc<Mutex<()>>,
     history_log_last_rewrite_secs: Arc<RwLock<u64>>,
     event_history: EventHistory,
+    updates: broadcast::Sender<AgentUpdate>,
+    calibration_watcher_running: Arc<AtomicBool>,
+}
+
+impl Default for SharedAgentState {
+    fn default() -> Self {
+        Self::new(AgentConfig::default())
+    }
 }
 
 impl SharedAgentState {
     pub fn new(config: AgentConfig) -> Self {
+        let (updates, _) = broadcast::channel(AGENT_UPDATE_CHANNEL_CAPACITY);
         Self {
             config: Arc::new(RwLock::new(config)),
             latest_snapshot: Arc::new(RwLock::new(None)),
@@ -115,7 +135,24 @@ impl SharedAgentState {
             history_file_lock: Arc::new(Mutex::new(())),
             history_log_last_rewrite_secs: Arc::new(RwLock::new(0)),
             event_history: EventHistory::default(),
+            updates,
+            calibration_watcher_running: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn subscribe_updates(&self) -> broadcast::Receiver<AgentUpdate> {
+        self.updates.subscribe()
+    }
+
+    pub fn try_claim_calibration_watcher(&self) -> bool {
+        self.calibration_watcher_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    pub fn release_calibration_watcher(&self) {
+        self.calibration_watcher_running
+            .store(false, Ordering::SeqCst);
     }
 
     pub fn config(&self) -> AgentConfig {
@@ -136,6 +173,7 @@ impl SharedAgentState {
             *guard = config.clone();
         }
         self.trim_history(now_secs(), config.history_retention_secs());
+        let _ = self.updates.send(AgentUpdate::ConfigUpdated);
         Ok(())
     }
 
@@ -190,6 +228,10 @@ impl SharedAgentState {
                 );
             }
         }
+
+        let _ = self.updates.send(AgentUpdate::SnapshotUpdated {
+            history_point: Some(history_point),
+        });
     }
 
     pub fn set_communication_lost(&self, driver_name: &str, message: &str) {
@@ -220,6 +262,9 @@ impl SharedAgentState {
                 }
             }
         }
+        let _ = self
+            .updates
+            .send(AgentUpdate::SnapshotUpdated { history_point: None });
         0.0
     }
 
@@ -243,6 +288,17 @@ impl SharedAgentState {
             .ok()
             .map(|guard| guard.clone())
             .unwrap_or_default()
+    }
+
+    pub fn history_since(&self, since_secs: Option<u64>) -> Vec<HistorySnapshot> {
+        let history = self.history();
+        match since_secs {
+            Some(since) => history
+                .into_iter()
+                .filter(|point| point.timestamp_secs >= since)
+                .collect(),
+            None => history,
+        }
     }
 
     pub fn load_history_from_file(&self, path: &Path) -> io::Result<usize> {
@@ -300,6 +356,9 @@ impl SharedAgentState {
         if let Ok(mut guard) = self.shutdown_status.write() {
             *guard = status;
         }
+        let _ = self
+            .updates
+            .send(AgentUpdate::SnapshotUpdated { history_point: None });
     }
 
     pub fn runtime_calibration_status(&self) -> SharedRuntimeCalibrationStatus {
@@ -314,6 +373,9 @@ impl SharedAgentState {
         if let Ok(mut guard) = self.runtime_calibration_status.write() {
             *guard = status;
         }
+        let _ = self
+            .updates
+            .send(AgentUpdate::SnapshotUpdated { history_point: None });
     }
 
     pub fn event_history(&self) -> EventHistory {

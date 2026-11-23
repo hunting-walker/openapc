@@ -7,7 +7,7 @@ import type { SettingResponse } from '../../types/openapc'
 const UBadge = resolveComponent('UBadge')
 
 const {
-  loading,
+  isActionPending,
   settingsQuery,
   selectedSettingDomain,
   settingsFilter,
@@ -199,7 +199,7 @@ const columns: TableColumn<SettingResponse>[] = [{
                 variant="ghost"
                 square
                 :disabled="!canWriteSetting(row.original)"
-                :loading="loading"
+                :loading="isActionPending(`setting:${row.original.name}`)"
                 @click="writeSetting(row.original)"
               />
             </template>

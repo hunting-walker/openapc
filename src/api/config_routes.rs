@@ -577,7 +577,7 @@ pub(super) struct ConfigResponse {
 }
 
 impl ConfigResponse {
-    fn from_config(config: &AgentConfig) -> Self {
+    pub(super) fn from_config(config: &AgentConfig) -> Self {
         Self {
             agent: AgentConfigResponse {
                 poll_interval_secs: config.poll_interval_secs,

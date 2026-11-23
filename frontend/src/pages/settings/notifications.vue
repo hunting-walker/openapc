@@ -8,7 +8,8 @@ import type {
 import { parseOptionalInt } from '../../utils/openapc'
 
 const {
-  loading,
+  notifyRefreshing,
+  isActionPending,
   error,
   actionResult,
   notifyConfig,
@@ -362,8 +363,8 @@ async function confirmDeleteChannel() {
           label="Refresh"
           color="neutral"
           variant="soft"
-          :loading="loading"
-          @click="refreshNotifyConfig"
+          :loading="notifyRefreshing"
+          @click="refreshNotifyConfig({ manual: true })"
         />
         <UButton
           icon="i-lucide-send"
@@ -371,7 +372,7 @@ async function confirmDeleteChannel() {
           color="neutral"
           variant="soft"
           :disabled="!canWrite || !hasEnabledChannel"
-          :loading="loading"
+          :loading="isActionPending('notify:test-all')"
           @click="sendTestNotification()"
         />
         <UButton
@@ -423,7 +424,7 @@ async function confirmDeleteChannel() {
         color="neutral"
         variant="soft"
         :disabled="!canWrite"
-        :loading="loading"
+        :loading="isActionPending('notify:defaults')"
         class="w-fit lg:ms-auto"
         @click="saveNotifySettings"
       />
@@ -520,7 +521,7 @@ async function confirmDeleteChannel() {
           <USwitch
             v-if="channel.editable"
             :model-value="channel.enabled"
-            :disabled="!canWrite || loading"
+            :disabled="!canWrite || isActionPending(`notify:toggle:${channel.name}`)"
             @update:model-value="toggleNotifyChannel(channel, $event)"
           />
           <UBadge v-else color="neutral" variant="soft">
@@ -531,7 +532,7 @@ async function confirmDeleteChannel() {
             color="neutral"
             variant="soft"
             :disabled="!canWrite"
-            :loading="loading"
+            :loading="isActionPending(`notify:test:${channel.name}`)"
             @click="sendTestNotification(channel.name)"
           >
             Test
@@ -841,7 +842,7 @@ async function confirmDeleteChannel() {
           <UButton
             icon="i-lucide-save"
             :label="isEditing ? 'Save changes' : 'Add channel'"
-            :loading="loading"
+            :loading="isActionPending('notify:save')"
             @click="submitChannelForm"
           />
         </div>
@@ -865,7 +866,7 @@ async function confirmDeleteChannel() {
             icon="i-lucide-trash-2"
             label="Delete"
             color="error"
-            :loading="loading"
+            :loading="pendingDeleteName ? isActionPending(`notify:delete:${pendingDeleteName}`) : false"
             @click="confirmDeleteChannel"
           />
         </div>

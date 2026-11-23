@@ -24,6 +24,29 @@ export interface HistoryResponse {
   points: HistoryPoint[]
 }
 
+export type LiveTransport = 'idle' | 'sse' | 'polling' | 'paused'
+
+export interface StreamSnapshotPayload {
+  health: HealthResponse
+  snapshot: SnapshotResponse | null
+  history_point: HistoryPoint | null
+}
+
+export interface StreamHealthPayload {
+  health: HealthResponse
+}
+
+export type StreamEventsPayload =
+  | { kind: 'added', event: EventResponse }
+  | { kind: 'read_changed', id: string, read: boolean }
+  | { kind: 'all_read' }
+  | { kind: 'deleted', id: string }
+  | { kind: 'cleared' }
+
+export interface StreamConfigPayload {
+  config: ConfigResponse
+}
+
 export interface EnergyResetResponse {
   energy_kwh: number
 }

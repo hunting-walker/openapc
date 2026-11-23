@@ -23,6 +23,7 @@ mod config_routes;
 mod event_routes;
 mod health;
 mod notify_routes;
+mod stream_routes;
 mod ui;
 mod ups_routes;
 
@@ -188,6 +189,7 @@ fn api_router(state: Arc<ApiState>) -> Router {
             "/ups/runtime-calibrations/current",
             delete(abort_runtime_calibration),
         )
+        .route("/stream", get(stream_routes::stream_updates))
         .fallback(api_not_found)
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -1632,21 +1634,182 @@ mod tests {
         let _ = std::fs::remove_dir_all(override_dir);
     }
 
+    #[tokio::test]
+    async fn history_endpoint_supports_incremental_since_secs_filter() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(1000);
+        let history_path = temp_path("incremental-history", "jsonl");
+        let lines = format!(
+            "{}\n{}\n{}\n",
+            serde_json::json!({
+                "timestamp_secs": now - 20,
+                "battery_capacity_percent": 90,
+                "runtime_remaining_secs": 1800,
+                "load_percent": 20,
+                "line_state": "online"
+            }),
+            serde_json::json!({
+                "timestamp_secs": now - 10,
+                "battery_capacity_percent": 89,
+                "runtime_remaining_secs": 1750,
+                "load_percent": 22,
+                "line_state": "online"
+            }),
+            serde_json::json!({
+                "timestamp_secs": now - 5,
+                "battery_capacity_percent": 88,
+                "runtime_remaining_secs": 1700,
+                "load_percent": 24,
+                "line_state": "online"
+            }),
+        );
+        std::fs::write(&history_path, lines).expect("write history fixture");
+
+        let shared_state = SharedAgentState::new(AgentConfig::default());
+        assert_eq!(
+            shared_state
+                .load_history_from_file(&history_path)
+                .expect("load history fixture"),
+            3
+        );
+        let state = Arc::new(ApiState {
+            config_path: None,
+            shared_state,
+            api_keys: test_api_keys(),
+            frontend: FrontendAssets::None,
+        });
+
+        let Json(all) = history(
+            State(state.clone()),
+            Query(super::ups_routes::HistoryQuery { since_secs: None }),
+        )
+        .await;
+        assert_eq!(all.points.len(), 3);
+
+        let Json(incremental) = history(
+            State(state),
+            Query(super::ups_routes::HistoryQuery {
+                since_secs: Some(now - 10),
+            }),
+        )
+        .await;
+        assert_eq!(incremental.points.len(), 2);
+        let serialized = serde_json::to_string(&incremental).expect("serialize incremental");
+        assert!(!serialized.contains(&(now - 20).to_string()));
+        assert!(serialized.contains(&(now - 10).to_string()));
+        assert!(serialized.contains(&(now - 5).to_string()));
+
+        let _ = std::fs::remove_file(history_path);
+    }
+
+    #[tokio::test]
+    async fn stream_endpoint_requires_auth_sets_sse_headers_and_pushes_updates() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (addr, shared_state) =
+            spawn_test_router_with_state(AgentConfig::default(), FrontendAssets::None).await;
+
+        let (status, _, _) = send_http_request(
+            addr,
+            "GET /api/v1/stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 401);
+
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect SSE test server");
+        stream
+            .write_all(
+                b"GET /api/v1/stream HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nAccept: text/event-stream\r\n\r\n",
+            )
+            .await
+            .expect("write SSE request");
+
+        let mut buffer = String::new();
+        let mut chunk = [0_u8; 4096];
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !buffer.contains("\r\n\r\n") {
+                let read = stream.read(&mut chunk).await.expect("read SSE headers");
+                assert!(read > 0, "SSE connection closed before headers");
+                buffer.push_str(&String::from_utf8_lossy(&chunk[..read]));
+            }
+        })
+        .await
+        .expect("timed out waiting for SSE response headers");
+
+        let (head, _) = buffer
+            .split_once("\r\n\r\n")
+            .expect("SSE header separator");
+        let lower_head = head.to_ascii_lowercase();
+        assert!(head.starts_with("HTTP/1.1 200"));
+        assert!(lower_head.contains("content-type: text/event-stream"));
+        assert!(lower_head.contains("cache-control: no-cache"));
+        assert!(lower_head.contains("x-accel-buffering: no"));
+
+        shared_state.set_snapshot(
+            "mock",
+            &UpsSnapshot {
+                line_state: LineState::Online,
+                battery_capacity_percent: Some(88),
+                ..UpsSnapshot::default()
+            },
+        );
+        shared_state
+            .event_history()
+            .push(Event::new(EventKind::Info, "stream test event"));
+        shared_state
+            .replace_config(AgentConfig {
+                poll_interval_secs: 7,
+                ..AgentConfig::default()
+            })
+            .expect("update config");
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !(buffer.contains("event: snapshot")
+                && buffer.contains("event: events")
+                && buffer.contains("event: config"))
+            {
+                let read = stream.read(&mut chunk).await.expect("read SSE frames");
+                assert!(read > 0, "SSE connection closed unexpectedly");
+                buffer.push_str(&String::from_utf8_lossy(&chunk[..read]));
+            }
+        })
+        .await
+        .expect("timed out waiting for SSE updates");
+
+        assert!(buffer.contains("\"battery_capacity_percent\":88"));
+        assert!(buffer.contains("\"history_point\":"));
+        assert!(buffer.contains("\"kind\":\"added\""));
+        assert!(buffer.contains("stream test event"));
+        assert!(buffer.contains("\"poll_interval_secs\":7"));
+    }
+
     async fn spawn_test_router(config: AgentConfig, frontend: FrontendAssets) -> SocketAddr {
+        spawn_test_router_with_state(config, frontend).await.0
+    }
+
+    async fn spawn_test_router_with_state(
+        config: AgentConfig,
+        frontend: FrontendAssets,
+    ) -> (SocketAddr, SharedAgentState) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind test listener");
         let addr = listener.local_addr().expect("listener addr");
+        let shared_state = SharedAgentState::new(config);
         let state = Arc::new(ApiState {
             config_path: None,
-            shared_state: SharedAgentState::new(config),
+            shared_state: shared_state.clone(),
             api_keys: test_api_keys(),
             frontend,
         });
         tokio::spawn(async move {
             let _ = axum::serve(listener, api_router(state)).await;
         });
-        addr
+        (addr, shared_state)
     }
 
     async fn send_http_request(addr: SocketAddr, request: &str) -> (u16, String, String) {

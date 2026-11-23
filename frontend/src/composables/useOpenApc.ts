@@ -35,12 +35,71 @@ import type {
   ConfigResponse,
   GeneralConfigSettingsResponse,
   HealthResponse,
+  HistoryPoint,
   HistoryResponse,
   ShutdownTargetResponse,
   SnapshotResponse,
+  StreamConfigPayload,
+  StreamHealthPayload,
+  StreamSnapshotPayload,
   UpsSnapshot,
   LineState
 } from '../types/openapc'
+
+const MAX_HISTORY_POINTS = 100_000
+
+export function mergeHistoryPoints(
+  existing: HistoryPoint[],
+  incoming: HistoryPoint[],
+  retentionHours: number
+): { points: HistoryPoint[], changed: boolean } {
+  if (incoming.length === 0) {
+    return { points: existing, changed: false }
+  }
+
+  const byTimestamp = new Map<number, HistoryPoint>()
+  for (const point of existing) {
+    byTimestamp.set(point.timestamp_secs, point)
+  }
+
+  let changed = false
+  for (const point of incoming) {
+    const previous = byTimestamp.get(point.timestamp_secs)
+    if (!previous || !historyPointEquals(previous, point)) {
+      byTimestamp.set(point.timestamp_secs, point)
+      changed = true
+    }
+  }
+
+  if (!changed) {
+    return { points: existing, changed: false }
+  }
+
+  let merged = Array.from(byTimestamp.values()).sort(
+    (left, right) => left.timestamp_secs - right.timestamp_secs
+  )
+  const latestTimestamp = merged[merged.length - 1]?.timestamp_secs
+  const retentionSecs = Math.max(1, retentionHours) * 3600
+  if (latestTimestamp != null) {
+    const cutoff = latestTimestamp - retentionSecs
+    if (merged.length > 0 && merged[0].timestamp_secs < cutoff) {
+      merged = merged.filter(point => point.timestamp_secs >= cutoff)
+    }
+  }
+  if (merged.length > MAX_HISTORY_POINTS) {
+    merged = merged.slice(merged.length - MAX_HISTORY_POINTS)
+  }
+
+  return { points: merged, changed: true }
+}
+
+function historyPointEquals(left: HistoryPoint, right: HistoryPoint): boolean {
+  return left.timestamp_secs === right.timestamp_secs
+    && left.battery_capacity_percent === right.battery_capacity_percent
+    && left.runtime_remaining_secs === right.runtime_remaining_secs
+    && left.load_percent === right.load_percent
+    && left.line_state === right.line_state
+}
 
 interface DashboardBanner {
   key: string
@@ -51,12 +110,41 @@ interface DashboardBanner {
 }
 
 const _useOpenApc = () => {
-  const loading = ref(false)
+  const connecting = ref(false)
+  const manualRefreshing = ref(false)
+  const liveRefreshing = ref(false)
+  const pendingActionCounts = ref<Record<string, number>>({})
   const error = ref('')
   const targetError = ref('')
   const actionResult = ref('')
   const lastRefreshAt = ref<number | null>(null)
   const nowMs = ref(Date.now())
+
+  function isActionPending(key: string): boolean {
+    return (pendingActionCounts.value[key] ?? 0) > 0
+  }
+
+  async function withPendingAction<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    pendingActionCounts.value = {
+      ...pendingActionCounts.value,
+      [key]: (pendingActionCounts.value[key] ?? 0) + 1
+    }
+    try {
+      return await fn()
+    } finally {
+      const remaining = (pendingActionCounts.value[key] ?? 1) - 1
+      if (remaining <= 0) {
+        const next = { ...pendingActionCounts.value }
+        delete next[key]
+        pendingActionCounts.value = next
+      } else {
+        pendingActionCounts.value = {
+          ...pendingActionCounts.value,
+          [key]: remaining
+        }
+      }
+    }
+  }
 
   const health = ref<HealthResponse | null>(null)
   const snapshotResponse = ref<SnapshotResponse | null>(null)
@@ -72,13 +160,22 @@ const _useOpenApc = () => {
     autoRefresh,
     connected,
     client,
+    liveTransport,
     connect,
     disconnect
   } = useOpenApcConnection({
-    loading,
+    connecting,
+    liveRefreshing,
     pollIntervalSecs: computed(() => config.value?.agent.poll_interval_secs ?? 5),
     refreshAll: () => refreshAll(),
-    refreshLiveData: () => refreshLiveData(),
+    refreshLiveData: options => refreshLiveData(options),
+    onStreamSnapshot: payload => applyStreamSnapshot(payload),
+    onStreamHealth: payload => applyStreamHealth(payload),
+    onStreamEvent: payload => applyStreamEvent(payload),
+    onStreamConfig: payload => applyStreamConfig(payload),
+    onStreamResync: () => {
+      void refreshLiveData({ includeEvents: true })
+    },
     clearData: () => clearConnectionData(),
     setError: message => error.value = message
   })
@@ -93,6 +190,7 @@ const _useOpenApc = () => {
   const {
     notifyConfig,
     notifyError,
+    notifyRefreshing,
     notifyDefaultsDraft,
     notifyChannels,
     clearNotifyConfig,
@@ -106,7 +204,7 @@ const _useOpenApc = () => {
   } = useOpenApcNotifications({
     client,
     canWrite,
-    loading,
+    withPendingAction,
     error,
     actionResult,
     refreshConfigSummary: async () => {
@@ -116,6 +214,7 @@ const _useOpenApc = () => {
   const {
     events,
     eventsError,
+    eventsRefreshing,
     eventFilter,
     eventWindow,
     eventKindFilter,
@@ -127,6 +226,7 @@ const _useOpenApc = () => {
     displayedEvents,
     notificationEvents,
     refreshEvents,
+    applyStreamEvent,
     eventId,
     isEventRead,
     markEventRead,
@@ -144,10 +244,10 @@ const _useOpenApc = () => {
     client,
     canWrite,
     canPowerOff,
-    loading,
+    withPendingAction,
     error,
     actionResult,
-    refreshAll: () => refreshAll(),
+    refreshLiveData: options => refreshLiveData(options),
     refreshShutdownTarget: () => refreshShutdownTarget()
   })
   let clockTimer: number | null = null
@@ -183,7 +283,9 @@ const _useOpenApc = () => {
     icon: 'i-lucide-zap',
     action: {
       tooltip: 'Reset energy counter',
-      disabled: !canWrite.value || snapshot.value?.energy_kwh == null,
+      disabled: !canWrite.value
+        || snapshot.value?.energy_kwh == null
+        || isActionPending('control:energy-reset'),
       onClick: resetEnergyCounter
     }
   }])
@@ -205,6 +307,7 @@ const _useOpenApc = () => {
 
   const {
     settingsError,
+    settingsRefreshing,
     generalConfigSettings,
     settings,
     generalConfigDrafts,
@@ -228,6 +331,7 @@ const _useOpenApc = () => {
     clearSettings,
     refreshGeneralConfigSettings,
     refreshSettings,
+    refreshAllSettings,
     selectSetting,
     openSettingsDomain,
     resetSettingsFilters,
@@ -254,7 +358,7 @@ const _useOpenApc = () => {
     client,
     canWrite,
     canPowerOff,
-    loading,
+    withPendingAction,
     error,
     actionResult,
     config,
@@ -510,73 +614,141 @@ const _useOpenApc = () => {
     lastRefreshAt.value = null
   }
 
-  async function refreshLiveData() {
-    loading.value = true
+  function appendHistoryPoint(point: HistoryPoint) {
+    if (!history.value) {
+      history.value = { points: [point] }
+      return
+    }
+    const merged = mergeHistoryPoints(
+      history.value.points,
+      [point],
+      config.value?.history.retention_hours ?? 24
+    )
+    if (merged.changed) {
+      history.value = { points: merged.points }
+    }
+  }
+
+  function applyStreamSnapshot(payload: StreamSnapshotPayload) {
+    health.value = payload.health
+    if (payload.snapshot != null) {
+      snapshotResponse.value = payload.snapshot
+    }
+    if (payload.history_point != null) {
+      appendHistoryPoint(payload.history_point)
+    }
     error.value = ''
-    eventsError.value = ''
-    targetError.value = ''
+    lastRefreshAt.value = Date.now()
+    nowMs.value = Date.now()
+  }
+
+  function applyStreamHealth(payload: StreamHealthPayload) {
+    health.value = payload.health
+    lastRefreshAt.value = Date.now()
+    nowMs.value = Date.now()
+  }
+
+  function applyStreamConfig(payload: StreamConfigPayload) {
+    config.value = payload.config
+  }
+
+  async function refreshLiveData(options?: { includeEvents?: boolean }) {
+    if (liveRefreshing.value) {
+      return
+    }
+    liveRefreshing.value = true
+    const requestClient = client.value
+    const existingPoints = history.value?.points ?? []
+    const latestPoint = existingPoints[existingPoints.length - 1]
+    const historyPath = latestPoint
+      ? `/api/v1/ups/history?since_secs=${latestPoint.timestamp_secs}`
+      : '/api/v1/ups/history'
 
     try {
       if (!authSession.value) {
         await refreshAuthSession()
       }
-      const [nextHealth, nextSnapshot, nextConfig, nextHistory] = await Promise.all([
-        client.value.get<HealthResponse>('/api/v1/health'),
-        client.value.get<SnapshotResponse>('/api/v1/ups/snapshot'),
-        client.value.get<ConfigResponse>('/api/v1/config'),
-        client.value.get<HistoryResponse>('/api/v1/ups/history')
+      const [nextHealth, nextSnapshot, nextHistory] = await Promise.all([
+        requestClient.get<HealthResponse>('/api/v1/health'),
+        requestClient.get<SnapshotResponse>('/api/v1/ups/snapshot'),
+        requestClient.get<HistoryResponse>(historyPath)
       ])
+      if (!connected.value || client.value !== requestClient) {
+        return
+      }
       health.value = nextHealth
       snapshotResponse.value = nextSnapshot
-      config.value = nextConfig
-      history.value = nextHistory
+      if (!history.value) {
+        history.value = nextHistory
+      } else {
+        const merged = mergeHistoryPoints(
+          history.value.points,
+          nextHistory.points,
+          config.value?.history.retention_hours ?? 24
+        )
+        if (merged.changed) {
+          history.value = { points: merged.points }
+        }
+      }
+      error.value = ''
       lastRefreshAt.value = Date.now()
       nowMs.value = Date.now()
     } catch (err) {
+      if (!connected.value || client.value !== requestClient) {
+        return
+      }
       error.value = errorMessage(err)
       if (err instanceof ApiError && err.status === 401) {
         disconnect()
       }
+    } finally {
+      liveRefreshing.value = false
     }
 
-    loading.value = false
-
-    if (connected.value) {
-      void Promise.all([refreshShutdownTarget(), refreshEvents()])
+    if (connected.value && (options?.includeEvents ?? true)) {
+      void refreshEvents()
     }
   }
 
-  async function refreshAll() {
-    loading.value = true
-    error.value = ''
-    eventsError.value = ''
-    settingsError.value = ''
-    targetError.value = ''
+  async function refreshAll(options?: { manual?: boolean }) {
+    if (options?.manual) {
+      manualRefreshing.value = true
+    }
+    const requestClient = client.value
 
     try {
       await refreshAuthSession()
       const [nextHealth, nextSnapshot, nextConfig, nextGeneralConfig, nextHistory] = await Promise.all([
-        client.value.get<HealthResponse>('/api/v1/health'),
-        client.value.get<SnapshotResponse>('/api/v1/ups/snapshot'),
-        client.value.get<ConfigResponse>('/api/v1/config'),
-        client.value.get<GeneralConfigSettingsResponse>('/api/v1/config/general-settings'),
-        client.value.get<HistoryResponse>('/api/v1/ups/history')
+        requestClient.get<HealthResponse>('/api/v1/health'),
+        requestClient.get<SnapshotResponse>('/api/v1/ups/snapshot'),
+        requestClient.get<ConfigResponse>('/api/v1/config'),
+        requestClient.get<GeneralConfigSettingsResponse>('/api/v1/config/general-settings'),
+        requestClient.get<HistoryResponse>('/api/v1/ups/history')
       ])
+      if (!connected.value || client.value !== requestClient) {
+        return
+      }
       health.value = nextHealth
       snapshotResponse.value = nextSnapshot
       config.value = nextConfig
       replaceGeneralConfigSettings(nextGeneralConfig.settings)
       history.value = nextHistory
+      error.value = ''
       lastRefreshAt.value = Date.now()
       nowMs.value = Date.now()
     } catch (err) {
+      if (!connected.value || client.value !== requestClient) {
+        return
+      }
       error.value = errorMessage(err)
       if (err instanceof ApiError && err.status === 401) {
         disconnect()
       }
+    } finally {
+      if (options?.manual) {
+        manualRefreshing.value = false
+      }
     }
-
-    loading.value = false
 
     if (connected.value) {
       void Promise.all([
@@ -612,9 +784,16 @@ const _useOpenApc = () => {
   async function refreshShutdownTarget() {
     try {
       shutdownTarget.value = await client.value.get<ShutdownTargetResponse>('/api/v1/ups/shutdown-target')
+      targetError.value = ''
     } catch (err) {
       targetError.value = errorMessage(err)
       shutdownTarget.value = null
+    }
+  }
+
+  function ensureShutdownTarget() {
+    if (connected.value && shutdownTarget.value == null) {
+      void refreshShutdownTarget()
     }
   }
 
@@ -622,7 +801,14 @@ const _useOpenApc = () => {
     tokenDraft,
     rememberKey,
     apiBaseDraft,
-    loading,
+    connecting,
+    manualRefreshing,
+    liveRefreshing,
+    liveTransport,
+    eventsRefreshing,
+    settingsRefreshing,
+    notifyRefreshing,
+    isActionPending,
     error,
     eventsError,
     settingsError,
@@ -685,9 +871,12 @@ const _useOpenApc = () => {
     connect,
     disconnect,
     refreshAll,
+    refreshLiveData,
     refreshGeneralConfigSettings,
     refreshSettings,
+    refreshAllSettings,
     refreshShutdownTarget,
+    ensureShutdownTarget,
     refreshEvents,
     selectSetting,
     openSettingsDomain,

@@ -6,8 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::broadcast;
 
 const MAX_EVENT_HISTORY: usize = 500;
+const EVENT_UPDATE_CHANNEL_CAPACITY: usize = 64;
 const EVENT_LOG_REWRITE_INTERVAL: u64 = 100;
 const MAX_EVENT_LOG_LOAD_BYTES: u64 = 1024 * 1024;
 static NEXT_EVENT_ID: AtomicU64 = AtomicU64::new(1);
@@ -155,21 +157,55 @@ struct ReadEventMarker {
     message: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EventHistoryUpdate {
+    Added(Event),
+    ReadChanged { id: String, read: bool },
+    AllRead,
+    Deleted { id: String },
+    Cleared,
+}
+
+#[derive(Debug, Clone)]
 pub struct EventHistory {
     events: Arc<RwLock<Vec<Event>>>,
     read_event_ids: Arc<RwLock<HashSet<String>>>,
     file_lock: Arc<Mutex<()>>,
     appends_since_rewrite: Arc<AtomicU64>,
+    updates: broadcast::Sender<EventHistoryUpdate>,
+}
+
+impl Default for EventHistory {
+    fn default() -> Self {
+        let (updates, _) = broadcast::channel(EVENT_UPDATE_CHANNEL_CAPACITY);
+        Self {
+            events: Arc::new(RwLock::new(Vec::new())),
+            read_event_ids: Arc::new(RwLock::new(HashSet::new())),
+            file_lock: Arc::new(Mutex::new(())),
+            appends_since_rewrite: Arc::new(AtomicU64::new(0)),
+            updates,
+        }
+    }
 }
 
 impl EventHistory {
+    pub fn subscribe(&self) -> broadcast::Receiver<EventHistoryUpdate> {
+        self.updates.subscribe()
+    }
+
     pub fn push(&self, event: Event) {
-        let Ok(_guard) = self.file_lock.lock() else {
-            let _ = self.push_inner(event);
-            return;
+        let inserted = {
+            let Ok(_guard) = self.file_lock.lock() else {
+                if self.push_inner(event.clone()) {
+                    let _ = self.updates.send(EventHistoryUpdate::Added(event));
+                }
+                return;
+            };
+            self.push_inner(event.clone())
         };
-        let _ = self.push_inner(event);
+        if inserted {
+            let _ = self.updates.send(EventHistoryUpdate::Added(event));
+        }
     }
 
     fn push_inner(&self, event: Event) -> bool {
@@ -221,10 +257,26 @@ impl EventHistory {
     }
 
     pub fn set_read(&self, id: &str, read: bool) -> bool {
-        let Ok(_guard) = self.file_lock.lock() else {
-            return self.set_read_inner(id, read);
+        let updated = {
+            let Ok(_guard) = self.file_lock.lock() else {
+                let updated = self.set_read_inner(id, read);
+                if updated {
+                    let _ = self.updates.send(EventHistoryUpdate::ReadChanged {
+                        id: id.to_string(),
+                        read,
+                    });
+                }
+                return updated;
+            };
+            self.set_read_inner(id, read)
         };
-        self.set_read_inner(id, read)
+        if updated {
+            let _ = self.updates.send(EventHistoryUpdate::ReadChanged {
+                id: id.to_string(),
+                read,
+            });
+        }
+        updated
     }
 
     fn set_read_inner(&self, id: &str, read: bool) -> bool {
@@ -244,10 +296,20 @@ impl EventHistory {
     }
 
     pub fn mark_all_read(&self) -> usize {
-        let Ok(_guard) = self.file_lock.lock() else {
-            return self.mark_all_read_inner();
+        let count = {
+            let Ok(_guard) = self.file_lock.lock() else {
+                let count = self.mark_all_read_inner();
+                if count > 0 {
+                    let _ = self.updates.send(EventHistoryUpdate::AllRead);
+                }
+                return count;
+            };
+            self.mark_all_read_inner()
         };
-        self.mark_all_read_inner()
+        if count > 0 {
+            let _ = self.updates.send(EventHistoryUpdate::AllRead);
+        }
+        count
     }
 
     fn mark_all_read_inner(&self) -> usize {
@@ -270,26 +332,55 @@ impl EventHistory {
         read: bool,
         event_log_path: &Path,
     ) -> io::Result<bool> {
-        let _guard = self.lock_file()?;
-        let updated = self.set_read_inner(id, read);
+        let updated = {
+            let _guard = self.lock_file()?;
+            let updated = self.set_read_inner(id, read);
+            if updated {
+                self.write_read_state_locked(event_log_path)?;
+            }
+            updated
+        };
         if updated {
-            self.write_read_state_locked(event_log_path)?;
+            let _ = self.updates.send(EventHistoryUpdate::ReadChanged {
+                id: id.to_string(),
+                read,
+            });
         }
         Ok(updated)
     }
 
     pub fn mark_all_read_and_write_to_file(&self, event_log_path: &Path) -> io::Result<usize> {
-        let _guard = self.lock_file()?;
-        let count = self.mark_all_read_inner();
-        self.write_read_state_locked(event_log_path)?;
+        let count = {
+            let _guard = self.lock_file()?;
+            let count = self.mark_all_read_inner();
+            self.write_read_state_locked(event_log_path)?;
+            count
+        };
+        if count > 0 {
+            let _ = self.updates.send(EventHistoryUpdate::AllRead);
+        }
         Ok(count)
     }
 
     pub fn delete(&self, id: &str) -> bool {
-        let Ok(_guard) = self.file_lock.lock() else {
-            return self.delete_inner(id);
+        let deleted = {
+            let Ok(_guard) = self.file_lock.lock() else {
+                let deleted = self.delete_inner(id);
+                if deleted {
+                    let _ = self
+                        .updates
+                        .send(EventHistoryUpdate::Deleted { id: id.to_string() });
+                }
+                return deleted;
+            };
+            self.delete_inner(id)
         };
-        self.delete_inner(id)
+        if deleted {
+            let _ = self
+                .updates
+                .send(EventHistoryUpdate::Deleted { id: id.to_string() });
+        }
+        deleted
     }
 
     fn delete_inner(&self, id: &str) -> bool {
@@ -311,10 +402,20 @@ impl EventHistory {
     }
 
     pub fn clear(&self) -> usize {
-        let Ok(_guard) = self.file_lock.lock() else {
-            return self.clear_inner();
+        let count = {
+            let Ok(_guard) = self.file_lock.lock() else {
+                let count = self.clear_inner();
+                if count > 0 {
+                    let _ = self.updates.send(EventHistoryUpdate::Cleared);
+                }
+                return count;
+            };
+            self.clear_inner()
         };
-        self.clear_inner()
+        if count > 0 {
+            let _ = self.updates.send(EventHistoryUpdate::Cleared);
+        }
+        count
     }
 
     fn clear_inner(&self) -> usize {
@@ -347,38 +448,60 @@ impl EventHistory {
     }
 
     pub fn delete_and_write_to_file(&self, id: &str, path: &Path) -> io::Result<bool> {
-        let _guard = self.lock_file()?;
-        let deleted = self.delete_inner(id);
+        let deleted = {
+            let _guard = self.lock_file()?;
+            let deleted = self.delete_inner(id);
+            if deleted {
+                self.write_to_file_locked(path)?;
+                self.write_read_state_locked(path)?;
+            }
+            deleted
+        };
         if deleted {
-            self.write_to_file_locked(path)?;
-            self.write_read_state_locked(path)?;
+            let _ = self
+                .updates
+                .send(EventHistoryUpdate::Deleted { id: id.to_string() });
         }
         Ok(deleted)
     }
 
     pub fn clear_and_write_to_file(&self, path: &Path) -> io::Result<usize> {
-        let _guard = self.lock_file()?;
-        let count = self.clear_inner();
-        self.write_to_file_locked(path)?;
-        self.write_read_state_locked(path)?;
+        let count = {
+            let _guard = self.lock_file()?;
+            let count = self.clear_inner();
+            self.write_to_file_locked(path)?;
+            self.write_read_state_locked(path)?;
+            count
+        };
+        if count > 0 {
+            let _ = self.updates.send(EventHistoryUpdate::Cleared);
+        }
         Ok(count)
     }
 
     fn log_to_file(&self, event: Event, path: Option<&Path>) -> io::Result<()> {
-        let _guard = self.lock_file()?;
-        if self.push_inner(event.clone()) {
-            if let Some(path) = path {
-                append_event_to_file(path, &event)?;
-                let appended = self.appends_since_rewrite.fetch_add(1, Ordering::Relaxed) + 1;
-                let oversized = fs::metadata(path)
-                    .map(|metadata| metadata.len() > MAX_EVENT_LOG_LOAD_BYTES)
-                    .unwrap_or(false);
-                if appended >= EVENT_LOG_REWRITE_INTERVAL || oversized {
-                    self.write_to_file_locked(path)?;
-                    self.write_read_state_locked(path)?;
-                    self.appends_since_rewrite.store(0, Ordering::Relaxed);
+        let inserted = {
+            let _guard = self.lock_file()?;
+            if self.push_inner(event.clone()) {
+                if let Some(path) = path {
+                    append_event_to_file(path, &event)?;
+                    let appended = self.appends_since_rewrite.fetch_add(1, Ordering::Relaxed) + 1;
+                    let oversized = fs::metadata(path)
+                        .map(|metadata| metadata.len() > MAX_EVENT_LOG_LOAD_BYTES)
+                        .unwrap_or(false);
+                    if appended >= EVENT_LOG_REWRITE_INTERVAL || oversized {
+                        self.write_to_file_locked(path)?;
+                        self.write_read_state_locked(path)?;
+                        self.appends_since_rewrite.store(0, Ordering::Relaxed);
+                    }
                 }
+                true
+            } else {
+                false
             }
+        };
+        if inserted {
+            let _ = self.updates.send(EventHistoryUpdate::Added(event));
         }
         Ok(())
     }

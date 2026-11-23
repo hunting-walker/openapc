@@ -2,7 +2,12 @@ import { computed, ref } from 'vue'
 import type { ComputedRef } from 'vue'
 
 import type { OpenApcApi } from '../api'
-import type { EventActionResponse, EventResponse, EventsResponse } from '../types/openapc'
+import type {
+  EventActionResponse,
+  EventResponse,
+  EventsResponse,
+  StreamEventsPayload
+} from '../types/openapc'
 import { errorMessage, eventKindMatchesFilter, formatTime } from '../utils/openapc'
 import type { EventKindFilter } from '../utils/openapc'
 
@@ -16,6 +21,7 @@ export function useOpenApcEvents(
 ) {
   const events = ref<EventResponse[]>([])
   const eventsError = ref('')
+  const eventsRefreshing = ref(false)
   const eventFilter = ref<EventFilter>('all')
   const eventWindow = ref<EventWindow>('24h')
   const eventKindFilter = ref<EventKindFilter>('all')
@@ -93,15 +99,48 @@ export function useOpenApcEvents(
   const displayedEvents = computed(() => [...filteredEvents.value].reverse())
   const notificationEvents = computed(() => [...events.value].reverse().slice(0, 20))
 
-  async function refreshEvents() {
-    eventsError.value = ''
+  async function refreshEvents(options?: { manual?: boolean }) {
+    if (options?.manual) {
+      eventsRefreshing.value = true
+    }
     try {
       const params = new URLSearchParams({ limit: '500' })
       const response = await client.value.get<EventsResponse>(`/api/v1/events?${params}`)
       events.value = response.events
+      eventsError.value = ''
     } catch (err) {
       eventsError.value = errorMessage(err)
-      events.value = []
+    } finally {
+      if (options?.manual) {
+        eventsRefreshing.value = false
+      }
+    }
+  }
+
+  function applyStreamEvent(payload: StreamEventsPayload) {
+    switch (payload.kind) {
+      case 'added': {
+        if (events.value.some(item => item.id === payload.event.id)) {
+          return
+        }
+        const next = [...events.value, payload.event]
+        events.value = next.length > 500 ? next.slice(next.length - 500) : next
+        break
+      }
+      case 'read_changed':
+        events.value = events.value.map(item =>
+          item.id === payload.id ? { ...item, read: payload.read } : item
+        )
+        break
+      case 'all_read':
+        events.value = events.value.map(event => ({ ...event, read: true }))
+        break
+      case 'deleted':
+        events.value = events.value.filter(item => item.id !== payload.id)
+        break
+      case 'cleared':
+        events.value = []
+        break
     }
   }
 
@@ -171,6 +210,7 @@ export function useOpenApcEvents(
   return {
     events,
     eventsError,
+    eventsRefreshing,
     eventFilter,
     eventWindow,
     eventKindFilter,
@@ -182,6 +222,7 @@ export function useOpenApcEvents(
     displayedEvents,
     notificationEvents,
     refreshEvents,
+    applyStreamEvent,
     eventId,
     isEventRead,
     markEventRead,

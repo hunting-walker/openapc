@@ -14,7 +14,7 @@ import { errorMessage } from '../utils/openapc'
 interface OpenApcNotificationsContext {
   client: ComputedRef<OpenApcApi>
   canWrite: ComputedRef<boolean>
-  loading: Ref<boolean>
+  withPendingAction: <T>(key: string, fn: () => Promise<T>) => Promise<T>
   error: Ref<string>
   actionResult: Ref<string>
   refreshConfigSummary: () => Promise<void>
@@ -23,6 +23,7 @@ interface OpenApcNotificationsContext {
 export function useOpenApcNotifications(context: OpenApcNotificationsContext) {
   const notifyConfig = ref<NotifyManagementResponse | null>(null)
   const notifyError = ref('')
+  const notifyRefreshing = ref(false)
   const notifyDefaultsDraft = reactive({
     all: false,
     hostname: '',
@@ -47,13 +48,20 @@ export function useOpenApcNotifications(context: OpenApcNotificationsContext) {
     notifyError.value = ''
   }
 
-  async function refreshNotifyConfig() {
-    notifyError.value = ''
+  async function refreshNotifyConfig(options?: { manual?: boolean }) {
+    if (options?.manual) {
+      notifyRefreshing.value = true
+    }
     try {
       const response = await context.client.value.get<NotifyManagementResponse>('/api/v1/notify/config')
       applyNotifyConfig(response)
+      notifyError.value = ''
     } catch (err) {
       notifyError.value = errorMessage(err)
+    } finally {
+      if (options?.manual) {
+        notifyRefreshing.value = false
+      }
     }
   }
 
@@ -74,83 +82,81 @@ export function useOpenApcNotifications(context: OpenApcNotificationsContext) {
       return false
     }
 
-    context.actionResult.value = ''
-    context.error.value = ''
-    context.loading.value = true
-    try {
-      const payload: NotifySettingsUpdateRequest = {
-        all: notifyDefaultsDraft.all,
-        hostname: String(notifyDefaultsDraft.hostname ?? '').trim() || null,
-        timeout_secs: timeoutSecs,
-        cooldown_secs: cooldownSecs
+    return context.withPendingAction('notify:defaults', async () => {
+      context.actionResult.value = ''
+      context.error.value = ''
+      try {
+        const payload: NotifySettingsUpdateRequest = {
+          all: notifyDefaultsDraft.all,
+          hostname: String(notifyDefaultsDraft.hostname ?? '').trim() || null,
+          timeout_secs: timeoutSecs,
+          cooldown_secs: cooldownSecs
+        }
+        const response = await context.client.value.put<NotifyManagementResponse>(
+          '/api/v1/notify/settings',
+          payload
+        )
+        applyNotifyConfig(response)
+        context.actionResult.value = response.persisted
+          ? 'Notification defaults saved.'
+          : 'Notification defaults updated for this session.'
+        await context.refreshConfigSummary()
+        return true
+      } catch (err) {
+        context.error.value = errorMessage(err)
+        return false
       }
-      const response = await context.client.value.put<NotifyManagementResponse>(
-        '/api/v1/notify/settings',
-        payload
-      )
-      applyNotifyConfig(response)
-      context.actionResult.value = response.persisted
-        ? 'Notification defaults saved.'
-        : 'Notification defaults updated for this session.'
-      await context.refreshConfigSummary()
-      context.loading.value = false
-      return true
-    } catch (err) {
-      context.error.value = errorMessage(err)
-      context.loading.value = false
-      return false
-    }
+    })
   }
 
   async function createNotifyChannel(payload: NotifyChannelUpsertRequest): Promise<boolean> {
     if (!context.canWrite.value) {
       return false
     }
-    context.actionResult.value = ''
-    context.error.value = ''
-    context.loading.value = true
-    try {
-      const response = await context.client.value.post<NotifyManagementResponse>(
-        '/api/v1/notify/channels',
-        payload
-      )
-      applyNotifyConfig(response)
-      context.actionResult.value = `Notification channel ${payload.name ?? ''} added.`
-      await context.refreshConfigSummary()
-      context.loading.value = false
-      return true
-    } catch (err) {
-      context.error.value = errorMessage(err)
-      context.loading.value = false
-      return false
-    }
+    return context.withPendingAction('notify:save', async () => {
+      context.actionResult.value = ''
+      context.error.value = ''
+      try {
+        const response = await context.client.value.post<NotifyManagementResponse>(
+          '/api/v1/notify/channels',
+          payload
+        )
+        applyNotifyConfig(response)
+        context.actionResult.value = `Notification channel ${payload.name ?? ''} added.`
+        await context.refreshConfigSummary()
+        return true
+      } catch (err) {
+        context.error.value = errorMessage(err)
+        return false
+      }
+    })
   }
 
   async function updateNotifyChannel(
     name: string,
-    payload: NotifyChannelUpsertRequest
+    payload: NotifyChannelUpsertRequest,
+    actionKey = 'notify:save'
   ): Promise<boolean> {
     if (!context.canWrite.value) {
       return false
     }
-    context.actionResult.value = ''
-    context.error.value = ''
-    context.loading.value = true
-    try {
-      const response = await context.client.value.put<NotifyManagementResponse>(
-        `/api/v1/notify/channels/${encodeURIComponent(name)}`,
-        payload
-      )
-      applyNotifyConfig(response)
-      context.actionResult.value = `Notification channel ${name} saved.`
-      await context.refreshConfigSummary()
-      context.loading.value = false
-      return true
-    } catch (err) {
-      context.error.value = errorMessage(err)
-      context.loading.value = false
-      return false
-    }
+    return context.withPendingAction(actionKey, async () => {
+      context.actionResult.value = ''
+      context.error.value = ''
+      try {
+        const response = await context.client.value.put<NotifyManagementResponse>(
+          `/api/v1/notify/channels/${encodeURIComponent(name)}`,
+          payload
+        )
+        applyNotifyConfig(response)
+        context.actionResult.value = `Notification channel ${name} saved.`
+        await context.refreshConfigSummary()
+        return true
+      } catch (err) {
+        context.error.value = errorMessage(err)
+        return false
+      }
+    })
   }
 
   async function toggleNotifyChannel(
@@ -191,65 +197,66 @@ export function useOpenApcNotifications(context: OpenApcNotificationsContext) {
           }
         : {})
     }
-    return updateNotifyChannel(channel.name, payload)
+    return updateNotifyChannel(channel.name, payload, `notify:toggle:${channel.name}`)
   }
 
   async function deleteNotifyChannel(name: string): Promise<boolean> {
     if (!context.canWrite.value) {
       return false
     }
-    context.actionResult.value = ''
-    context.error.value = ''
-    context.loading.value = true
-    try {
-      const response = await context.client.value.delete<NotifyManagementResponse>(
-        `/api/v1/notify/channels/${encodeURIComponent(name)}`
-      )
-      applyNotifyConfig(response)
-      context.actionResult.value = `Notification channel ${name} removed.`
-      await context.refreshConfigSummary()
-      context.loading.value = false
-      return true
-    } catch (err) {
-      context.error.value = errorMessage(err)
-      context.loading.value = false
-      return false
-    }
+    return context.withPendingAction(`notify:delete:${name}`, async () => {
+      context.actionResult.value = ''
+      context.error.value = ''
+      try {
+        const response = await context.client.value.delete<NotifyManagementResponse>(
+          `/api/v1/notify/channels/${encodeURIComponent(name)}`
+        )
+        applyNotifyConfig(response)
+        context.actionResult.value = `Notification channel ${name} removed.`
+        await context.refreshConfigSummary()
+        return true
+      } catch (err) {
+        context.error.value = errorMessage(err)
+        return false
+      }
+    })
   }
 
   async function sendTestNotification(channel?: string) {
     if (!context.canWrite.value) {
       return
     }
-    context.actionResult.value = ''
-    context.error.value = ''
-    context.loading.value = true
-    try {
-      const response = await context.client.value.post<NotifyTestResponse>(
-        '/api/v1/notify/test',
-        channel ? { channel } : undefined
-      )
-      const failed = response.results.filter(result => !result.ok)
-      if (failed.length === 0) {
-        const names = response.results
-          .map(result => `${result.name} (${result.duration_ms}ms)`)
-          .join(', ')
-        context.actionResult.value = `Test notification sent: ${names}`
-      } else {
-        const details = failed
-          .map(result => `${result.name}: ${result.error ?? 'delivery failed'}`)
-          .join('; ')
-        context.error.value = `Notification test failed: ${details}`
+    const actionKey = channel ? `notify:test:${channel}` : 'notify:test-all'
+    await context.withPendingAction(actionKey, async () => {
+      context.actionResult.value = ''
+      context.error.value = ''
+      try {
+        const response = await context.client.value.post<NotifyTestResponse>(
+          '/api/v1/notify/test',
+          channel ? { channel } : undefined
+        )
+        const failed = response.results.filter(result => !result.ok)
+        if (failed.length === 0) {
+          const names = response.results
+            .map(result => `${result.name} (${result.duration_ms}ms)`)
+            .join(', ')
+          context.actionResult.value = `Test notification sent: ${names}`
+        } else {
+          const details = failed
+            .map(result => `${result.name}: ${result.error ?? 'delivery failed'}`)
+            .join('; ')
+          context.error.value = `Notification test failed: ${details}`
+        }
+      } catch (err) {
+        context.error.value = errorMessage(err)
       }
-    } catch (err) {
-      context.error.value = errorMessage(err)
-    }
-    context.loading.value = false
+    })
   }
 
   return {
     notifyConfig,
     notifyError,
+    notifyRefreshing,
     notifyDefaultsDraft,
     notifyChannels,
     clearNotifyConfig,

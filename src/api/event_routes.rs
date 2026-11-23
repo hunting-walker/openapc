@@ -22,15 +22,7 @@ pub(super) async fn list_events(
     Json(EventsResponse {
         events: events[start..]
             .iter()
-            .cloned()
-            .map(|event| EventResponse {
-                id: event.id(),
-                read: history.is_read(&event),
-                timestamp_secs: event.timestamp_secs,
-                kind: event.kind.to_string(),
-                severity: event.kind.severity().to_string(),
-                message: event.message,
-            })
+            .map(|event| EventResponse::from_event(event, history.is_read(event)))
             .collect(),
     })
 }
@@ -196,6 +188,19 @@ pub(super) struct EventResponse {
     pub(super) kind: String,
     pub(super) severity: String,
     pub(super) message: String,
+}
+
+impl EventResponse {
+    pub(super) fn from_event(event: &crate::events::Event, read: bool) -> Self {
+        Self {
+            id: event.id(),
+            read,
+            timestamp_secs: event.timestamp_secs,
+            kind: event.kind.to_string(),
+            severity: event.kind.severity().to_string(),
+            message: event.message.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
