@@ -1,6 +1,9 @@
 # OpenAPC Frontend
 
-This is the OpenAPC web dashboard.
+This is the Vue 3 + TypeScript + Nuxt UI web dashboard for OpenAPC. It is built
+to run completely offline with locally bundled Lucide icons (`@iconify/vue` +
+`@iconify-json/lucide`) and a system sans-serif font stack—zero runtime CDN or
+icon API requests are required.
 
 ## Development
 
@@ -11,45 +14,34 @@ pnpm run dev
 
 The Vite dev server proxies `/api` requests to `http://127.0.0.1:6547`.
 
-## Build
+## Quality Checks & Build
 
 ```bash
+pnpm run lint --max-warnings=0
+pnpm run typecheck
+pnpm run test
 pnpm run build
 ```
 
-Run frontend tests and type checking:
+Production assets are written to `dist/`.
 
-```bash
-pnpm run test
-pnpm run typecheck
-```
+## Hosting Modes
 
-The production output is written to `dist/`.
+1. **Embedded inside `openapc-agent` (recommended)**:
+   Build `frontend/dist`, then compile the Rust backend with `--features embedded-ui`:
 
-## nginx Deployment
+   ```bash
+   cargo build --release --bins --features embedded-ui
+   ```
 
-The recommended production setup is:
+   `scripts/build-deb.sh` enables `EMBED_UI=1` by default.
 
-- `openapc-agent` installed from the deb package and bound to
-  `127.0.0.1:6547`.
-- Host nginx serves `frontend/dist` from `/var/www/openapc`.
-- Host nginx proxies `/api/` to `http://127.0.0.1:6547`.
-- Docker bridge `cloudflared` points its tunnel origin to nginx.
+2. **External static directory (`web.static_dir`)** or **optional nginx reverse proxy**:
+   Point `[web] static_dir` at a built `dist/` directory, or use `./deploy.sh`
+   together with `../packaging/nginx/openapc-frontend.conf.example`.
 
-Install the static files:
+## License
 
-```bash
-./deploy.sh
-```
-
-Use the nginx example at:
-
-```text
-../packaging/nginx/openapc-frontend.conf.example
-```
-
-If `cloudflared` runs in Docker bridge mode, point the Cloudflare Tunnel origin
-service at the host gateway on nginx's port, for example
-`http://host.docker.internal:8080` or the Docker network gateway address. The
-nginx example listens on a stable port instead of a specific Docker bridge IP so
-boot order does not break nginx startup.
+The frontend template structure originates from Nuxt UI Dashboard Templates
+under the MIT License (see [`LICENSE`](LICENSE)); OpenAPC customizations are
+also licensed under the MIT License.

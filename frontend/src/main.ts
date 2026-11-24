@@ -7,8 +7,13 @@ import { routes, handleHotUpdate } from 'vue-router/auto-routes'
 import { setupLayouts } from 'virtual:generated-layouts'
 import { createHead } from '@unhead/vue/client'
 import ui from '@nuxt/ui/vue-plugin'
+import { addAPIProvider, addCollection } from '@iconify/vue'
+import { lucideCollection } from 'virtual:openapc-icons'
 
 import App from './App.vue'
+
+addAPIProvider('', { resources: [] })
+addCollection(lucideCollection)
 
 const app = createApp(App)
 

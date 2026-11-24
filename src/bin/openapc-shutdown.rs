@@ -22,6 +22,10 @@ fn run() -> openapc::AppResult<()> {
                 print_usage();
                 return Ok(());
             }
+            "-V" | "--version" => {
+                println!("openapc-shutdown {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
             value if !value.starts_with('-') => request.delay_secs = value.parse::<u64>()?,
             _ => return Err(openapc::app_error(format!("unknown argument: {arg}"))),
         }

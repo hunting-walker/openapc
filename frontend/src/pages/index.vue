@@ -302,7 +302,6 @@ function uniqueValueCount(points: HistoryPoint[], valueForPoint: (point: History
           </div>
         </template>
       </UDashboardToolbar>
-
     </template>
 
     <template #body>
@@ -347,7 +346,9 @@ function uniqueValueCount(points: HistoryPoint[], valueForPoint: (point: History
                 </UBadge>
               </div>
 
-              <p class="mt-6 text-sm font-medium text-muted">Current state</p>
+              <p class="mt-6 text-sm font-medium text-muted">
+                Current state
+              </p>
               <h1 class="mt-2 text-3xl font-semibold text-highlighted">
                 {{ dashboardStatus.label }}
               </h1>
@@ -358,19 +359,25 @@ function uniqueValueCount(points: HistoryPoint[], valueForPoint: (point: History
 
             <dl class="grid min-w-0 gap-x-5 gap-y-4 self-start sm:grid-cols-2">
               <div class="sm:col-span-2">
-                <dt class="text-sm text-muted">Model</dt>
+                <dt class="text-sm text-muted">
+                  Model
+                </dt>
                 <dd class="mt-1 break-words font-medium text-highlighted">
                   {{ snapshot?.model ?? '-' }}
                 </dd>
               </div>
               <div>
-                <dt class="text-sm text-muted">Driver</dt>
+                <dt class="text-sm text-muted">
+                  Driver
+                </dt>
                 <dd class="mt-1 truncate font-medium text-highlighted">
                   {{ snapshotResponse?.driver ?? health?.driver ?? '-' }}
                 </dd>
               </div>
               <div>
-                <dt class="text-sm text-muted">Poll</dt>
+                <dt class="text-sm text-muted">
+                  Poll
+                </dt>
                 <dd class="mt-1 truncate font-medium text-highlighted">
                   {{ config?.agent.poll_interval_secs ?? '-' }}s
                 </dd>
@@ -424,7 +431,9 @@ function uniqueValueCount(points: HistoryPoint[], valueForPoint: (point: History
               <template #header>
                 <div class="flex flex-wrap items-start justify-between gap-4">
                   <div>
-                    <p class="font-semibold text-highlighted">Telemetry history</p>
+                    <p class="font-semibold text-highlighted">
+                      Telemetry history
+                    </p>
                     <p class="mt-1 text-sm text-muted">
                       {{ filteredHistory.length }} shown · {{ chartWindowLabel }}
                     </p>
@@ -528,7 +537,9 @@ function uniqueValueCount(points: HistoryPoint[], valueForPoint: (point: History
           <div class="space-y-6 min-w-0">
             <UCard>
               <template #header>
-                <p class="font-semibold text-highlighted">Protection policy</p>
+                <p class="font-semibold text-highlighted">
+                  Protection policy
+                </p>
               </template>
 
               <div class="space-y-4">
@@ -557,50 +568,86 @@ function uniqueValueCount(points: HistoryPoint[], valueForPoint: (point: History
 
             <UCard>
               <template #header>
-                <p class="font-semibold text-highlighted">UPS identity</p>
+                <p class="font-semibold text-highlighted">
+                  UPS identity
+                </p>
               </template>
 
               <dl class="space-y-3 text-sm">
                 <div class="flex justify-between gap-4">
-                  <dt class="text-muted">Serial</dt>
-                  <dd class="truncate text-highlighted">{{ snapshot?.serial ?? '-' }}</dd>
+                  <dt class="text-muted">
+                    Serial
+                  </dt>
+                  <dd class="truncate text-highlighted">
+                    {{ snapshot?.serial ?? '-' }}
+                  </dd>
                 </div>
                 <div class="flex justify-between gap-4">
-                  <dt class="text-muted">Raw status</dt>
-                  <dd class="truncate text-highlighted">{{ snapshot?.raw_status ?? '-' }}</dd>
+                  <dt class="text-muted">
+                    Raw status
+                  </dt>
+                  <dd class="truncate text-highlighted">
+                    {{ snapshot?.raw_status ?? '-' }}
+                  </dd>
                 </div>
                 <div class="flex justify-between gap-4">
-                  <dt class="text-muted">USB device</dt>
-                  <dd class="truncate text-highlighted">{{ config?.ups.usb_device ?? '-' }}</dd>
+                  <dt class="text-muted">
+                    USB device
+                  </dt>
+                  <dd class="truncate text-highlighted">
+                    {{ config?.ups.usb_device ?? '-' }}
+                  </dd>
                 </div>
                 <div class="flex justify-between gap-4">
-                  <dt class="text-muted">Serial port</dt>
-                  <dd class="truncate text-highlighted">{{ config?.ups.serial_port ?? '-' }}</dd>
+                  <dt class="text-muted">
+                    Serial port
+                  </dt>
+                  <dd class="truncate text-highlighted">
+                    {{ config?.ups.serial_port ?? '-' }}
+                  </dd>
                 </div>
               </dl>
             </UCard>
 
             <UCard>
               <template #header>
-                <p class="font-semibold text-highlighted">API policy</p>
+                <p class="font-semibold text-highlighted">
+                  API policy
+                </p>
               </template>
 
               <dl class="space-y-3 text-sm">
                 <div class="flex justify-between gap-4">
-                  <dt class="text-muted">Bind</dt>
-                  <dd class="truncate text-highlighted">{{ config?.web.bind ?? '-' }}</dd>
+                  <dt class="text-muted">
+                    Bind
+                  </dt>
+                  <dd class="truncate text-highlighted">
+                    {{ config?.web.bind ?? '-' }}
+                  </dd>
                 </div>
                 <div class="flex justify-between gap-4">
-                  <dt class="text-muted">Token</dt>
-                  <dd class="text-highlighted">{{ config?.web.token_configured ? 'configured' : 'missing' }}</dd>
+                  <dt class="text-muted">
+                    Token
+                  </dt>
+                  <dd class="text-highlighted">
+                    {{ config?.web.token_configured ? 'configured' : 'missing' }}
+                  </dd>
                 </div>
                 <div class="flex justify-between gap-4">
-                  <dt class="text-muted">Writes</dt>
-                  <dd class="text-highlighted">{{ config?.web.allow_writes ? 'enabled' : 'disabled' }}</dd>
+                  <dt class="text-muted">
+                    Writes
+                  </dt>
+                  <dd class="text-highlighted">
+                    {{ config?.web.allow_writes ? 'enabled' : 'disabled' }}
+                  </dd>
                 </div>
                 <div class="flex justify-between gap-4">
-                  <dt class="text-muted">Output shutdown</dt>
-                  <dd class="text-highlighted">{{ config?.web.allow_power_off ? 'enabled' : 'disabled' }}</dd>
+                  <dt class="text-muted">
+                    Output shutdown
+                  </dt>
+                  <dd class="text-highlighted">
+                    {{ config?.web.allow_power_off ? 'enabled' : 'disabled' }}
+                  </dd>
                 </div>
               </dl>
             </UCard>

@@ -10,11 +10,14 @@ use crate::agent::{
     HistorySnapshot, RuntimeCalibrationStatusKind, SharedRuntimeCalibrationStatus,
     SharedShutdownStatus, ShutdownStatusKind,
 };
-use crate::config::AgentConfig;
+use crate::config::{AgentConfig, UpsDriverKind};
 use crate::events::{Event, EventKind};
 use crate::powerchute;
 
-use super::{open_powerchute_driver, require_api_writes, ApiError, ApiState, AuthenticatedKey};
+use super::{
+    log_api_event, open_powerchute_driver, record_audit_event, require_api_writes,
+    run_powerchute_blocking, ApiError, ApiState, AuthenticatedKey,
+};
 
 pub(super) async fn snapshot(
     State(state): State<Arc<ApiState>>,
@@ -26,8 +29,7 @@ pub(super) async fn snapshot(
         ));
     }
 
-    if state.shared_state.runtime_calibration_status().kind
-        == RuntimeCalibrationStatusKind::Running
+    if state.shared_state.runtime_calibration_status().kind == RuntimeCalibrationStatusKind::Running
     {
         let state_clone = state.clone();
         let _ = tokio::task::spawn_blocking(move || {
@@ -36,14 +38,12 @@ pub(super) async fn snapshot(
         .await;
     }
 
-    build_snapshot_response(&state)
-        .map(Json)
-        .ok_or_else(|| {
-            ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "UPS snapshot is not available yet",
-            )
-        })
+    build_snapshot_response(&state).map(Json).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "UPS snapshot is not available yet",
+        )
+    })
 }
 
 pub(super) fn build_snapshot_response(state: &ApiState) -> Option<SnapshotResponse> {
@@ -70,7 +70,10 @@ pub(super) async fn history(
 ) -> Json<HistoryResponse> {
     let history = state.shared_state.history_since(query.since_secs);
     Json(HistoryResponse {
-        points: history.into_iter().map(HistoryPoint::from_snapshot).collect(),
+        points: history
+            .into_iter()
+            .map(HistoryPoint::from_snapshot)
+            .collect(),
     })
 }
 
@@ -79,27 +82,31 @@ pub(super) async fn create_energy_reset(
     Extension(key): Extension<AuthenticatedKey>,
 ) -> Result<Json<EnergyResetResponse>, ApiError> {
     require_api_writes(&state.config(), &key)?;
-    Ok(Json(EnergyResetResponse {
-        energy_kwh: state.shared_state.reset_energy(),
-    }))
+    let energy_kwh = state.shared_state.reset_energy();
+    record_audit_event(&state, &key, "reset accumulated energy counter");
+    Ok(Json(EnergyResetResponse { energy_kwh }))
 }
 pub(super) async fn shutdown_target(
     State(state): State<Arc<ApiState>>,
 ) -> Result<Json<ShutdownTargetResponse>, ApiError> {
-    let driver = open_powerchute_driver(&state.config()).map_err(ApiError::from_app_error)?;
-    let (collection, usage_code) = driver
-        .powerchute_shutdown_target()
-        .map_err(ApiError::from_app_error)?;
-    let target = powerchute::HidPath {
-        collection,
-        usage_code,
-    };
-    let current = driver.read_hid_path(collection, usage_code).ok();
+    let response = run_powerchute_blocking(state, |_state, driver| {
+        let (collection, usage_code) = driver
+            .powerchute_shutdown_target()
+            .map_err(ApiError::from_app_error)?;
+        let target = powerchute::HidPath {
+            collection,
+            usage_code,
+        };
+        let current = driver.read_hid_path(collection, usage_code).ok();
 
-    Ok(Json(ShutdownTargetResponse {
-        target: target.display(),
-        current,
-    }))
+        Ok(ShutdownTargetResponse {
+            target: target.display(),
+            current,
+        })
+    })
+    .await?;
+
+    Ok(Json(response))
 }
 
 pub(super) async fn create_output_shutdown(
@@ -115,33 +122,49 @@ pub(super) async fn create_output_shutdown(
         ));
     }
 
-    let driver = open_powerchute_driver(&state.config()).map_err(ApiError::from_app_error)?;
-    let (collection, usage_code) = driver
-        .powerchute_shutdown_target()
-        .map_err(ApiError::from_app_error)?;
-    let target = powerchute::HidPath {
-        collection,
-        usage_code,
-    };
-    let written = powerchute::shutdown_write_value(target, body.seconds);
-    driver
-        .write_hid_path(collection, usage_code, written)
-        .map_err(control_command_error)?;
-    let current = driver.read_hid_path(collection, usage_code).ok();
+    let delay_secs = body.seconds;
+    let response = run_powerchute_blocking(state.clone(), move |_state, driver| {
+        let (collection, usage_code) = driver
+            .powerchute_shutdown_target()
+            .map_err(ApiError::from_app_error)?;
+        let target = powerchute::HidPath {
+            collection,
+            usage_code,
+        };
+        let written = powerchute::shutdown_write_value(target, delay_secs);
+        driver
+            .write_hid_path(collection, usage_code, written)
+            .map_err(control_command_error)?;
+        let current = driver.read_hid_path(collection, usage_code).ok();
 
-    Ok(Json(OutputShutdownResponse {
-        target: target.display(),
-        delay_secs: body.seconds,
-        written,
-        current,
-    }))
+        Ok(OutputShutdownResponse {
+            target: target.display(),
+            delay_secs,
+            written,
+            current,
+        })
+    })
+    .await?;
+
+    record_audit_event(
+        &state,
+        &key,
+        format!(
+            "scheduled UPS output shutdown delay={}s (target={})",
+            delay_secs, response.target
+        ),
+    );
+
+    Ok(Json(response))
 }
 
 pub(super) async fn create_self_test(
     State(state): State<Arc<ApiState>>,
     Extension(key): Extension<AuthenticatedKey>,
 ) -> Result<Json<TestCommandResponse>, ApiError> {
-    Ok(Json(run_test_command(&state, &key, 1, "self-test").await?))
+    let response = run_test_command(&state, &key, 1, "self-test").await?;
+    record_audit_event(&state, &key, "initiated UPS self-test");
+    Ok(Json(response))
 }
 
 pub(super) async fn create_runtime_calibration(
@@ -152,6 +175,7 @@ pub(super) async fn create_runtime_calibration(
     let current = response.current;
     set_runtime_calibration_running(&state, current);
     spawn_runtime_calibration_watcher(state.clone());
+    record_audit_event(&state, &key, "initiated UPS runtime calibration");
     Ok(Json(response))
 }
 
@@ -160,17 +184,19 @@ pub(super) async fn abort_runtime_calibration(
     Extension(key): Extension<AuthenticatedKey>,
 ) -> Result<Json<TestCommandResponse>, ApiError> {
     require_api_writes(&state.config(), &key)?;
-    let driver = open_powerchute_driver(&state.config()).map_err(ApiError::from_app_error)?;
     let target = powerchute::HID_PATH_TEST;
-    driver
-        .write_hid_path(target.collection, target.usage_code, 0)
-        .map_err(control_command_error)?;
-    driver
-        .write_hid_path(target.collection, target.usage_code, 3)
-        .map_err(control_command_error)?;
-    let current = driver
-        .read_hid_path(target.collection, target.usage_code)
-        .ok();
+    let current = run_powerchute_blocking(state.clone(), move |_state, driver| {
+        driver
+            .write_hid_path(target.collection, target.usage_code, 0)
+            .map_err(control_command_error)?;
+        driver
+            .write_hid_path(target.collection, target.usage_code, 3)
+            .map_err(control_command_error)?;
+        Ok(driver
+            .read_hid_path(target.collection, target.usage_code)
+            .ok())
+    })
+    .await?;
 
     set_runtime_calibration_terminal(
         &state,
@@ -179,6 +205,7 @@ pub(super) async fn abort_runtime_calibration(
         "UPS runtime calibration was aborted",
         EventKind::RuntimeCalibrationAborted,
     );
+    record_audit_event(&state, &key, "aborted UPS runtime calibration");
 
     Ok(Json(TestCommandResponse {
         command: "abort-runtime-calibration".to_string(),
@@ -190,25 +217,29 @@ pub(super) async fn abort_runtime_calibration(
 }
 
 async fn run_test_command(
-    state: &ApiState,
+    state: &Arc<ApiState>,
     key: &AuthenticatedKey,
     command_value: i32,
     command: &str,
 ) -> Result<TestCommandResponse, ApiError> {
-    let config = state.config();
-    require_api_writes(&config, key)?;
-    let driver = open_powerchute_driver(&config).map_err(ApiError::from_app_error)?;
+    require_api_writes(&state.config(), key)?;
     let target = powerchute::HID_PATH_TEST;
-    driver
-        .write_hid_path(target.collection, target.usage_code, 0)
-        .map_err(control_command_error)?;
+    run_powerchute_blocking(state.clone(), move |_state, driver| {
+        driver
+            .write_hid_path(target.collection, target.usage_code, 0)
+            .map_err(control_command_error)
+    })
+    .await?;
     tokio::time::sleep(Duration::from_secs(2)).await;
-    driver
-        .write_hid_path(target.collection, target.usage_code, command_value)
-        .map_err(control_command_error)?;
-    let current = driver
-        .read_hid_path(target.collection, target.usage_code)
-        .ok();
+    let current = run_powerchute_blocking(state.clone(), move |_state, driver| {
+        driver
+            .write_hid_path(target.collection, target.usage_code, command_value)
+            .map_err(control_command_error)?;
+        Ok(driver
+            .read_hid_path(target.collection, target.usage_code)
+            .ok())
+    })
+    .await?;
 
     Ok(TestCommandResponse {
         command: command.to_string(),
@@ -264,6 +295,10 @@ fn spawn_runtime_calibration_watcher(state: Arc<ApiState>) {
 
 fn refresh_runtime_calibration_status(state: &ApiState) {
     let config = state.config();
+    if config.ups_driver != UpsDriverKind::Usb {
+        return;
+    }
+    let _hw_guard = state.shared_state.lock_hardware();
     let Ok(driver) = open_powerchute_driver(&config) else {
         return;
     };
@@ -271,6 +306,7 @@ fn refresh_runtime_calibration_status(state: &ApiState) {
     let Ok(value) = driver.read_hid_path(target.collection, target.usage_code) else {
         return;
     };
+    drop(_hw_guard);
 
     update_runtime_calibration_from_ups(state, value);
 }
@@ -452,15 +488,6 @@ fn set_runtime_calibration_terminal(
             status: current.map(powerchute::describe_test_status),
         });
     log_api_event(state, Event::new(event_kind, message));
-}
-
-fn log_api_event(state: &ApiState, event: Event) {
-    let history = state.shared_state.event_history();
-    let config = state.config();
-    let logger = crate::events::EventLogger::new(config.event_log).with_history(history);
-    if let Err(err) = logger.log(&event) {
-        eprintln!("openapc-api: failed to write event log: {err}");
-    }
 }
 
 fn now_secs() -> u64 {

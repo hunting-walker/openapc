@@ -8,6 +8,7 @@ const UBadge = resolveComponent('UBadge')
 
 const {
   isActionPending,
+  powerChuteUnavailableReason,
   settingsQuery,
   selectedSettingDomain,
   settingsFilter,
@@ -73,6 +74,15 @@ const columns: TableColumn<SettingResponse>[] = [{
         {{ filteredSettings.length }} of {{ settingsStats.total }}
       </UBadge>
     </UPageCard>
+
+    <UAlert
+      v-if="powerChuteUnavailableReason"
+      color="neutral"
+      variant="soft"
+      icon="i-lucide-info"
+      :title="powerChuteUnavailableReason"
+      class="mb-4"
+    />
 
     <UPageCard
       variant="subtle"

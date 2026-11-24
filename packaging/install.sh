@@ -43,13 +43,11 @@ generate_token() {
 install_binary openapc-agent
 install_binary openapc-upsctl
 
-if [ -x "$BUILD_DIR/openapc-notify" ]; then
-    install_binary openapc-notify
-fi
-
-if [ -x "$BUILD_DIR/openapc-shutdown" ]; then
-    install_binary openapc-shutdown
-fi
+for optional in openapc openapc-notify openapc-shutdown; do
+    if [ -x "$BUILD_DIR/$optional" ]; then
+        install_binary "$optional"
+    fi
+done
 
 install -d -m755 "$CONFIG_DIR"
 install -d -m700 "$CONFIG_DIR/keys"

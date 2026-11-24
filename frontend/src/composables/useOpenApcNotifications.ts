@@ -27,8 +27,8 @@ export function useOpenApcNotifications(context: OpenApcNotificationsContext) {
   const notifyDefaultsDraft = reactive({
     all: false,
     hostname: '',
-    timeout_secs: '8' as string | number | null,
-    cooldown_secs: '60' as string | number | null
+    timeout_secs: '8' as string | number | undefined,
+    cooldown_secs: '60' as string | number | undefined
   })
 
   const notifyChannels = computed<NotifyChannelDetailResponse[]>(() =>
@@ -176,8 +176,6 @@ export function useOpenApcNotifications(context: OpenApcNotificationsContext) {
         ? {
             webhook: {
               preset: channel.webhook.preset,
-              url_file: channel.webhook.url_file ?? undefined,
-              bearer_token_file: channel.webhook.bearer_token_file ?? undefined,
               chat_id: channel.webhook.chat_id ?? undefined
             }
           }
@@ -189,7 +187,6 @@ export function useOpenApcNotifications(context: OpenApcNotificationsContext) {
               port: channel.email.port,
               security: channel.email.security,
               username: channel.email.username ?? undefined,
-              password_file: channel.email.password_file ?? undefined,
               from: channel.email.from,
               to: [...channel.email.to],
               subject_prefix: channel.email.subject_prefix ?? undefined

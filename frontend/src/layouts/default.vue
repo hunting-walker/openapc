@@ -69,7 +69,7 @@ const links = computed<NavigationMenuItem[][]>(() => [[{
       open.value = false
     }
   }, {
-    label: 'Controls',
+    label: 'UPS tuning',
     to: '/settings/controls',
     onSelect: () => {
       open.value = false

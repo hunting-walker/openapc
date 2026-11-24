@@ -1,12 +1,21 @@
+#[cfg(target_os = "linux")]
 use std::fs::File;
+#[cfg(target_os = "linux")]
 use std::io::{BufRead, BufReader};
+#[cfg(target_os = "linux")]
 use std::path::PathBuf;
+#[cfg(target_os = "linux")]
 use std::thread;
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
 use openapc::config::AgentConfig;
+#[cfg(target_os = "linux")]
 use openapc::events::Event;
+#[cfg(target_os = "linux")]
 use openapc::powerchute;
+#[cfg(target_os = "linux")]
 use openapc::{app_error, AppResult};
 
 #[cfg(target_os = "linux")]
@@ -19,6 +28,19 @@ fn main() {
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "-V" | "--version" => {
+                println!("openapc-upsctl {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            "-h" | "--help" => {
+                print_usage();
+                return;
+            }
+            _ => {}
+        }
+    }
     eprintln!("openapc-upsctl: hiddev UPS control is currently implemented for Linux only");
     std::process::exit(1);
 }
@@ -333,6 +355,10 @@ impl Options {
                 "--allow-power-off" => allow_power_off = true,
                 "-h" | "--help" => {
                     print_usage();
+                    std::process::exit(0);
+                }
+                "-V" | "--version" => {
+                    println!("openapc-upsctl {}", env!("CARGO_PKG_VERSION"));
                     std::process::exit(0);
                 }
                 _ if arg.starts_with('-') => {
@@ -689,10 +715,10 @@ fn expect_string_value(name: &str, value: Option<String>) -> AppResult<String> {
     value.ok_or_else(|| app_error(format!("{name} requires a value")))
 }
 
-#[cfg(target_os = "linux")]
 fn print_usage() {
     println!(
         "Usage:
+  openapc-upsctl [-h|--help] [-V|--version]
   openapc-upsctl [--device /dev/usb/hiddevN] list
   openapc-upsctl [--device /dev/usb/hiddevN] settings
   openapc-upsctl [--device /dev/usb/hiddevN] coverage
@@ -720,8 +746,9 @@ Common aliases such as battery, alarm, low-transfer, high-transfer, runtime,
 load, sensitivity, self-test, and test-schedule are also accepted.
 
 VALUE can be a raw integer. For mapped enum settings, labels such as high,
-medium, low, enabled, disabled, never, at-startup, weekly, and biweekly are
-also accepted."
+medium, low, enabled, disabled, never, on-startup, every-7-days-since-last-test,
+every-14-days-since-last-test, startup-plus-7-days, startup-plus-14-days
+(plus aliases off, at-startup, weekly, biweekly) are also accepted."
     );
 }
 

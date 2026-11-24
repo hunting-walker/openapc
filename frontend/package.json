@@ -11,6 +11,7 @@
     "typecheck": "vue-tsc -p ./tsconfig.app.json"
   },
   "dependencies": {
+    "@iconify/vue": "^5.0.5",
     "@internationalized/date": "^3.12.2",
     "@nuxt/ui": "^4.8.2",
     "@tanstack/table-core": "^8.21.3",
@@ -26,6 +27,7 @@
     "zod": "^4.4.3"
   },
   "devDependencies": {
+    "@iconify-json/lucide": "^1.2.158",
     "@vitejs/plugin-vue": "^6.0.7",
     "@vue/test-utils": "^2.4.11",
     "eslint": "^10.5.0",

@@ -145,12 +145,16 @@ onMounted(() => {
         <div class="grid gap-6 lg:grid-cols-2">
           <UCard>
             <template #header>
-              <p class="font-semibold text-highlighted">API policy</p>
+              <p class="font-semibold text-highlighted">
+                API policy
+              </p>
             </template>
 
             <dl class="space-y-3 text-sm">
               <div class="flex justify-between gap-4">
-                <dt class="text-muted">Writes</dt>
+                <dt class="text-muted">
+                  Writes
+                </dt>
                 <dd>
                   <UBadge :color="canWrite ? 'success' : 'neutral'" variant="soft">
                     {{ canWrite ? 'enabled' : 'disabled' }}
@@ -158,7 +162,9 @@ onMounted(() => {
                 </dd>
               </div>
               <div class="flex justify-between gap-4">
-                <dt class="text-muted">Output shutdown</dt>
+                <dt class="text-muted">
+                  Output shutdown
+                </dt>
                 <dd>
                   <UBadge :color="canPowerOff ? 'warning' : 'neutral'" variant="soft">
                     {{ canPowerOff ? 'enabled' : 'disabled' }}
@@ -166,13 +172,17 @@ onMounted(() => {
                 </dd>
               </div>
               <div class="flex justify-between gap-4">
-                <dt class="text-muted">Shutdown target</dt>
+                <dt class="text-muted">
+                  Shutdown target
+                </dt>
                 <dd class="truncate text-highlighted">
                   {{ shutdownTarget?.target ?? '-' }}
                 </dd>
               </div>
               <div class="flex justify-between gap-4">
-                <dt class="text-muted">Target value</dt>
+                <dt class="text-muted">
+                  Target value
+                </dt>
                 <dd class="text-highlighted">
                   {{ shutdownTarget?.current ?? '-' }}
                 </dd>

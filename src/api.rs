@@ -13,9 +13,9 @@ use std::sync::Arc;
 use std::thread;
 
 use crate::agent::SharedAgentState;
-use crate::config::AgentConfig;
 #[cfg(test)]
 use crate::config::WebKeyAccess;
+use crate::config::{AgentConfig, UpsDriverKind};
 use crate::{app_error, powerchute, AppResult};
 
 mod auth;
@@ -123,18 +123,42 @@ fn run_api_thread(listeners: Vec<TcpListener>, state: Arc<ApiState>) {
     };
 
     runtime.block_on(async move {
+        let signal_state = state.clone();
+        let watcher = tokio::spawn(async move {
+            let mut stop_rx = signal_state.shared_state.subscribe_stop();
+            loop {
+                if crate::agent::is_process_stop_requested() {
+                    signal_state.shared_state.request_stop();
+                    break;
+                }
+                tokio::select! {
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
+                }
+            }
+        });
+
         let mut handles = Vec::with_capacity(listeners.len());
         for listener in listeners {
             let listener = match tokio::net::TcpListener::from_std(listener) {
                 Ok(listener) => listener,
                 Err(err) => {
                     eprintln!("openapc-api: failed to adopt TCP listener: {err}");
+                    state.shared_state.request_stop();
                     return;
                 }
             };
             let router = api_router(state.clone());
+            let stop_rx = state.shared_state.subscribe_stop();
             handles.push(tokio::spawn(async move {
-                if let Err(err) = axum::serve(listener, router).await {
+                if let Err(err) = axum::serve(listener, router)
+                    .with_graceful_shutdown(wait_for_stop(stop_rx))
+                    .await
+                {
                     eprintln!("openapc-api: server stopped: {err}");
                 }
             }));
@@ -143,7 +167,19 @@ fn run_api_thread(listeners: Vec<TcpListener>, state: Arc<ApiState>) {
         for handle in handles {
             let _ = handle.await;
         }
+        watcher.abort();
     });
+}
+
+async fn wait_for_stop(mut stop_rx: tokio::sync::watch::Receiver<bool>) {
+    if *stop_rx.borrow() || crate::agent::is_process_stop_requested() {
+        return;
+    }
+    while let Ok(()) = stop_rx.changed().await {
+        if *stop_rx.borrow() {
+            break;
+        }
+    }
 }
 
 fn api_router(state: Arc<ApiState>) -> Router {
@@ -211,11 +247,13 @@ async fn api_not_found() -> ApiError {
 async fn list_settings(
     State(state): State<Arc<ApiState>>,
 ) -> Result<Json<SettingsListResponse>, ApiError> {
-    let driver = open_powerchute_driver(&state.config()).map_err(ApiError::from_app_error)?;
-    let settings = powerchute::POWERCHUTE_USB_USAGES
-        .iter()
-        .map(|setting| setting_response(&driver, setting))
-        .collect();
+    let settings = run_powerchute_blocking(state, |_state, driver| {
+        Ok(powerchute::POWERCHUTE_USB_USAGES
+            .iter()
+            .map(|setting| setting_response(driver, setting))
+            .collect())
+    })
+    .await?;
 
     Ok(Json(SettingsListResponse { settings }))
 }
@@ -230,19 +268,22 @@ async fn read_setting(
             format!("unknown PowerChute HID setting: {name}"),
         )
     })?;
-    let driver = open_powerchute_driver(&state.config()).map_err(ApiError::from_app_error)?;
-    let response = setting_response(&driver, setting);
-    if response.available {
-        Ok(Json(response))
-    } else {
-        Err(ApiError::new(
-            StatusCode::NOT_FOUND,
-            response
-                .error
-                .clone()
-                .unwrap_or_else(|| format!("{} is not available", setting.name)),
-        ))
-    }
+    let response = run_powerchute_blocking(state, move |_state, driver| {
+        let response = setting_response(driver, setting);
+        if response.available {
+            Ok(response)
+        } else {
+            Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                response
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| format!("{} is not available", setting.name)),
+            ))
+        }
+    })
+    .await?;
+    Ok(Json(response))
 }
 
 async fn write_setting(
@@ -271,25 +312,35 @@ async fn write_setting(
 
     let parsed_value = powerchute::parse_value(setting, &body.value)
         .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err))?;
-    let driver = open_powerchute_driver(&state.config()).map_err(ApiError::from_app_error)?;
-    if let Some(range) = setting_range(&driver, setting).map_err(ApiError::from_app_error)? {
-        if parsed_value < range.minimum || parsed_value > range.maximum {
-            return Err(ApiError::new(
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "{} must be between {} and {}",
-                    setting.name, range.minimum, range.maximum
-                ),
-            ));
+    let input_value = body.value;
+    let current = run_powerchute_blocking(state.clone(), move |_state, driver| {
+        if let Some(range) = setting_range(driver, setting).map_err(ApiError::from_app_error)? {
+            if parsed_value < range.minimum || parsed_value > range.maximum {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "{} must be between {} and {}",
+                        setting.name, range.minimum, range.maximum
+                    ),
+                ));
+            }
         }
-    }
-    write_powerchute_setting(&driver, setting, parsed_value).map_err(ApiError::from_app_error)?;
-    let current = read_powerchute_setting(&driver, setting).map_err(ApiError::from_app_error)?;
+        write_powerchute_setting(driver, setting, parsed_value)
+            .map_err(ApiError::from_app_error)?;
+        read_powerchute_setting(driver, setting).map_err(ApiError::from_app_error)
+    })
+    .await?;
+
+    record_audit_event(
+        &state,
+        &key,
+        format!("updated PowerChute setting {}={current}", setting.name),
+    );
 
     Ok(Json(SettingWriteResponse {
         name: setting.name.to_string(),
         target: setting.path.display(),
-        input: body.value,
+        input: input_value,
         written: parsed_value,
         current,
         decoded: powerchute::describe_value(setting, current),
@@ -528,9 +579,63 @@ fn require_general_powerchute_write(setting: &powerchute::PowerChuteUsage) -> Re
     ))
 }
 
+fn require_usb_powerchute_driver(config: &AgentConfig) -> Result<(), ApiError> {
+    if config.ups_driver == UpsDriverKind::Usb {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        StatusCode::NOT_FOUND,
+        format!(
+            "PowerChute USB HID features require ups_driver = \"usb\" (current driver: \"{}\")",
+            config.ups_driver.as_str()
+        ),
+    ))
+}
+
+async fn run_powerchute_blocking<F, T>(state: Arc<ApiState>, task: F) -> Result<T, ApiError>
+where
+    F: FnOnce(&ApiState, &PowerChuteDriver) -> Result<T, ApiError> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let config = state.config();
+        require_usb_powerchute_driver(&config)?;
+        let _hw_guard = state.shared_state.lock_hardware();
+        let driver = open_powerchute_driver(&config).map_err(ApiError::from_app_error)?;
+        task(&state, &driver)
+    })
+    .await
+    .map_err(|err| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("hardware task failed: {err}"),
+        )
+    })?
+}
+
 fn is_general_powerchute_write(setting: &powerchute::PowerChuteUsage) -> bool {
     powerchute::is_named_write_supported(setting)
-        && powerchute::usage_coverage(setting).risk == "config"
+        && (powerchute::usage_coverage(setting).risk == "config"
+            || setting.name == "APC_TEST_SCHEDULE")
+}
+
+fn log_api_event(state: &ApiState, event: crate::events::Event) {
+    let history = state.shared_state.event_history();
+    let config = state.config();
+    let logger = crate::events::EventLogger::new(config.event_log).with_history(history);
+    if let Err(err) = logger.log(&event) {
+        eprintln!("openapc-api: failed to write event log: {err}");
+    }
+}
+
+fn record_audit_event(state: &ApiState, key: &AuthenticatedKey, action: impl Into<String>) {
+    log_api_event(
+        state,
+        crate::events::Event::new(
+            crate::events::EventKind::Info,
+            format!("audit(key={}): {}", key.name, action.into()),
+        ),
+    );
 }
 
 #[derive(Debug)]
@@ -864,7 +969,30 @@ mod tests {
         assert!(require_general_powerchute_write(config_setting).is_ok());
         assert!(require_general_powerchute_write(power_setting).is_err());
         assert!(require_general_powerchute_write(test_setting).is_err());
-        assert!(require_general_powerchute_write(schedule_setting).is_err());
+        assert!(require_general_powerchute_write(schedule_setting).is_ok());
+    }
+
+    #[tokio::test]
+    async fn powerchute_endpoints_return_not_found_for_non_usb_driver() {
+        let state = Arc::new(ApiState {
+            config_path: None,
+            shared_state: SharedAgentState::new(AgentConfig {
+                ups_driver: UpsDriverKind::Mock,
+                ..AgentConfig::default()
+            }),
+            api_keys: test_api_keys(),
+            frontend: FrontendAssets::None,
+        });
+
+        let err = list_settings(State(state.clone()))
+            .await
+            .expect_err("mock driver should return 404 on PowerChute settings");
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
+
+        let err = shutdown_target(State(state))
+            .await
+            .expect_err("mock driver should return 404 on shutdown target");
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -1014,13 +1142,15 @@ mod tests {
     fn general_config_rewrite_preserves_existing_file_shape() {
         let setting = find_general_config_setting("ups.low_battery_percent").unwrap();
         let next = rewrite_toml_setting(
-            "[ups]\nlow_battery_percent = 15\n\n[web]\nallow_writes = true\n",
+            "[ups] # inline section comment\nlow_battery_percent = 15\n\n[web]\nallow_writes = true\n",
             setting,
             "30",
         );
 
-        assert!(next.contains("[ups]\nlow_battery_percent = 30"));
+        assert!(next.contains("[ups] # inline section comment\nlow_battery_percent = 30"));
+        assert_eq!(next.matches("[ups]").count(), 1);
         assert!(next.contains("[web]\nallow_writes = true"));
+        AgentConfig::from_toml_str(&next).expect("reparse rewritten config with comment");
     }
 
     #[test]
@@ -1740,9 +1870,7 @@ mod tests {
         .await
         .expect("timed out waiting for SSE response headers");
 
-        let (head, _) = buffer
-            .split_once("\r\n\r\n")
-            .expect("SSE header separator");
+        let (head, _) = buffer.split_once("\r\n\r\n").expect("SSE header separator");
         let lower_head = head.to_ascii_lowercase();
         assert!(head.starts_with("HTTP/1.1 200"));
         assert!(lower_head.contains("content-type: text/event-stream"));

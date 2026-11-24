@@ -6,10 +6,14 @@ without Java.
 
 ## Notice
 
-OpenAPC is an unofficial learning and research project. APC and PowerChute are
-trademarks of Schneider Electric SE or its affiliates. OpenAPC is not affiliated
-with, endorsed by, or sponsored by Schneider Electric. Please delete within 24
-hours after download.
+OpenAPC is an independent open-source project released under the MIT License
+(see [`LICENSE`](LICENSE)). APC and PowerChute are trademarks of Schneider
+Electric SE or its affiliates. OpenAPC is not affiliated with, endorsed by, or
+sponsored by Schneider Electric.
+
+Host shutdown and UPS output power-off affect running machines and attached
+loads. Always verify UPS detection with `--probe` and test your configuration
+with `[shutdown] execute = false` before enabling automated shutdowns.
 
 ## Current Status
 
@@ -18,13 +22,20 @@ Implemented and verified:
 - Serial MicroLink probing at 9600/57600 baud.
 - Serial UPSLink / Smart-UPS fallback at 2400 baud.
 - USB APC standard HID UPS support through `hiddev`.
-- USB auto-detection for APC devices.
+- USB auto-detection and daemon auto-reconnect (starts REST API / Web UI in
+  `degraded` mode and keeps retrying when the UPS is temporarily disconnected;
+  `--probe` and `--once` still fail fast).
 - Safe probe mode that reads one snapshot and exits.
 - Host shutdown scheduling, dry-run by default.
 - Optional UPS output power-off scheduling for standard HID APC UPS devices.
 - PowerChute-compatible HID shutdown target selection.
-- Local bearer-token REST API for snapshots, config, PowerChute settings, and
-  guarded UPS commands.
+- Local bearer-token REST API and SSE stream (`/api/v1/stream`) for live
+  snapshots, events, config, PowerChute settings, guarded UPS commands, and
+  audit logs.
+- Webhook, SMTP email, and timeout-enforced command notifications stored with
+  `0600` TOML persistence (with `*_file` secret paths locked to local TOML on
+  the host).
+- Offline-capable Vue 3 Web UI bundled into the binary via `embedded-ui`.
 
 Verified hardware:
 
@@ -383,7 +394,7 @@ available for low-level experiments. Always read the current value and confirm
 the setting is available before writing. `settings` and `coverage` print
 decoded labels for mapped values such as `APC_TRANSFER_SENSITIVITY`
 (`0:high,1:medium,2:low`), `APC_TEST_SCHEDULE`
-(`0:never,1:at-startup,2:weekly,3:biweekly`), and
+(`1:never,2:on-startup,4:every-7-days-since-last-test,8:every-14-days-since-last-test,16:startup-plus-7-days,32:startup-plus-14-days`, plus aliases `off`, `disabled`, `at-startup`, `weekly`, and `biweekly`), and
 `AUDIBLE_ALARM_CONTROL` (`1:disabled,2:enabled`).
 
 PowerChute-compatible battery self-test control is mapped to HID

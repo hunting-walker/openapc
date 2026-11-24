@@ -1,5 +1,5 @@
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::config::AgentConfig;
 use crate::events::{Event, EventKind, EventLogger};
@@ -8,8 +8,8 @@ use crate::ups::{LineState, UpsDriver, UpsSnapshot};
 use crate::AppResult;
 
 use super::shutdown_policy::{
-    update_shutdown_state, LowThresholdObservations, LowThresholdState, ShutdownContext,
-    ShutdownState,
+    advance_shutdown_on_comm_loss, update_shutdown_state, LowThresholdObservations,
+    LowThresholdState, ShutdownContext, ShutdownState,
 };
 use super::SharedAgentState;
 
@@ -56,6 +56,9 @@ pub(super) fn run_agent_with_state<D: UpsDriver>(
     ))?;
 
     loop {
+        if should_stop(shared_state.as_ref()) {
+            break;
+        }
         let current_config = shared_state
             .as_ref()
             .map(SharedAgentState::config)
@@ -66,7 +69,11 @@ pub(super) fn run_agent_with_state<D: UpsDriver>(
             notify_target.clone()
         };
 
-        let snapshot = match driver.snapshot() {
+        let snapshot_result = {
+            let _hw_guard = shared_state.as_ref().map(SharedAgentState::lock_hardware);
+            driver.snapshot()
+        };
+        let snapshot = match snapshot_result {
             Ok(snapshot) => snapshot,
             Err(err) => {
                 let message = format!("UPS snapshot failed: {err}");
@@ -87,10 +94,25 @@ pub(super) fn run_agent_with_state<D: UpsDriver>(
                     None,
                     message,
                 )?;
+                advance_shutdown_on_comm_loss(
+                    &ShutdownContext {
+                        config: &current_config,
+                        logger: &logger,
+                        dispatcher: &dispatcher,
+                        shared_state: shared_state.as_ref(),
+                    },
+                    &mut driver,
+                    &mut shutdown_state,
+                )?;
                 if once {
                     return Err(err);
                 }
-                thread::sleep(Duration::from_secs(current_config.poll_interval_secs));
+                if sleep_interruptibly(
+                    Duration::from_secs(current_config.poll_interval_secs),
+                    shared_state.as_ref(),
+                ) {
+                    break;
+                }
                 continue;
             }
         };
@@ -145,10 +167,47 @@ pub(super) fn run_agent_with_state<D: UpsDriver>(
             break;
         }
 
-        thread::sleep(Duration::from_secs(current_config.poll_interval_secs));
+        if sleep_interruptibly(
+            Duration::from_secs(current_config.poll_interval_secs),
+            shared_state.as_ref(),
+        ) {
+            break;
+        }
+    }
+
+    if should_stop(shared_state.as_ref()) {
+        if let Some(shared_state) = &shared_state {
+            shared_state.request_stop();
+            shared_state.flush_history();
+        }
+        logger.log(&Event::new(EventKind::Info, "openapc-agent stopping"))?;
     }
 
     Ok(())
+}
+
+const STOP_POLL_SLICE: Duration = Duration::from_millis(200);
+
+fn should_stop(shared_state: Option<&SharedAgentState>) -> bool {
+    crate::agent::is_process_stop_requested()
+        || shared_state.is_some_and(SharedAgentState::is_stop_requested)
+}
+
+fn sleep_interruptibly(total: Duration, shared_state: Option<&SharedAgentState>) -> bool {
+    if total.is_zero() {
+        return should_stop(shared_state);
+    }
+    let deadline = Instant::now() + total;
+    loop {
+        if should_stop(shared_state) {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        thread::sleep((deadline - now).min(STOP_POLL_SLICE));
+    }
 }
 
 fn notify_target_for_config(config: &AgentConfig) -> NotifyTarget {

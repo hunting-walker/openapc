@@ -38,10 +38,10 @@ const channelForm = reactive({
   kind: 'webhook' as 'webhook' | 'email',
   enabled: true,
   events: [] as string[],
-  timeout_secs: '' as string | number | null,
-  cooldown_secs: '' as string | number | null,
+  timeout_secs: '' as string | number | undefined,
+  cooldown_secs: '' as string | number | undefined,
   preset: 'feishu',
-  url_mode: 'inline' as 'inline' | 'file',
+  url_source: 'none' as 'inline' | 'file' | 'none',
   url: '',
   url_file: '',
   url_configured: false,
@@ -51,7 +51,7 @@ const channelForm = reactive({
   clear_bearer_token: false,
   chat_id: '',
   host: '',
-  port: '' as string | number | null,
+  port: '' as string | number | undefined,
   security: 'starttls',
   username: '',
   password: '',
@@ -85,11 +85,6 @@ const securityLabels: Record<string, string> = {
 const channelKindItems = [
   { label: 'Webhook', value: 'webhook' },
   { label: 'SMTP Email', value: 'email' }
-]
-
-const urlModeItems = [
-  { label: 'Direct URL', value: 'inline' },
-  { label: 'Read URL from file', value: 'file' }
 ]
 
 const presetItems = computed(() =>
@@ -159,7 +154,7 @@ function resetForm() {
   channelForm.timeout_secs = ''
   channelForm.cooldown_secs = ''
   channelForm.preset = 'feishu'
-  channelForm.url_mode = 'inline'
+  channelForm.url_source = 'none'
   channelForm.url = ''
   channelForm.url_file = ''
   channelForm.url_configured = false
@@ -201,7 +196,7 @@ function openEditModal(channel: NotifyChannelDetailResponse) {
 
   if (channel.kind === 'webhook' && channel.webhook) {
     channelForm.preset = channel.webhook.preset
-    channelForm.url_mode = channel.webhook.url_source === 'file' ? 'file' : 'inline'
+    channelForm.url_source = channel.webhook.url_source
     channelForm.url_file = channel.webhook.url_file ?? ''
     channelForm.url_configured = channel.webhook.url_configured
     channelForm.bearer_token_file = channel.webhook.bearer_token_file ?? ''
@@ -265,12 +260,9 @@ async function submitChannelForm() {
 
   let payload: NotifyChannelUpsertRequest
   if (channelForm.kind === 'webhook') {
-    const url = channelForm.url_mode === 'inline' ? channelForm.url.trim() : ''
-    const urlFile = channelForm.url_mode === 'file' ? channelForm.url_file.trim() : ''
-    if (!isEditing.value && !url && !urlFile) {
-      formValidationError.value = channelForm.url_mode === 'file'
-        ? 'URL file path is required.'
-        : 'Webhook URL is required.'
+    const url = channelForm.url.trim()
+    if (!isEditing.value && !url) {
+      formValidationError.value = 'Webhook URL is required.'
       return
     }
     payload = {
@@ -283,9 +275,7 @@ async function submitChannelForm() {
       webhook: {
         preset: channelForm.preset,
         url: url || undefined,
-        url_file: urlFile || undefined,
         bearer_token: channelForm.bearer_token.trim() || undefined,
-        bearer_token_file: channelForm.bearer_token_file.trim() || undefined,
         clear_bearer_token: channelForm.clear_bearer_token || undefined,
         chat_id: channelForm.chat_id.trim() || undefined
       }
@@ -314,7 +304,6 @@ async function submitChannelForm() {
         security: channelForm.security,
         username: channelForm.username.trim() || undefined,
         password: channelForm.password.trim() || undefined,
-        password_file: channelForm.password_file.trim() || undefined,
         clear_password: channelForm.clear_password || undefined,
         from,
         to: recipients,
@@ -426,7 +415,7 @@ async function confirmDeleteChannel() {
         :disabled="!canWrite"
         :loading="isActionPending('notify:defaults')"
         class="w-fit lg:ms-auto"
-        @click="saveNotifySettings"
+        @click="() => void saveNotifySettings()"
       />
     </UPageCard>
 
@@ -613,30 +602,30 @@ async function confirmDeleteChannel() {
           </UFormField>
 
           <template v-if="channelForm.kind === 'webhook'">
-            <div class="grid gap-4 sm:grid-cols-2">
-              <UFormField label="Preset">
-                <USelect
-                  v-model="channelForm.preset"
-                  :items="presetItems"
-                  value-key="value"
-                  label-key="label"
-                  class="w-full"
-                />
-              </UFormField>
+            <UFormField label="Preset">
+              <USelect
+                v-model="channelForm.preset"
+                :items="presetItems"
+                value-key="value"
+                label-key="label"
+                class="w-full"
+              />
+            </UFormField>
 
-              <UFormField label="URL source">
-                <USelect
-                  v-model="channelForm.url_mode"
-                  :items="urlModeItems"
-                  value-key="value"
-                  label-key="label"
-                  class="w-full"
-                />
-              </UFormField>
-            </div>
+            <UAlert
+              v-if="isEditing && (channelForm.url_source === 'file' || channelForm.bearer_token_file)"
+              color="neutral"
+              variant="soft"
+              icon="i-lucide-info"
+              :title="`Local secret file configured in ${notifyConfigFileLabel}`"
+              :description="[
+                channelForm.url_file ? `URL file: ${channelForm.url_file}` : null,
+                channelForm.bearer_token_file ? `Bearer token file: ${channelForm.bearer_token_file}` : null,
+                'Leave the fields below blank to keep the existing server file secret, or enter a new inline value to replace it. File paths can only be edited in TOML on the host.'
+              ].filter(Boolean).join(' · ')"
+            />
 
             <UFormField
-              v-if="channelForm.url_mode === 'inline'"
               label="Webhook URL"
               :required="!isEditing"
               :description="isEditing && channelForm.url_configured ? 'Leave blank to keep the existing saved URL.' : undefined"
@@ -645,19 +634,6 @@ async function confirmDeleteChannel() {
                 v-model="channelForm.url"
                 type="password"
                 :placeholder="isEditing && channelForm.url_configured ? 'Configured (leave blank to keep)' : 'https://open.feishu.cn/open-apis/bot/v2/hook/...'"
-                class="w-full"
-              />
-            </UFormField>
-
-            <UFormField
-              v-else
-              label="URL file path"
-              :required="!isEditing"
-              description="Path on the OpenAPC host containing the webhook URL (mode 0600)."
-            >
-              <UInput
-                v-model="channelForm.url_file"
-                placeholder="/etc/openapc/notify/feishu.url"
                 class="w-full"
               />
             </UFormField>
@@ -761,7 +737,10 @@ async function confirmDeleteChannel() {
                 />
               </UFormField>
 
-              <UFormField label="Password">
+              <UFormField
+                label="Password"
+                :description="isEditing && channelForm.password_file ? `Loaded from host file ${channelForm.password_file} (leave blank to keep, or enter an inline password to replace).` : undefined"
+              >
                 <UInput
                   v-model="channelForm.password"
                   type="password"

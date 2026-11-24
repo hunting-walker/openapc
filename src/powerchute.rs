@@ -308,6 +308,7 @@ pub fn usage_coverage(entry: &PowerChuteUsage) -> PowerChuteCoverage {
         | "APCGENERAL_DELAY_BEFORE_SHUTDOWN"
         | "OUTPUT_APC_DELAY_BEFORE_SHUTDOWN"
         | "OUTPUT_DELAY_BEFORE_SHUTDOWN" => "shutdown-target,shutdown-after-delay,read-setting",
+        "APC_TEST_SCHEDULE" => "settings,read-setting,write-setting",
         _ if access == "read" => "settings,read-setting",
         _ if risk == "config" => "settings,read-setting,write-setting",
         _ => "settings,read-setting",
@@ -413,16 +414,32 @@ pub fn transfer_voltage_fallback_range(
     nominal_voltage: Option<i32>,
 ) -> Option<PowerChuteValueRange> {
     let nominal_voltage = normalize_nominal_voltage(nominal_voltage?)?;
-    if !is_transfer_voltage_usage(entry) || nominal_voltage < 200 {
+    if !is_transfer_voltage_usage(entry) {
         return None;
     }
 
-    match entry.name {
-        "INPUT_HI_VOLTAGE_XFER" => Some(PowerChuteValueRange {
+    match (nominal_voltage, entry.name) {
+        (80..=109, "INPUT_HI_VOLTAGE_XFER") => Some(PowerChuteValueRange {
+            minimum: 108,
+            maximum: 116,
+        }),
+        (80..=109, "INPUT_LOW_VOLTAGE_XFER") => Some(PowerChuteValueRange {
+            minimum: 84,
+            maximum: 92,
+        }),
+        (110..=149, "INPUT_HI_VOLTAGE_XFER") => Some(PowerChuteValueRange {
+            minimum: 127,
+            maximum: 136,
+        }),
+        (110..=149, "INPUT_LOW_VOLTAGE_XFER") => Some(PowerChuteValueRange {
+            minimum: 97,
+            maximum: 106,
+        }),
+        (200..=300, "INPUT_HI_VOLTAGE_XFER") => Some(PowerChuteValueRange {
             minimum: 256,
             maximum: 278,
         }),
-        "INPUT_LOW_VOLTAGE_XFER" => Some(PowerChuteValueRange {
+        (200..=300, "INPUT_LOW_VOLTAGE_XFER") => Some(PowerChuteValueRange {
             minimum: 160,
             maximum: 196,
         }),
@@ -461,6 +478,15 @@ pub fn parse_value(entry: &PowerChuteUsage, value: &str) -> Result<i32, String> 
     }
 
     let normalized = normalize_value_label(trimmed);
+    if entry.name == "APC_TEST_SCHEDULE" {
+        match normalized.as_str() {
+            "OFF" | "DISABLED" => return Ok(1),
+            "ATSTARTUP" => return Ok(2),
+            "WEEKLY" | "7D" | "EVERY7DAYS" => return Ok(4),
+            "BIWEEKLY" | "14D" | "EVERY14DAYS" => return Ok(8),
+            _ => {}
+        }
+    }
     if let Some(label) = info
         .labels
         .iter()
@@ -670,7 +696,7 @@ mod tests {
         assert_eq!(coverage.domain, "diagnostic");
         assert_eq!(coverage.access, "read-write");
         assert_eq!(coverage.risk, "test");
-        assert_eq!(coverage.openapc, "settings,read-setting");
+        assert_eq!(coverage.openapc, "settings,read-setting,write-setting");
 
         let shutdown = find_usage_by_name("POWERSUMMARY_DELAY_BEFORE_SHUTDOWN").unwrap();
         let coverage = usage_coverage(shutdown);
@@ -727,6 +753,11 @@ mod tests {
 
         let schedule = find_usage_by_name("test-schedule").unwrap();
         assert_eq!(parse_value(schedule, "on startup").unwrap(), 2);
+        assert_eq!(parse_value(schedule, "off").unwrap(), 1);
+        assert_eq!(parse_value(schedule, "disabled").unwrap(), 1);
+        assert_eq!(parse_value(schedule, "at-startup").unwrap(), 2);
+        assert_eq!(parse_value(schedule, "weekly").unwrap(), 4);
+        assert_eq!(parse_value(schedule, "biweekly").unwrap(), 8);
         assert_eq!(
             parse_value(schedule, "every 14 days since last test").unwrap(),
             8
@@ -767,8 +798,35 @@ mod tests {
                 maximum: 196
             }
         );
-        assert!(transfer_voltage_fallback_range(low_transfer, Some(120)).is_none());
-        assert!(transfer_voltage_fallback_range(low_transfer, Some(1200)).is_none());
+        assert_eq!(
+            transfer_voltage_fallback_range(low_transfer, Some(120)).unwrap(),
+            PowerChuteValueRange {
+                minimum: 97,
+                maximum: 106
+            }
+        );
+        assert_eq!(
+            transfer_voltage_fallback_range(high_transfer, Some(1200)).unwrap(),
+            PowerChuteValueRange {
+                minimum: 127,
+                maximum: 136
+            }
+        );
+        assert_eq!(
+            transfer_voltage_fallback_range(low_transfer, Some(100)).unwrap(),
+            PowerChuteValueRange {
+                minimum: 84,
+                maximum: 92
+            }
+        );
+        assert_eq!(
+            transfer_voltage_fallback_range(high_transfer, Some(100)).unwrap(),
+            PowerChuteValueRange {
+                minimum: 108,
+                maximum: 116
+            }
+        );
+        assert!(transfer_voltage_fallback_range(low_transfer, Some(48)).is_none());
         assert!(!is_credible_range(low_transfer, 0, 65535));
         assert!(is_credible_range(low_transfer, 160, 196));
     }

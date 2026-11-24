@@ -18,8 +18,9 @@ use crate::notify::{resolve_hostname, send_test_notifications, ChannelDeliveryRe
 use crate::AppResult;
 
 use super::config_routes::{
-    config_backup_path, display_path, join_config_lines, persist_config_file,
-    remove_section_setting, rewrite_section_setting, setting_line_key, CONFIG_WRITE_LOCK,
+    config_backup_path, display_path, join_config_lines, parse_array_table_header,
+    parse_standard_table_header, persist_config_file, remove_section_setting,
+    rewrite_section_setting, setting_line_key, CONFIG_WRITE_LOCK,
 };
 use super::{require_api_writes, ApiError, ApiState, AuthenticatedKey};
 
@@ -213,6 +214,17 @@ pub(super) async fn update_notify_settings(
         .replace_config(next_config.clone())
         .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
 
+    super::record_audit_event(
+        &state,
+        &key,
+        format!(
+            "updated notification defaults (all={}, timeout_secs={}, cooldown_secs={})",
+            next_config.notify_all,
+            next_config.notify_timeout_secs,
+            next_config.notify_cooldown_secs
+        ),
+    );
+
     Ok(Json(NotifyManagementResponse::from_config(
         &next_config,
         state.config_path.as_deref(),
@@ -248,7 +260,8 @@ pub(super) async fn create_notify_channel(
         ));
     }
 
-    match body.kind.trim().to_ascii_lowercase().as_str() {
+    let channel_kind = body.kind.trim().to_ascii_lowercase();
+    match channel_kind.as_str() {
         "webhook" => {
             let webhook = build_webhook_config(&name, &body, None)?;
             next_config.notify_webhooks.push(webhook);
@@ -285,6 +298,12 @@ pub(super) async fn create_notify_channel(
         .replace_config(next_config.clone())
         .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
 
+    super::record_audit_event(
+        &state,
+        &key,
+        format!("created {channel_kind} notification channel {name:?}"),
+    );
+
     Ok(Json(NotifyManagementResponse::from_config(
         &next_config,
         state.config_path.as_deref(),
@@ -318,7 +337,7 @@ pub(super) async fn update_notify_channel(
         ));
     }
 
-    if let Some(index) = next_config
+    let channel_kind = if let Some(index) = next_config
         .notify_webhooks
         .iter()
         .position(|webhook| webhook.name == name)
@@ -333,6 +352,7 @@ pub(super) async fn update_notify_channel(
         }
         let existing = next_config.notify_webhooks[index].clone();
         next_config.notify_webhooks[index] = build_webhook_config(&name, &body, Some(&existing))?;
+        "webhook"
     } else if let Some(index) = next_config
         .notify_emails
         .iter()
@@ -346,12 +366,13 @@ pub(super) async fn update_notify_channel(
         }
         let existing = next_config.notify_emails[index].clone();
         next_config.notify_emails[index] = build_email_config(&name, &body, Some(&existing))?;
+        "email"
     } else {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
             format!("unknown notification channel: {name}"),
         ));
-    }
+    };
 
     next_config
         .validate()
@@ -363,6 +384,12 @@ pub(super) async fn update_notify_channel(
         .shared_state
         .replace_config(next_config.clone())
         .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+
+    super::record_audit_event(
+        &state,
+        &key,
+        format!("updated {channel_kind} notification channel {name:?}"),
+    );
 
     Ok(Json(NotifyManagementResponse::from_config(
         &next_config,
@@ -422,6 +449,12 @@ pub(super) async fn delete_notify_channel(
         .shared_state
         .replace_config(next_config.clone())
         .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+
+    super::record_audit_event(
+        &state,
+        &key,
+        format!("deleted notification channel {name:?}"),
+    );
 
     Ok(Json(NotifyManagementResponse::from_config(
         &next_config,
@@ -651,6 +684,16 @@ fn build_webhook_config(
 
     let input_url = normalize_optional_string(input.url.clone());
     let input_url_file = normalize_optional_string(input.url_file.clone()).map(PathBuf::from);
+    if let Some(req_url_file) = &input_url_file {
+        let matches_existing =
+            existing.and_then(|item| item.url_file.as_ref()) == Some(req_url_file);
+        if !matches_existing {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "webhook url_file must be configured directly in notifications.toml or openapc.toml",
+            ));
+        }
+    }
     let (url, url_file) = match (input_url, input_url_file) {
         (Some(url), _) => (Some(url), None),
         (None, Some(path)) => (None, Some(path)),
@@ -662,6 +705,16 @@ fn build_webhook_config(
     let input_token = normalize_optional_string(input.bearer_token.clone());
     let input_token_file =
         normalize_optional_string(input.bearer_token_file.clone()).map(PathBuf::from);
+    if let Some(req_token_file) = &input_token_file {
+        let matches_existing =
+            existing.and_then(|item| item.bearer_token_file.as_ref()) == Some(req_token_file);
+        if !matches_existing {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "webhook bearer_token_file must be configured directly in notifications.toml or openapc.toml",
+            ));
+        }
+    }
     let (bearer_token, bearer_token_file) = if input.clear_bearer_token {
         (None, None)
     } else {
@@ -713,6 +766,16 @@ fn build_email_config(
     let input_password = normalize_optional_string(input.password.clone());
     let input_password_file =
         normalize_optional_string(input.password_file.clone()).map(PathBuf::from);
+    if let Some(req_password_file) = &input_password_file {
+        let matches_existing =
+            existing.and_then(|item| item.password_file.as_ref()) == Some(req_password_file);
+        if !matches_existing {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "email password_file must be configured directly in notifications.toml or openapc.toml",
+            ));
+        }
+    }
     let (password, password_file) = if input.clear_password {
         (None, None)
     } else {
@@ -964,8 +1027,7 @@ fn rewrite_top_level_setting(contents: &str, key: &str, value: &str) -> String {
     let first_table_idx = lines
         .iter()
         .position(|line| {
-            let trimmed = line.trim();
-            trimmed.starts_with('[') && trimmed.ends_with(']')
+            parse_standard_table_header(line).is_some() || parse_array_table_header(line).is_some()
         })
         .unwrap_or(lines.len());
 
@@ -993,8 +1055,10 @@ fn rewrite_top_level_setting(contents: &str, key: &str, value: &str) -> String {
 
     lines.insert(insert_at, format!("{key} = {value}"));
     if insert_at + 1 < lines.len() {
-        let next_trimmed = lines[insert_at + 1].trim();
-        if next_trimmed.starts_with('[') && next_trimmed.ends_with(']') {
+        let next_line = lines[insert_at + 1].as_str();
+        if parse_standard_table_header(next_line).is_some()
+            || parse_array_table_header(next_line).is_some()
+        {
             lines.insert(insert_at + 1, String::new());
         }
     }
@@ -1007,12 +1071,12 @@ fn remove_top_level_setting(contents: &str, key: &str) -> String {
     let mut in_table = false;
 
     for line in contents.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        if parse_standard_table_header(line).is_some() || parse_array_table_header(line).is_some() {
             in_table = true;
             lines.push(line.to_string());
             continue;
         }
+        let trimmed = line.trim();
         if !in_table && setting_line_key(trimmed).as_deref() == Some(key) {
             continue;
         }
@@ -1077,7 +1141,7 @@ fn strip_toml_array_tables(contents: &str, targets: &[&str]) -> String {
 
     for line in contents.lines() {
         let trimmed = line.trim();
-        if let Some(array_name) = parse_array_table_header(trimmed) {
+        if let Some(array_name) = parse_array_table_header(line) {
             if skipping {
                 output.append(&mut pending_trailing);
             }
@@ -1087,7 +1151,15 @@ fn strip_toml_array_tables(contents: &str, targets: &[&str]) -> String {
             }
             continue;
         }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        if let Some(table_name) = parse_standard_table_header(line) {
+            if skipping
+                && targets
+                    .iter()
+                    .any(|target| table_name.starts_with(&format!("{target}.")))
+            {
+                pending_trailing.clear();
+                continue;
+            }
             if skipping {
                 output.append(&mut pending_trailing);
                 skipping = false;
@@ -1125,11 +1197,6 @@ fn strip_toml_array_tables(contents: &str, targets: &[&str]) -> String {
         joined.push('\n');
         joined
     }
-}
-
-fn parse_array_table_header(trimmed: &str) -> Option<String> {
-    let inner = trimmed.strip_prefix("[[")?.strip_suffix("]]")?;
-    Some(inner.trim().to_ascii_lowercase())
 }
 
 fn render_webhook_toml(webhook: &WebhookNotifyConfig, header: &str) -> String {
@@ -1397,5 +1464,171 @@ program = "/bin/true"
         assert_eq!(reparsed.timeout_secs, 8);
         assert_eq!(reparsed.cooldown_secs, 60);
         assert_eq!(reparsed.webhooks.len(), 1);
+    }
+
+    #[test]
+    fn rejects_creating_or_modifying_secret_file_paths_via_api_but_preserves_existing() {
+        let create_url_file = NotifyChannelUpsertRequest {
+            name: Some("leak".to_string()),
+            kind: "webhook".to_string(),
+            enabled: true,
+            events: None,
+            timeout_secs: None,
+            cooldown_secs: None,
+            webhook: Some(WebhookChannelInput {
+                preset: Some("generic".to_string()),
+                url_file: Some("/etc/openapc/api.token".to_string()),
+                ..WebhookChannelInput::default()
+            }),
+            email: None,
+        };
+        assert_eq!(
+            build_webhook_config("leak", &create_url_file, None)
+                .unwrap_err()
+                .status,
+            StatusCode::FORBIDDEN
+        );
+
+        let create_token_file = NotifyChannelUpsertRequest {
+            name: Some("leak-token".to_string()),
+            kind: "webhook".to_string(),
+            enabled: true,
+            events: None,
+            timeout_secs: None,
+            cooldown_secs: None,
+            webhook: Some(WebhookChannelInput {
+                preset: Some("generic".to_string()),
+                url: Some("https://example.com/hook".to_string()),
+                bearer_token_file: Some("/etc/openapc/api.token".to_string()),
+                ..WebhookChannelInput::default()
+            }),
+            email: None,
+        };
+        assert_eq!(
+            build_webhook_config("leak-token", &create_token_file, None)
+                .unwrap_err()
+                .status,
+            StatusCode::FORBIDDEN
+        );
+
+        let create_password_file = NotifyChannelUpsertRequest {
+            name: Some("leak-mail".to_string()),
+            kind: "email".to_string(),
+            enabled: true,
+            events: None,
+            timeout_secs: None,
+            cooldown_secs: None,
+            webhook: None,
+            email: Some(EmailChannelInput {
+                host: "smtp.example.com".to_string(),
+                username: Some("ops".to_string()),
+                password_file: Some("/etc/shadow".to_string()),
+                from: "ops@example.com".to_string(),
+                to: vec!["admin@example.com".to_string()],
+                ..EmailChannelInput::default()
+            }),
+        };
+        assert_eq!(
+            build_email_config("leak-mail", &create_password_file, None)
+                .unwrap_err()
+                .status,
+            StatusCode::FORBIDDEN
+        );
+
+        let existing = WebhookNotifyConfig {
+            name: "ops".to_string(),
+            enabled: true,
+            preset: WebhookPreset::Generic,
+            url: None,
+            url_file: Some(PathBuf::from("/etc/openapc/notify/ops.url")),
+            bearer_token: None,
+            bearer_token_file: Some(PathBuf::from("/etc/openapc/notify/ops.token")),
+            chat_id: None,
+            headers: BTreeMap::new(),
+            events: default_external_notify_events(),
+            timeout_secs: None,
+            cooldown_secs: None,
+        };
+
+        let toggle_only = NotifyChannelUpsertRequest {
+            name: None,
+            kind: "webhook".to_string(),
+            enabled: false,
+            events: Some(vec!["on_battery".to_string()]),
+            timeout_secs: None,
+            cooldown_secs: Some(30),
+            webhook: Some(WebhookChannelInput {
+                preset: Some("generic".to_string()),
+                ..WebhookChannelInput::default()
+            }),
+            email: None,
+        };
+        let preserved =
+            build_webhook_config("ops", &toggle_only, Some(&existing)).expect("preserve files");
+        assert!(!preserved.enabled);
+        assert_eq!(preserved.url_file, existing.url_file);
+        assert_eq!(preserved.bearer_token_file, existing.bearer_token_file);
+
+        let change_file = NotifyChannelUpsertRequest {
+            name: None,
+            kind: "webhook".to_string(),
+            enabled: true,
+            events: None,
+            timeout_secs: None,
+            cooldown_secs: None,
+            webhook: Some(WebhookChannelInput {
+                preset: Some("generic".to_string()),
+                url_file: Some("/etc/openapc/api.token".to_string()),
+                ..WebhookChannelInput::default()
+            }),
+            email: None,
+        };
+        assert_eq!(
+            build_webhook_config("ops", &change_file, Some(&existing))
+                .unwrap_err()
+                .status,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[test]
+    fn rewrites_headers_with_inline_comments_and_strips_webhook_subtables() {
+        let original = r#"
+timeout_secs = 8
+
+[[webhooks]] # primary hook
+name = "old"
+preset = "generic"
+url = "https://old.example/hook"
+
+[webhooks.headers] # custom header subtable
+X-Old = "1"
+"#;
+
+        let config = AgentConfig {
+            notify_webhooks: vec![WebhookNotifyConfig {
+                name: "new".to_string(),
+                enabled: true,
+                preset: WebhookPreset::Generic,
+                url: Some("https://new.example/hook".to_string()),
+                url_file: None,
+                bearer_token: None,
+                bearer_token_file: None,
+                chat_id: None,
+                headers: BTreeMap::new(),
+                events: vec![EventKind::OnBattery],
+                timeout_secs: None,
+                cooldown_secs: None,
+            }],
+            ..AgentConfig::default()
+        };
+
+        let rewritten = rewrite_notifications_file_channels_toml(original, &config);
+        assert!(!rewritten.contains("X-Old"));
+        assert!(!rewritten.contains("[webhooks.headers]"));
+        let parsed =
+            NotificationsFileConfig::from_toml_str(&rewritten).expect("parse cleaned subtable");
+        assert_eq!(parsed.webhooks.len(), 1);
+        assert_eq!(parsed.webhooks[0].name, "new");
     }
 }

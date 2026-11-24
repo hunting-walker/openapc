@@ -1,11 +1,21 @@
 # OpenAPC Deployment
 
-These files provide a minimal deployment for the Rust OpenAPC agent.
+These files provide deployment templates and service scripts for the Rust
+OpenAPC agent.
 
-OpenAPC is an unofficial learning and research project. APC and PowerChute are
-trademarks of Schneider Electric SE or its affiliates. OpenAPC is not affiliated
-with, endorsed by, or sponsored by Schneider Electric. Please delete within 24
-hours after download.
+OpenAPC is an independent open-source project released under the MIT License.
+APC and PowerChute are trademarks of Schneider Electric SE or its affiliates.
+OpenAPC is not affiliated with, endorsed by, or sponsored by Schneider
+Electric. Always validate probe output and dry-run shutdown behavior before
+enabling `[shutdown] execute = true` in production.
+
+In daemon mode (`openapc-agent`), if no UPS is detected at boot, the service
+still starts the REST API and Web UI in `degraded` health state and retries
+hardware reconnection on each poll interval (`--probe` and `--once` still fail
+fast). For security, secret file paths (`url_file`, `bearer_token_file`,
+`password_file`) can only be configured directly in local host TOML files
+(`/etc/openapc/notifications.toml` or `/etc/openapc/openapc.toml`) and are
+rejected over the HTTP API (`403 Forbidden`).
 
 ## Build
 

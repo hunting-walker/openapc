@@ -307,6 +307,7 @@ const _useOpenApc = () => {
 
   const {
     settingsError,
+    powerChuteUnavailableReason,
     settingsRefreshing,
     generalConfigSettings,
     settings,
@@ -812,6 +813,7 @@ const _useOpenApc = () => {
     error,
     eventsError,
     settingsError,
+    powerChuteUnavailableReason,
     targetError,
     actionResult,
     autoRefresh,

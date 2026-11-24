@@ -1,6 +1,7 @@
 import { computed, ref } from 'vue'
 import type { ComputedRef, Ref } from 'vue'
 
+import { ApiError } from '../api'
 import type { OpenApcApi } from '../api'
 import type {
   ConfigResponse,
@@ -190,7 +191,8 @@ const highlightedSettingNames = [
   'INPUT_HI_VOLTAGE_XFER',
   'INPUT_LOW_VOLTAGE_XFER',
   'APC_TRANSFER_SENSITIVITY',
-  'AUDIBLE_ALARM_CONTROL'
+  'AUDIBLE_ALARM_CONTROL',
+  'APC_TEST_SCHEDULE'
 ]
 
 export function useOpenApcSettings(context: OpenApcSettingsContext) {
@@ -208,9 +210,12 @@ export function useOpenApcSettings(context: OpenApcSettingsContext) {
     isHighOutputLoad
   } = context
   const settingsError = ref('')
+  const powerChuteUnavailableReason = ref('')
   const settingsRefreshing = ref(false)
   const generalConfigSettings = ref<GeneralConfigSettingResponse[]>([])
   const settings = ref<SettingResponse[]>([])
+  const generalConfigBaselines = ref<Record<string, string>>({})
+  const settingBaselines = ref<Record<string, string>>({})
   const generalConfigDrafts = ref<Record<string, string>>({})
   const settingDrafts = ref<Record<string, string>>({})
   const selectedSetting = ref<SettingResponse | null>(null)
@@ -376,21 +381,32 @@ export function useOpenApcSettings(context: OpenApcSettingsContext) {
     }).sort((left, right) => compareSettings(left, right, settingsSort.value, settingsSortDesc.value))
   })
 
-  async function refreshSettings() {
+  async function refreshSettings(options?: { force?: boolean }) {
     try {
       const response = await client.value.get<SettingsListResponse>('/api/v1/powerchute/settings')
       settings.value = response.settings
-      syncSettingDrafts()
+      syncSettingDrafts(options)
       if (selectedSetting.value) {
         selectedSetting.value = settings.value.find(item => item.name === selectedSetting.value?.name) ?? null
       }
+      powerChuteUnavailableReason.value = ''
       settingsError.value = ''
     } catch (err) {
-      settingsError.value = errorMessage(err)
+      if (err instanceof ApiError && err.status === 404) {
+        settings.value = []
+        settingBaselines.value = {}
+        settingDrafts.value = {}
+        selectedSetting.value = null
+        settingsError.value = ''
+        powerChuteUnavailableReason.value = err.message
+      } else {
+        powerChuteUnavailableReason.value = ''
+        settingsError.value = errorMessage(err)
+      }
     }
   }
 
-  async function refreshGeneralConfigSettings() {
+  async function refreshGeneralConfigSettings(options?: { force?: boolean }) {
     try {
       const [nextConfig, response] = await Promise.all([
         client.value.get<ConfigResponse>('/api/v1/config'),
@@ -398,19 +414,22 @@ export function useOpenApcSettings(context: OpenApcSettingsContext) {
       ])
       config.value = nextConfig
       generalConfigSettings.value = response.settings
-      syncGeneralConfigDrafts()
+      syncGeneralConfigDrafts(options)
       settingsError.value = ''
     } catch (err) {
       settingsError.value = errorMessage(err)
     }
   }
 
-  async function refreshAllSettings(options?: { manual?: boolean }) {
+  async function refreshAllSettings(options?: { manual?: boolean, force?: boolean }) {
     if (options?.manual) {
       settingsRefreshing.value = true
     }
     try {
-      await Promise.all([refreshGeneralConfigSettings(), refreshSettings()])
+      await Promise.all([
+        refreshGeneralConfigSettings({ force: options?.force }),
+        refreshSettings({ force: options?.force })
+      ])
     } finally {
       if (options?.manual) {
         settingsRefreshing.value = false
@@ -433,22 +452,46 @@ export function useOpenApcSettings(context: OpenApcSettingsContext) {
     settingsFilter.value = 'all'
   }
 
-  function syncSettingDrafts() {
-    const previous = settingDrafts.value
-    const next: Record<string, string> = {}
+  function syncSettingDrafts(options?: { force?: boolean }) {
+    const force = options?.force === true
+    const previousDrafts = settingDrafts.value
+    const previousBaselines = settingBaselines.value
+    const nextDrafts: Record<string, string> = {}
+    const nextBaselines: Record<string, string> = {}
     for (const setting of settings.value) {
-      next[setting.name] = previous[setting.name] ?? defaultSettingDraft(setting)
+      const serverValue = defaultSettingDraft(setting)
+      nextBaselines[setting.name] = serverValue
+      const prevDraft = previousDrafts[setting.name]
+      const prevBaseline = previousBaselines[setting.name]
+      if (force || prevDraft == null || prevDraft === prevBaseline) {
+        nextDrafts[setting.name] = serverValue
+      } else {
+        nextDrafts[setting.name] = prevDraft
+      }
     }
-    settingDrafts.value = next
+    settingBaselines.value = nextBaselines
+    settingDrafts.value = nextDrafts
   }
 
-  function syncGeneralConfigDrafts() {
-    const previous = generalConfigDrafts.value
-    const next: Record<string, string> = {}
+  function syncGeneralConfigDrafts(options?: { force?: boolean }) {
+    const force = options?.force === true
+    const previousDrafts = generalConfigDrafts.value
+    const previousBaselines = generalConfigBaselines.value
+    const nextDrafts: Record<string, string> = {}
+    const nextBaselines: Record<string, string> = {}
     for (const setting of generalConfigSettings.value) {
-      next[setting.name] = previous[setting.name] ?? setting.value
+      const serverValue = setting.value
+      nextBaselines[setting.name] = serverValue
+      const prevDraft = previousDrafts[setting.name]
+      const prevBaseline = previousBaselines[setting.name]
+      if (force || prevDraft == null || prevDraft === prevBaseline) {
+        nextDrafts[setting.name] = serverValue
+      } else {
+        nextDrafts[setting.name] = prevDraft
+      }
     }
-    generalConfigDrafts.value = next
+    generalConfigBaselines.value = nextBaselines
+    generalConfigDrafts.value = nextDrafts
   }
 
   function ensureSettingDraft(setting: SettingResponse) {
@@ -538,7 +581,12 @@ export function useOpenApcSettings(context: OpenApcSettingsContext) {
           { value: String(value) }
         )
         actionResult.value = `${response.name} set to ${response.decoded}`
-        settingDrafts.value[response.name] = response.current.toString()
+        const currentValue = response.current.toString()
+        settingBaselines.value = {
+          ...settingBaselines.value,
+          [response.name]: currentValue
+        }
+        settingDrafts.value[response.name] = currentValue
         await refreshSettings()
       } catch (err) {
         error.value = errorMessage(err)
@@ -557,6 +605,10 @@ export function useOpenApcSettings(context: OpenApcSettingsContext) {
           { value: String(value) }
         )
         actionResult.value = `${setting.label} set to ${response.decoded}`
+        generalConfigBaselines.value = {
+          ...generalConfigBaselines.value,
+          [response.name]: response.value
+        }
         generalConfigDrafts.value[response.name] = response.value
         await refreshGeneralConfigSettings()
       } catch (err) {
@@ -565,19 +617,28 @@ export function useOpenApcSettings(context: OpenApcSettingsContext) {
     })
   }
 
-  function replaceGeneralConfigSettings(nextSettings: GeneralConfigSettingResponse[]) {
+  function replaceGeneralConfigSettings(
+    nextSettings: GeneralConfigSettingResponse[],
+    options?: { force?: boolean }
+  ) {
     generalConfigSettings.value = nextSettings
-    syncGeneralConfigDrafts()
+    syncGeneralConfigDrafts(options)
   }
 
   function clearSettings() {
     generalConfigSettings.value = []
     settings.value = []
+    generalConfigBaselines.value = {}
+    settingBaselines.value = {}
+    generalConfigDrafts.value = {}
+    settingDrafts.value = {}
     selectedSetting.value = null
+    powerChuteUnavailableReason.value = ''
   }
 
   return {
     settingsError,
+    powerChuteUnavailableReason,
     settingsRefreshing,
     generalConfigSettings,
     settings,

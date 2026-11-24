@@ -1,4 +1,6 @@
-use std::fs::{self, File, OpenOptions};
+#[cfg(unix)]
+use std::fs::File;
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -52,7 +54,10 @@ pub fn atomic_write(
         file.flush()?;
         file.sync_all()?;
         fs::rename(&temp_path, path)?;
-        File::open(parent)?.sync_all()?;
+        #[cfg(unix)]
+        {
+            File::open(parent)?.sync_all()?;
+        }
         Ok(())
     })();
 

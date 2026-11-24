@@ -84,6 +84,15 @@ pub(super) async fn write_general_config_setting(
         .replace_config(next_config)
         .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
 
+    super::record_audit_event(
+        &state,
+        &key,
+        format!(
+            "updated general setting {} = {}",
+            setting.name, parsed.value
+        ),
+    );
+
     Ok(Json(GeneralConfigWriteResponse {
         name: setting.name.to_string(),
         input: body.value,
@@ -445,6 +454,52 @@ pub(super) fn rewrite_ini_setting(
     rewrite_section_setting(contents, setting.section, setting.key, value)
 }
 
+pub(super) fn strip_toml_inline_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+
+    for (idx, ch) in line.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '#' => return &line[..idx],
+                _ => {}
+            }
+        }
+    }
+
+    line
+}
+
+pub(super) fn parse_array_table_header(line: &str) -> Option<String> {
+    let trimmed = strip_toml_inline_comment(line).trim();
+    let inner = trimmed.strip_prefix("[[")?.strip_suffix("]]")?;
+    Some(inner.trim().to_ascii_lowercase())
+}
+
+pub(super) fn parse_standard_table_header(line: &str) -> Option<String> {
+    let trimmed = strip_toml_inline_comment(line).trim();
+    if trimmed.starts_with("[[") {
+        return None;
+    }
+    let inner = trimmed.strip_prefix('[')?.strip_suffix(']')?;
+    Some(inner.trim().to_ascii_lowercase())
+}
+
 pub(super) fn rewrite_section_setting(
     contents: &str,
     section: &str,
@@ -458,22 +513,30 @@ pub(super) fn rewrite_section_setting(
     let mut section_end = lines.len();
 
     for index in 0..lines.len() {
-        let trimmed = lines[index].trim().to_string();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        if let Some(header) = parse_standard_table_header(&lines[index]) {
             if section_start.is_some() {
                 section_end = index;
                 break;
             }
-            current_section = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+            current_section = header;
             if current_section == section {
                 section_start = Some(index);
             }
             continue;
         }
+        if parse_array_table_header(&lines[index]).is_some() {
+            if section_start.is_some() {
+                section_end = index;
+                break;
+            }
+            current_section.clear();
+            continue;
+        }
 
+        let trimmed = lines[index].trim();
         if section_start.is_some()
             && current_section == section
-            && setting_line_key(&trimmed).as_deref() == Some(key)
+            && setting_line_key(trimmed).as_deref() == Some(key)
         {
             lines[index] = format!("{key} = {value}");
             return join_config_lines(lines, had_trailing_newline);
@@ -499,12 +562,17 @@ pub(super) fn remove_section_setting(contents: &str, section: &str, key: &str) -
     let mut current_section = String::new();
 
     for line in contents.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            current_section = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+        if let Some(header) = parse_standard_table_header(line) {
+            current_section = header;
             lines.push(line.to_string());
             continue;
         }
+        if parse_array_table_header(line).is_some() {
+            current_section.clear();
+            lines.push(line.to_string());
+            continue;
+        }
+        let trimmed = line.trim();
         if current_section == section && setting_line_key(trimmed).as_deref() == Some(key) {
             continue;
         }

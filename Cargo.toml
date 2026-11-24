@@ -2,6 +2,10 @@
 name = "openapc"
 version = "0.1.0"
 edition = "2021"
+description = "Linux UPS monitoring, shutdown orchestration, notifications, and Web UI for APC UPS hardware"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/hunting-walker/openapc"
 
 [features]
 default = []

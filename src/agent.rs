@@ -2,7 +2,7 @@ use std::path::PathBuf;
 #[cfg(test)]
 use std::sync::{Arc, RwLock};
 #[cfg(test)]
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::{AgentConfig, UpsDriverKind};
 #[cfg(test)]
@@ -12,8 +12,10 @@ use crate::notify::{NotificationDispatcher, Notifier, NotifyTarget};
 #[cfg(test)]
 use crate::shutdown;
 #[cfg(test)]
-use crate::ups::{LineState, UpsSnapshot};
-use crate::ups::{MicroLinkUpsDriver, MockUpsDriver, UpsDriver};
+use crate::ups::LineState;
+#[cfg(target_os = "linux")]
+use crate::ups::MicroLinkUpsDriver;
+use crate::ups::{MockUpsDriver, UpsDriver, UpsSnapshot};
 use crate::AppResult;
 
 mod runtime;
@@ -26,10 +28,39 @@ use runtime::run_agent_with_state;
 use runtime::{
     crossed_upper_percent_threshold, emit_line_state_event, emit_state_events, StateEventContext,
 };
+
+static SIGNAL_STOP_REQUESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn is_process_stop_requested() -> bool {
+    SIGNAL_STOP_REQUESTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(unix)]
+extern "C" fn handle_termination_signal(_sig: std::os::raw::c_int) {
+    SIGNAL_STOP_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn install_termination_signal_handlers() {
+    #[cfg(unix)]
+    unsafe {
+        const SIGINT: std::os::raw::c_int = 2;
+        const SIGTERM: std::os::raw::c_int = 15;
+        extern "C" {
+            fn signal(
+                sig: std::os::raw::c_int,
+                handler: extern "C" fn(std::os::raw::c_int),
+            ) -> usize;
+        }
+        let _ = signal(SIGINT, handle_termination_signal);
+        let _ = signal(SIGTERM, handle_termination_signal);
+    }
+}
 #[cfg(test)]
 use shutdown_policy::{
-    should_shutdown, start_shutdown_with_executor, LowThresholdObservation,
-    LowThresholdObservations, LowThresholdState,
+    advance_shutdown_on_comm_loss, should_shutdown, start_shutdown_with_executor,
+    update_shutdown_state, LowThresholdObservation, LowThresholdObservations, LowThresholdState,
+    ShutdownContext, ShutdownState,
 };
 #[cfg(test)]
 use state::{retain_recent_history, EnergyAccumulator};
@@ -127,6 +158,10 @@ impl AgentOptions {
                     print_agent_usage();
                     std::process::exit(0);
                 }
+                "-V" | "--version" => {
+                    println!("openapc-agent {}", env!("CARGO_PKG_VERSION"));
+                    std::process::exit(0);
+                }
                 _ => return Err(crate::app_error(format!("unknown argument: {arg}"))),
             }
         }
@@ -184,9 +219,13 @@ pub fn run_from_options(options: AgentOptions) -> AppResult<()> {
     }
     validate_runtime_options(&config, options.once)?;
 
-    let mut driver = build_ups_driver(&config)?;
     if options.probe_only {
+        let mut driver = build_ups_driver(&config)?;
         return print_ups_snapshot(&mut driver);
+    }
+
+    if !options.once {
+        install_termination_signal_handlers();
     }
 
     let shared_state = SharedAgentState::new(config.clone());
@@ -214,6 +253,29 @@ pub fn run_from_options(options: AgentOptions) -> AppResult<()> {
         }
     }
     let logger = EventLogger::new(config.event_log.clone()).with_history(event_history);
+
+    let driver: Box<dyn UpsDriver> = if options.once {
+        build_ups_driver(&config)?
+    } else {
+        let initial_driver = match build_ups_driver(&config) {
+            Ok(driver) => Some(driver),
+            Err(err) => {
+                let message = format!(
+                    "initial UPS connection failed ({err}); starting in degraded mode and retrying"
+                );
+                logger.log(&Event::new(EventKind::Info, message.clone()))?;
+                shared_state.set_communication_lost(config.ups_driver.as_str(), &message);
+                None
+            }
+        };
+        Box::new(ReconnectableUpsDriver::new(
+            config.clone(),
+            Some(shared_state.clone()),
+            initial_driver,
+            build_ups_driver,
+        ))
+    };
+
     if !options.once {
         if let Some(addrs) =
             crate::api::spawn_api_server(&config, config_path.clone(), shared_state.clone())?
@@ -249,6 +311,80 @@ pub fn run_from_options(options: AgentOptions) -> AppResult<()> {
         Some(shared_state),
         dispatcher,
     )
+}
+
+struct ReconnectableUpsDriver<F>
+where
+    F: FnMut(&AgentConfig) -> AppResult<Box<dyn UpsDriver>>,
+{
+    fallback_config: AgentConfig,
+    shared_state: Option<SharedAgentState>,
+    active_name: String,
+    inner: Option<Box<dyn UpsDriver>>,
+    open_driver: F,
+}
+
+impl<F> ReconnectableUpsDriver<F>
+where
+    F: FnMut(&AgentConfig) -> AppResult<Box<dyn UpsDriver>>,
+{
+    fn new(
+        fallback_config: AgentConfig,
+        shared_state: Option<SharedAgentState>,
+        initial_driver: Option<Box<dyn UpsDriver>>,
+        open_driver: F,
+    ) -> Self {
+        let active_name = initial_driver
+            .as_ref()
+            .map(|driver| driver.name().to_string())
+            .unwrap_or_else(|| fallback_config.ups_driver.as_str().to_string());
+        Self {
+            fallback_config,
+            shared_state,
+            active_name,
+            inner: initial_driver,
+            open_driver,
+        }
+    }
+
+    fn ensure_connected(&mut self) -> AppResult<&mut Box<dyn UpsDriver>> {
+        if self.inner.is_none() {
+            let cfg = self
+                .shared_state
+                .as_ref()
+                .map(SharedAgentState::config)
+                .unwrap_or_else(|| self.fallback_config.clone());
+            let driver = (self.open_driver)(&cfg)?;
+            self.active_name = driver.name().to_string();
+            self.inner = Some(driver);
+        }
+        Ok(self.inner.as_mut().expect("driver just initialized"))
+    }
+}
+
+impl<F> UpsDriver for ReconnectableUpsDriver<F>
+where
+    F: FnMut(&AgentConfig) -> AppResult<Box<dyn UpsDriver>>,
+{
+    fn name(&self) -> &str {
+        &self.active_name
+    }
+
+    fn snapshot(&mut self) -> AppResult<UpsSnapshot> {
+        let result = self.ensure_connected()?.snapshot();
+        if result.is_err() {
+            self.inner = None;
+        }
+        result
+    }
+
+    fn schedule_power_off(&mut self, delay_secs: u64) -> AppResult<()> {
+        let result = self.ensure_connected()?.schedule_power_off(delay_secs);
+        if result.is_err() {
+            self.inner = None;
+        }
+        result
+    }
 }
 
 fn validate_runtime_options(config: &AgentConfig, once: bool) -> AppResult<()> {
@@ -409,7 +545,7 @@ fn expect_usize_value(name: &str, value: Option<String>) -> AppResult<usize> {
 
 pub fn print_agent_usage() {
     println!(
-        "Usage: openapc-agent [--config PATH] [--driver mock|serial|usb] [--serial-port PATH] [--serial-baud N] [--usb-device PATH] [--web-static-dir PATH] [--probe] [--once] [--poll-seconds N] [--shutdown-delay N] [--execute-shutdown]"
+        "Usage: openapc-agent [--config PATH] [--driver mock|serial|usb] [--serial-port PATH] [--serial-baud N] [--usb-device PATH] [--web-static-dir PATH] [--probe] [--once] [--poll-seconds N] [--shutdown-delay N] [--execute-shutdown] [-h|--help] [-V|--version]"
     );
 }
 
@@ -809,34 +945,62 @@ mod tests {
     #[test]
     fn energy_accumulator_estimates_from_load_when_native_energy_is_missing() {
         let mut accumulator = EnergyAccumulator::default();
+        let base = Instant::now();
         let mut first = UpsSnapshot {
             load_percent: Some(50),
             model: Some("Smart-UPS 1000".to_string()),
             ..UpsSnapshot::default()
         };
-        accumulator.apply(&mut first, 100);
+        accumulator.apply(&mut first, base);
         assert_eq!(first.energy_kwh, Some(0.0));
 
+        // 12 intervals of 300s (= 3600s total), staying within MAX_ENERGY_SAMPLE_GAP per step.
+        let mut latest = first;
+        for step in 1..=12 {
+            latest = UpsSnapshot {
+                load_percent: Some(50),
+                model: Some("Smart-UPS 1000".to_string()),
+                ..UpsSnapshot::default()
+            };
+            accumulator.apply(&mut latest, base + Duration::from_secs(step * 300));
+        }
+
+        assert!(matches!(latest.energy_kwh, Some(value) if (value - 0.35).abs() < 0.0001));
+    }
+
+    #[test]
+    fn energy_accumulator_skips_estimated_integration_over_large_sample_gaps() {
+        let mut accumulator = EnergyAccumulator::default();
+        let base = Instant::now();
+        let mut first = UpsSnapshot {
+            load_percent: Some(50),
+            model: Some("Smart-UPS 1000".to_string()),
+            ..UpsSnapshot::default()
+        };
+        accumulator.apply(&mut first, base);
+        assert_eq!(first.energy_kwh, Some(0.0));
+
+        // A gap larger than 300s (e.g., host suspend or communication loss) should not add phantom kWh.
         let mut second = UpsSnapshot {
             load_percent: Some(50),
             model: Some("Smart-UPS 1000".to_string()),
             ..UpsSnapshot::default()
         };
-        accumulator.apply(&mut second, 3700);
-
-        assert!(matches!(second.energy_kwh, Some(value) if (value - 0.35).abs() < 0.0001));
+        accumulator.apply(&mut second, base + Duration::from_secs(3600));
+        assert_eq!(second.energy_kwh, Some(0.0));
     }
 
     #[test]
     fn energy_accumulator_uses_native_energy_deltas_when_available() {
         let mut accumulator = EnergyAccumulator::default();
+        let base = Instant::now();
         let mut first = UpsSnapshot {
             energy_kwh: Some(12.0),
             load_percent: Some(50),
             model: Some("Smart-UPS 1000".to_string()),
             ..UpsSnapshot::default()
         };
-        accumulator.apply(&mut first, 100);
+        accumulator.apply(&mut first, base);
         assert_eq!(first.energy_kwh, Some(0.0));
 
         let mut second = UpsSnapshot {
@@ -845,7 +1009,7 @@ mod tests {
             model: Some("Smart-UPS 1000".to_string()),
             ..UpsSnapshot::default()
         };
-        accumulator.apply(&mut second, 3700);
+        accumulator.apply(&mut second, base + Duration::from_secs(3600));
 
         assert!(matches!(second.energy_kwh, Some(value) if (value - 0.2).abs() < 0.0001));
     }
@@ -1162,6 +1326,269 @@ mod tests {
                 "shutdown".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn shutdown_started_state_resets_to_idle_when_line_power_returns_in_dry_run() {
+        let config = AgentConfig {
+            execute_shutdown: false,
+            shutdown_delay_secs: 0,
+            shutdown_grace_secs: 0,
+            low_battery_percent: 20,
+            ..AgentConfig::default()
+        };
+        let history = EventHistory::default();
+        let logger = EventLogger::new(None).with_history(history.clone());
+        let dispatcher = NotificationDispatcher::disabled();
+        let shared_state = SharedAgentState::new(config.clone());
+        let mut driver = RecordingUpsDriver::default();
+        let context = ShutdownContext {
+            config: &config,
+            logger: &logger,
+            dispatcher: &dispatcher,
+            shared_state: Some(&shared_state),
+        };
+        let low_battery = LowThresholdObservation {
+            crossed_low: true,
+            confirmed_low: true,
+        };
+        let low_snapshot = UpsSnapshot {
+            line_state: LineState::OnBattery,
+            battery_capacity_percent: Some(10),
+            runtime_remaining_secs: Some(600),
+            ..UpsSnapshot::default()
+        };
+        let mut state = ShutdownState::Idle;
+
+        update_shutdown_state(
+            &context,
+            &mut driver,
+            &low_snapshot,
+            LowThresholdObservations {
+                battery: low_battery,
+                runtime: LowThresholdObservation::default(),
+            },
+            &mut state,
+        )
+        .expect("schedule immediate dry-run shutdown");
+        // With shutdown_delay_secs = 0, run second pass so overdue Pending executes to Started.
+        update_shutdown_state(
+            &context,
+            &mut driver,
+            &low_snapshot,
+            LowThresholdObservations {
+                battery: low_battery,
+                runtime: LowThresholdObservation::default(),
+            },
+            &mut state,
+        )
+        .expect("execute dry-run shutdown");
+        assert!(matches!(state, ShutdownState::Started));
+        assert_eq!(
+            shared_state.shutdown_status().kind,
+            ShutdownStatusKind::Started
+        );
+
+        let online_snapshot = UpsSnapshot {
+            line_state: LineState::Online,
+            battery_capacity_percent: Some(80),
+            runtime_remaining_secs: Some(1800),
+            ..UpsSnapshot::default()
+        };
+        update_shutdown_state(
+            &context,
+            &mut driver,
+            &online_snapshot,
+            LowThresholdObservations::default(),
+            &mut state,
+        )
+        .expect("reset when online");
+        assert!(matches!(state, ShutdownState::Idle));
+        assert_eq!(
+            shared_state.shutdown_status().kind,
+            ShutdownStatusKind::Idle
+        );
+
+        // Second outage must be able to trigger again.
+        update_shutdown_state(
+            &context,
+            &mut driver,
+            &low_snapshot,
+            LowThresholdObservations {
+                battery: low_battery,
+                runtime: LowThresholdObservation::default(),
+            },
+            &mut state,
+        )
+        .expect("re-schedule shutdown on subsequent outage");
+        assert!(matches!(
+            state,
+            ShutdownState::Pending(_) | ShutdownState::Started
+        ));
+    }
+
+    #[test]
+    fn pending_shutdown_executes_when_due_during_communication_loss() {
+        let config = AgentConfig {
+            execute_shutdown: false,
+            shutdown_delay_secs: 0,
+            shutdown_grace_secs: 0,
+            ..AgentConfig::default()
+        };
+        let history = EventHistory::default();
+        let logger = EventLogger::new(None).with_history(history.clone());
+        let dispatcher = NotificationDispatcher::disabled();
+        let shared_state = SharedAgentState::new(config.clone());
+        let mut driver = RecordingUpsDriver::default();
+        let context = ShutdownContext {
+            config: &config,
+            logger: &logger,
+            dispatcher: &dispatcher,
+            shared_state: Some(&shared_state),
+        };
+        let low_battery = LowThresholdObservation {
+            crossed_low: true,
+            confirmed_low: true,
+        };
+        let low_snapshot = UpsSnapshot {
+            line_state: LineState::OnBattery,
+            battery_capacity_percent: Some(10),
+            runtime_remaining_secs: Some(600),
+            ..UpsSnapshot::default()
+        };
+        let mut state = ShutdownState::Idle;
+
+        update_shutdown_state(
+            &context,
+            &mut driver,
+            &low_snapshot,
+            LowThresholdObservations {
+                battery: low_battery,
+                runtime: LowThresholdObservation::default(),
+            },
+            &mut state,
+        )
+        .expect("schedule shutdown");
+        assert!(matches!(state, ShutdownState::Pending(_)));
+
+        advance_shutdown_on_comm_loss(&context, &mut driver, &mut state)
+            .expect("comm-loss shutdown advance");
+        assert!(matches!(state, ShutdownState::Started));
+        assert_eq!(
+            shared_state.shutdown_status().kind,
+            ShutdownStatusKind::Started
+        );
+        let events = history.recent(10);
+        assert!(events
+            .iter()
+            .any(|event| event.kind == EventKind::ShutdownStarted));
+    }
+
+    #[test]
+    fn reconnectable_driver_recovers_after_open_failure_and_reopens_on_snapshot_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct FlakyDriver {
+            name: &'static str,
+            fail_snapshot: bool,
+        }
+
+        impl UpsDriver for FlakyDriver {
+            fn name(&self) -> &str {
+                self.name
+            }
+
+            fn snapshot(&mut self) -> AppResult<UpsSnapshot> {
+                if self.fail_snapshot {
+                    Err(crate::app_error("bus disconnect"))
+                } else {
+                    Ok(UpsSnapshot {
+                        line_state: LineState::Online,
+                        battery_capacity_percent: Some(98),
+                        ..UpsSnapshot::default()
+                    })
+                }
+            }
+        }
+
+        let open_calls = Arc::new(AtomicUsize::new(0));
+        let mut driver = ReconnectableUpsDriver::new(AgentConfig::default(), None, None, {
+            let open_calls = open_calls.clone();
+            move |_cfg| {
+                let attempt = open_calls.fetch_add(1, Ordering::SeqCst);
+                match attempt {
+                    0 => Err(crate::app_error("no device yet")),
+                    1 => Ok(Box::new(FlakyDriver {
+                        name: "flaky-1",
+                        fail_snapshot: true,
+                    }) as Box<dyn UpsDriver>),
+                    _ => Ok(Box::new(FlakyDriver {
+                        name: "flaky-2",
+                        fail_snapshot: false,
+                    }) as Box<dyn UpsDriver>),
+                }
+            }
+        });
+
+        assert_eq!(driver.name(), "mock");
+        assert!(driver.snapshot().is_err());
+        assert_eq!(open_calls.load(Ordering::SeqCst), 1);
+
+        // Second poll opens flaky-1, whose snapshot fails and clears `inner`.
+        assert!(driver.snapshot().is_err());
+        assert_eq!(driver.name(), "flaky-1");
+        assert!(driver.inner.is_none());
+        assert_eq!(open_calls.load(Ordering::SeqCst), 2);
+
+        // Third poll re-opens flaky-2 and succeeds.
+        let snapshot = driver.snapshot().expect("driver reconnects cleanly");
+        assert_eq!(driver.name(), "flaky-2");
+        assert_eq!(snapshot.battery_capacity_percent, Some(98));
+        assert_eq!(open_calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn graceful_stop_exits_agent_loop_flushes_history_and_logs_stop_event() {
+        let history_path = temp_history_log_path("graceful-stop-history");
+        let _ = std::fs::remove_file(&history_path);
+
+        let config = AgentConfig {
+            poll_interval_secs: 60,
+            history_log: Some(history_path.clone()),
+            ..AgentConfig::default()
+        };
+        let shared_state = SharedAgentState::new(config.clone());
+        let logger = EventLogger::new(None).with_history(shared_state.event_history());
+        let notifier = Notifier::disabled();
+        let dispatcher = NotificationDispatcher::disabled();
+        let stopper = shared_state.clone();
+        let stopper_handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            stopper.request_stop();
+        });
+
+        run_agent_with_state(
+            config,
+            MockUpsDriver::new(None),
+            logger,
+            notifier,
+            NotifyTarget::Users(Vec::new()),
+            false,
+            Some(shared_state.clone()),
+            dispatcher,
+        )
+        .expect("agent loop stops cleanly");
+        stopper_handle.join().expect("join stopper");
+
+        assert!(shared_state.is_stop_requested());
+        let events = shared_state.event_history().recent(10);
+        assert!(events.iter().any(
+            |event| event.kind == EventKind::Info && event.message == "openapc-agent stopping"
+        ));
+        let persisted = std::fs::read_to_string(&history_path).expect("flushed history file");
+        assert!(!persisted.trim().is_empty());
+        let _ = std::fs::remove_file(history_path);
     }
 
     #[derive(Debug, Default)]

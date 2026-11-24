@@ -3,8 +3,8 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::broadcast;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::{broadcast, watch};
 
 use crate::config::AgentConfig;
 use crate::events::EventHistory;
@@ -14,6 +14,7 @@ use crate::AppResult;
 const HISTORY_MAX_POINTS: usize = 100_000;
 const HISTORY_LOG_REWRITE_INTERVAL_SECS: u64 = 10 * 60;
 const AGENT_UPDATE_CHANNEL_CAPACITY: usize = 64;
+const MAX_ENERGY_SAMPLE_GAP: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone)]
 pub enum AgentUpdate {
@@ -108,8 +109,10 @@ pub struct SharedAgentState {
     energy: Arc<RwLock<EnergyAccumulator>>,
     history_file_lock: Arc<Mutex<()>>,
     history_log_last_rewrite_secs: Arc<RwLock<u64>>,
+    hardware_lock: Arc<Mutex<()>>,
     event_history: EventHistory,
     updates: broadcast::Sender<AgentUpdate>,
+    stop_tx: watch::Sender<bool>,
     calibration_watcher_running: Arc<AtomicBool>,
 }
 
@@ -122,6 +125,7 @@ impl Default for SharedAgentState {
 impl SharedAgentState {
     pub fn new(config: AgentConfig) -> Self {
         let (updates, _) = broadcast::channel(AGENT_UPDATE_CHANNEL_CAPACITY);
+        let (stop_tx, _) = watch::channel(false);
         Self {
             config: Arc::new(RwLock::new(config)),
             latest_snapshot: Arc::new(RwLock::new(None)),
@@ -134,14 +138,34 @@ impl SharedAgentState {
             energy: Arc::new(RwLock::new(EnergyAccumulator::default())),
             history_file_lock: Arc::new(Mutex::new(())),
             history_log_last_rewrite_secs: Arc::new(RwLock::new(0)),
+            hardware_lock: Arc::new(Mutex::new(())),
             event_history: EventHistory::default(),
             updates,
+            stop_tx,
             calibration_watcher_running: Arc::new(AtomicBool::new(false)),
         }
     }
 
     pub fn subscribe_updates(&self) -> broadcast::Receiver<AgentUpdate> {
         self.updates.subscribe()
+    }
+
+    pub fn lock_hardware(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.hardware_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn request_stop(&self) {
+        self.stop_tx.send_replace(true);
+    }
+
+    pub fn is_stop_requested(&self) -> bool {
+        *self.stop_tx.borrow()
+    }
+
+    pub fn subscribe_stop(&self) -> watch::Receiver<bool> {
+        self.stop_tx.subscribe()
     }
 
     pub fn try_claim_calibration_watcher(&self) -> bool {
@@ -188,9 +212,10 @@ impl SharedAgentState {
         successful: bool,
     ) {
         let timestamp = now_secs();
+        let sampled_at = Instant::now();
         let mut snapshot = snapshot.clone();
         if let Ok(mut energy) = self.energy.write() {
-            energy.apply(&mut snapshot, timestamp);
+            energy.apply(&mut snapshot, sampled_at);
         }
 
         let latest = LatestSnapshot {
@@ -251,7 +276,7 @@ impl SharedAgentState {
 
     pub fn reset_energy(&self) -> f64 {
         if let Ok(mut energy) = self.energy.write() {
-            energy.reset(now_secs());
+            energy.reset(Instant::now());
         }
         if let Ok(mut guard) = self.latest_snapshot.write() {
             if let Some(latest) = guard.as_mut() {
@@ -262,9 +287,9 @@ impl SharedAgentState {
                 }
             }
         }
-        let _ = self
-            .updates
-            .send(AgentUpdate::SnapshotUpdated { history_point: None });
+        let _ = self.updates.send(AgentUpdate::SnapshotUpdated {
+            history_point: None,
+        });
         0.0
     }
 
@@ -356,9 +381,9 @@ impl SharedAgentState {
         if let Ok(mut guard) = self.shutdown_status.write() {
             *guard = status;
         }
-        let _ = self
-            .updates
-            .send(AgentUpdate::SnapshotUpdated { history_point: None });
+        let _ = self.updates.send(AgentUpdate::SnapshotUpdated {
+            history_point: None,
+        });
     }
 
     pub fn runtime_calibration_status(&self) -> SharedRuntimeCalibrationStatus {
@@ -373,9 +398,24 @@ impl SharedAgentState {
         if let Ok(mut guard) = self.runtime_calibration_status.write() {
             *guard = status;
         }
-        let _ = self
-            .updates
-            .send(AgentUpdate::SnapshotUpdated { history_point: None });
+        let _ = self.updates.send(AgentUpdate::SnapshotUpdated {
+            history_point: None,
+        });
+    }
+
+    pub fn flush_history(&self) {
+        let Some(path) = self.config().telemetry_history_log() else {
+            return;
+        };
+        let Ok(_guard) = self.lock_history_file() else {
+            return;
+        };
+        if let Err(err) = self.write_history_to_file_locked(&path) {
+            eprintln!(
+                "openapc-agent: failed to flush telemetry history {}: {err}",
+                path.display()
+            );
+        }
     }
 
     pub fn event_history(&self) -> EventHistory {
@@ -472,43 +512,45 @@ pub(super) fn retain_recent_history(
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct EnergyAccumulator {
     total_kwh: f64,
-    last_timestamp_secs: Option<u64>,
+    last_sample_at: Option<Instant>,
     last_native_energy_kwh: Option<f64>,
 }
 
 impl EnergyAccumulator {
-    pub(super) fn apply(&mut self, snapshot: &mut UpsSnapshot, timestamp_secs: u64) {
+    pub(super) fn apply(&mut self, snapshot: &mut UpsSnapshot, now: Instant) {
         let native_energy_kwh = finite_non_negative(snapshot.energy_kwh);
         if snapshot.line_state == LineState::Unknown {
-            self.last_timestamp_secs = None;
+            self.last_sample_at = None;
             self.last_native_energy_kwh = native_energy_kwh;
             snapshot.energy_kwh = None;
             return;
         }
 
-        if let Some(previous_timestamp) = self.last_timestamp_secs {
-            let elapsed_secs = timestamp_secs.saturating_sub(previous_timestamp);
-            if elapsed_secs > 0 {
+        if let Some(previous_at) = self.last_sample_at {
+            let elapsed = now.saturating_duration_since(previous_at);
+            if !elapsed.is_zero() {
                 if let Some(current) = native_energy_kwh {
                     if let Some(previous) = self.last_native_energy_kwh {
                         if current >= previous {
                             self.total_kwh += current - previous;
                         }
                     }
-                } else if let Some(watts) = estimated_output_watts(snapshot) {
-                    self.total_kwh += watts * elapsed_secs as f64 / 3_600_000.0;
+                } else if elapsed <= MAX_ENERGY_SAMPLE_GAP {
+                    if let Some(watts) = estimated_output_watts(snapshot) {
+                        self.total_kwh += watts * elapsed.as_secs_f64() / 3_600_000.0;
+                    }
                 }
             }
         }
 
-        self.last_timestamp_secs = Some(timestamp_secs);
+        self.last_sample_at = Some(now);
         self.last_native_energy_kwh = native_energy_kwh;
         snapshot.energy_kwh = Some(self.total_kwh);
     }
 
-    fn reset(&mut self, timestamp_secs: u64) {
+    fn reset(&mut self, now: Instant) {
         self.total_kwh = 0.0;
-        self.last_timestamp_secs = Some(timestamp_secs);
+        self.last_sample_at = Some(now);
     }
 }
 

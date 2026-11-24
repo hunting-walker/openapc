@@ -212,7 +212,9 @@ const eventReadItems = [{
           <template #header>
             <div class="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <p class="font-semibold text-highlighted">Event log</p>
+                <p class="font-semibold text-highlighted">
+                  Event log
+                </p>
                 <p class="text-sm text-muted">
                   {{ displayedEvents.length }} shown · {{ eventWindowLabel }}
                 </p>
@@ -241,7 +243,9 @@ const eventReadItems = [{
           <div v-if="displayedEvents.length === 0" class="grid min-h-52 place-items-center p-8 text-center">
             <div class="space-y-2">
               <UIcon name="i-lucide-bell" class="mx-auto size-10 text-dimmed" />
-              <div class="font-medium text-highlighted">No events</div>
+              <div class="font-medium text-highlighted">
+                No events
+              </div>
               <div class="text-sm text-muted">
                 Events appear after the agent records power, runtime, shutdown, or communication changes.
               </div>

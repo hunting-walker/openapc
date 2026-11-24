@@ -1,0 +1,70 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build Linux Release & .deb Package
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Build offline frontend
+        run: |
+          pnpm --dir frontend install --frozen-lockfile
+          pnpm --dir frontend run build
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Debian package and release binaries
+        run: |
+          BUILD_FRONTEND=0 ./scripts/build-deb.sh
+
+      - name: Prepare release archive and checksums
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir -p release-assets
+          cp target/deb/openapc_*_*.deb release-assets/
+          STAGE="release-assets/openapc-${TAG}-linux-amd64"
+          mkdir -p "$STAGE/bin"
+          cp target/release/openapc \
+             target/release/openapc-agent \
+             target/release/openapc-notify \
+             target/release/openapc-shutdown \
+             target/release/openapc-upsctl \
+             "$STAGE/bin/"
+          strip --strip-unneeded "$STAGE"/bin/openapc* || true
+          cp LICENSE README.md CHANGELOG.md "$STAGE/"
+          cp -r packaging "$STAGE/"
+          tar -C release-assets -czf "release-assets/openapc-${TAG}-linux-amd64.tar.gz" "openapc-${TAG}-linux-amd64"
+          rm -rf "$STAGE"
+          (cd release-assets && sha256sum * > SHA256SUMS)
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-assets/*
+          generate_release_notes: true

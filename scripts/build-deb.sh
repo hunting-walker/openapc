@@ -3,7 +3,7 @@ set -eu
 umask 022
 
 PACKAGE="${PACKAGE:-openapc}"
-VERSION="${VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)}"
+VERSION="${VERSION:-$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n 1 | tr -d '\r')}"
 ARCH="${ARCH:-$(dpkg --print-architecture)}"
 OUT_DIR="${OUT_DIR:-target/deb}"
 BUILD_DIR="${BUILD_DIR:-target/release}"
@@ -12,6 +12,13 @@ EMBED_UI="${EMBED_UI:-1}"
 BUILD_FRONTEND="${BUILD_FRONTEND:-1}"
 STRIP_BINARIES="${STRIP_BINARIES:-1}"
 DEPENDS="${DEPENDS:-libc6 (>= 2.34), libgcc-s1 (>= 4.2), init-system-helpers (>= 1.54)}"
+MAINTAINER="${MAINTAINER:-OpenAPC Maintainers <openapc@example.invalid>}"
+
+if [ -n "${SOURCE_DATE_EPOCH:-}" ]; then
+    CHANGELOG_DATE="$(date -u -d "@$SOURCE_DATE_EPOCH" -R)"
+else
+    CHANGELOG_DATE="$(date -u -R)"
+fi
 
 if [ -z "$VERSION" ]; then
     echo "could not read package version from Cargo.toml" >&2
@@ -79,8 +86,14 @@ Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: openapc
 
 Files: *
-Copyright: 2026 OpenAPC contributors
+Copyright: 2026 OpenAPC Contributors
 License: MIT
+
+Files: frontend/*
+Copyright: 2025 Nuxt UI Templates
+           2026 OpenAPC Contributors
+License: MIT
+Comment: The web dashboard is derived from the Nuxt UI dashboard template.
 
 License: MIT
  Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -107,7 +120,7 @@ openapc ($VERSION) unstable; urgency=medium
 
   * Release artifact package.
 
- -- OpenAPC Maintainers <openapc@example.invalid>  Sun, 21 Jun 2026 14:57:34 +0800
+ -- $MAINTAINER  $CHANGELOG_DATE
 EOF
 gzip -9n <"$WORK_DIR/changelog" >"$PKG_ROOT/usr/share/doc/openapc/changelog.gz"
 
@@ -315,7 +328,7 @@ cat >"$CONTROL_DIR/control" <<EOF
 Package: $PACKAGE
 Version: $VERSION
 Architecture: $ARCH
-Maintainer: OpenAPC Maintainers <openapc@example.invalid>
+Maintainer: $MAINTAINER
 Installed-Size: $INSTALLED_SIZE
 Depends: $DEPENDS
 Section: admin
@@ -395,9 +408,12 @@ case "$1" in
         if command -v deb-systemd-helper >/dev/null 2>&1; then
             deb-systemd-helper purge openapc-agent.service >/dev/null || true
         fi
-        rm -f /etc/openapc/api.token /etc/openapc/notifications.toml /etc/openapc/notifications.toml.bak
-        rmdir /etc/openapc 2>/dev/null || true
-        rmdir /var/log/openapc 2>/dev/null || true
+        rm -f /etc/openapc/api.token /etc/openapc/notifications.toml
+        rm -f /etc/openapc/*.bak
+        rm -rf /etc/openapc/keys
+        rm -f /var/log/openapc/*
+        rmdir --ignore-fail-on-non-empty /etc/openapc 2>/dev/null || true
+        rmdir --ignore-fail-on-non-empty /var/log/openapc 2>/dev/null || true
         ;;
 esac
 

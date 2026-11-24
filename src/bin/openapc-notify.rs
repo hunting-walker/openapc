@@ -23,6 +23,10 @@ fn run() -> openapc::AppResult<()> {
                 print_usage();
                 return Ok(());
             }
+            "-V" | "--version" => {
+                println!("openapc-notify {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
             value => message_parts.push(value.to_string()),
         }
     }

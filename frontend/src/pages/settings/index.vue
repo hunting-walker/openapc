@@ -9,6 +9,7 @@ const {
   error,
   actionResult,
   settingsError,
+  powerChuteUnavailableReason,
   generalConfigSettings,
   generalConfigDrafts,
   generalSettings,
@@ -52,7 +53,7 @@ function browseDomain(domain: string) {
         variant="soft"
         :loading="settingsRefreshing"
         class="w-fit lg:ms-auto"
-        @click="refreshAllSettings({ manual: true })"
+        @click="refreshAllSettings({ manual: true, force: true })"
       />
     </UPageCard>
 
@@ -147,6 +148,15 @@ function browseDomain(domain: string) {
       description="General UPS configuration values allowed through the generic PowerChute write API."
       variant="naked"
       class="mb-4 mt-8"
+    />
+
+    <UAlert
+      v-if="powerChuteUnavailableReason"
+      color="neutral"
+      variant="soft"
+      icon="i-lucide-info"
+      :title="powerChuteUnavailableReason"
+      class="mb-4"
     />
 
     <UPageCard variant="subtle" :ui="{ container: 'divide-y divide-default' }">

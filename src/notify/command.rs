@@ -1,5 +1,7 @@
 use std::io::Read;
-use std::process::{Command, Stdio};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+use std::process::{Child, ChildStderr, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -10,6 +12,14 @@ use super::NotificationPayload;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 const MAX_STDERR_BYTES: usize = 512;
+
+#[cfg(unix)]
+const SIGKILL: std::os::raw::c_int = 9;
+
+#[cfg(unix)]
+extern "C" {
+    fn kill(pid: std::os::raw::c_int, sig: std::os::raw::c_int) -> std::os::raw::c_int;
+}
 
 pub(super) fn send_command(
     config: &CommandNotifyConfig,
@@ -55,6 +65,9 @@ pub(super) fn send_command(
         }
     }
 
+    #[cfg(unix)]
+    command.process_group(0);
+
     let mut child = command.spawn().map_err(|err| {
         app_error(format!(
             "failed to spawn command hook {}: {err}",
@@ -62,14 +75,16 @@ pub(super) fn send_command(
         ))
     })?;
 
+    let stderr_handle = spawn_stderr_drainer(child.stderr.take());
+
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
+                let stderr = stderr_handle.join().unwrap_or_default();
                 if status.success() {
                     return Ok(());
                 }
-                let stderr = read_stderr_snippet(&mut child);
                 if stderr.is_empty() {
                     return Err(app_error(format!(
                         "command hook {} exited with {status}",
@@ -83,8 +98,8 @@ pub(super) fn send_command(
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_child(&mut child);
+                    drop(stderr_handle);
                     return Err(app_error(format!(
                         "command hook {} timed out after {}s",
                         config.program,
@@ -94,8 +109,8 @@ pub(super) fn send_command(
                 thread::sleep(POLL_INTERVAL);
             }
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_child(&mut child);
+                drop(stderr_handle);
                 return Err(app_error(format!(
                     "failed while waiting for command hook {}: {err}",
                     config.program
@@ -105,28 +120,47 @@ pub(super) fn send_command(
     }
 }
 
-fn read_stderr_snippet(child: &mut std::process::Child) -> String {
-    let Some(mut stderr) = child.stderr.take() else {
-        return String::new();
-    };
-    let mut buf = Vec::new();
-    let _ = stderr
-        .by_ref()
-        .take(MAX_STDERR_BYTES as u64)
-        .read_to_end(&mut buf);
-    String::from_utf8_lossy(&buf)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+fn spawn_stderr_drainer(stderr: Option<ChildStderr>) -> thread::JoinHandle<String> {
+    thread::spawn(move || {
+        let Some(mut stderr) = stderr else {
+            return String::new();
+        };
+        let mut snippet = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match stderr.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    let remaining = MAX_STDERR_BYTES.saturating_sub(snippet.len());
+                    if remaining > 0 {
+                        let copy_len = read.min(remaining);
+                        snippet.extend_from_slice(&chunk[..copy_len]);
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&snippet)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    })
 }
 
-#[cfg(test)]
+fn terminate_child(child: &mut Child) {
+    #[cfg(unix)]
+    unsafe {
+        let _ = kill(-(child.id() as std::os::raw::c_int), SIGKILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::events::{Event, EventKind};
     use crate::ups::{LineState, UpsSnapshot};
 
-    #[cfg(unix)]
     #[test]
     fn command_hook_receives_environment_variables_and_enforces_timeout() {
         let out_file =
@@ -176,5 +210,26 @@ mod tests {
         let err = send_command(&slow_cfg, &payload, Duration::from_millis(150))
             .expect_err("slow command should time out");
         assert!(err.to_string().contains("timed out"));
+    }
+
+    #[test]
+    fn command_hook_drains_large_stderr_without_deadlocking() {
+        let event = Event::with_timestamp(1_760_000_000, EventKind::LowBattery, "battery low");
+        let payload = NotificationPayload::from_event(&event, "nas-01", None);
+        let cfg = CommandNotifyConfig {
+            name: "noisy-hook".to_string(),
+            enabled: true,
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "dd if=/dev/zero bs=4096 count=64 2>/dev/null | tr '\\000' 'e' >&2; exit 0"
+                    .to_string(),
+            ],
+            events: vec![EventKind::LowBattery],
+            timeout_secs: Some(5),
+            cooldown_secs: Some(0),
+        };
+        send_command(&cfg, &payload, Duration::from_secs(5))
+            .expect("256KB stderr should drain cleanly without blocking child");
     }
 }

@@ -52,6 +52,42 @@ describe('useOpenApcSettings', () => {
 
     expect(store.generalConfigSettings.value[0]?.value).toBe('25')
     expect(store.generalConfigDrafts.value[initial.name]).toBe('20')
+
+    // Force reload overwrites even dirty drafts
+    store.replaceGeneralConfigSettings([generalSetting('30')], { force: true })
+    expect(store.generalConfigDrafts.value[initial.name]).toBe('30')
+  })
+
+  it('auto-updates clean drafts when server values change', () => {
+    const { store } = createStore()
+    const initial = generalSetting('15')
+    store.replaceGeneralConfigSettings([initial])
+    expect(store.generalConfigDrafts.value[initial.name]).toBe('15')
+
+    store.replaceGeneralConfigSettings([generalSetting('18')])
+    expect(store.generalConfigDrafts.value[initial.name]).toBe('18')
+  })
+
+  it('includes APC_TEST_SCHEDULE in highlightedSettings and handles non-USB 404 calmly', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({
+        error: 'PowerChute USB HID features require ups_driver = "usb" (current driver: "mock")'
+      }), {
+        status: 404,
+        headers: { 'Content-Type': 'application/json' }
+      })
+    ))
+
+    const { store } = createStore()
+    store.settings.value = [
+      setting({ name: 'APC_TEST_SCHEDULE', domain: 'diagnostic', access: 'read-write', available: true })
+    ]
+    expect(store.highlightedSettings.value.map(item => item.name)).toContain('APC_TEST_SCHEDULE')
+
+    await store.refreshSettings({ force: true })
+    expect(store.settings.value).toEqual([])
+    expect(store.settingsError.value).toBe('')
+    expect(store.powerChuteUnavailableReason.value).toContain('ups_driver = "usb"')
   })
 
   it('tracks per-setting pending action keys independently during writes', async () => {

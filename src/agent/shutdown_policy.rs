@@ -50,6 +50,14 @@ pub(super) fn update_shutdown_state<D: UpsDriver>(
             *state = ShutdownState::Idle;
             publish_shutdown_state(context.shared_state, *state);
         }
+        ShutdownState::Started if snapshot.line_state == LineState::Online => {
+            context.logger.log(&Event::new(
+                EventKind::Info,
+                "UPS input power returned online after shutdown sequence; resetting shutdown state",
+            ))?;
+            *state = ShutdownState::Idle;
+            publish_shutdown_state(context.shared_state, *state);
+        }
         _ => {}
     }
 
@@ -62,7 +70,7 @@ pub(super) fn update_shutdown_state<D: UpsDriver>(
         }
         ShutdownState::Pending(plan) if Instant::now() >= plan.due_at => {
             if should_shutdown(snapshot, thresholds.battery, thresholds.runtime) {
-                match start_shutdown(context, driver, snapshot) {
+                match start_shutdown(context, driver, Some(snapshot)) {
                     Ok(()) => {
                         *state = ShutdownState::Started;
                         publish_shutdown_state(context.shared_state, *state);
@@ -89,6 +97,42 @@ pub(super) fn update_shutdown_state<D: UpsDriver>(
             }
         }
         _ => {}
+    }
+
+    Ok(())
+}
+
+pub(super) fn advance_shutdown_on_comm_loss<D: UpsDriver>(
+    context: &ShutdownContext<'_>,
+    driver: &mut D,
+    state: &mut ShutdownState,
+) -> AppResult<()> {
+    let ShutdownState::Pending(plan) = *state else {
+        return Ok(());
+    };
+    if Instant::now() < plan.due_at {
+        return Ok(());
+    }
+
+    context.logger.log(&Event::new(
+        EventKind::Info,
+        "UPS communication lost while shutdown is pending and due; executing scheduled shutdown",
+    ))?;
+    match start_shutdown(context, driver, None) {
+        Ok(()) => {
+            *state = ShutdownState::Started;
+            publish_shutdown_state(context.shared_state, *state);
+        }
+        Err(err) => {
+            context.logger.log(&Event::new(
+                EventKind::Info,
+                format!(
+                    "shutdown execution failed during communication loss; resetting state: {err}"
+                ),
+            ))?;
+            *state = ShutdownState::Idle;
+            publish_shutdown_state(context.shared_state, *state);
+        }
     }
 
     Ok(())
@@ -213,23 +257,49 @@ fn schedule_shutdown(
 fn start_shutdown<D: UpsDriver>(
     context: &ShutdownContext<'_>,
     driver: &mut D,
-    snapshot: &UpsSnapshot,
+    snapshot: Option<&UpsSnapshot>,
 ) -> AppResult<()> {
-    start_shutdown_with_executor(
+    start_shutdown_with_shared_state(
         context.config,
         context.logger,
         context.dispatcher,
-        Some(snapshot),
+        context.shared_state,
+        snapshot,
         driver,
         shutdown::schedule_host_shutdown,
         shutdown::execute_now,
     )
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn start_shutdown_with_executor<D: UpsDriver>(
     config: &AgentConfig,
     logger: &EventLogger,
     dispatcher: &NotificationDispatcher,
+    snapshot: Option<&UpsSnapshot>,
+    driver: &mut D,
+    queue_shutdown: impl FnOnce(&ShutdownRequest) -> AppResult<PlannedCommand>,
+    execute_shutdown: impl FnOnce(&ShutdownRequest) -> AppResult<PlannedCommand>,
+) -> AppResult<()> {
+    start_shutdown_with_shared_state(
+        config,
+        logger,
+        dispatcher,
+        None,
+        snapshot,
+        driver,
+        queue_shutdown,
+        execute_shutdown,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_shutdown_with_shared_state<D: UpsDriver>(
+    config: &AgentConfig,
+    logger: &EventLogger,
+    dispatcher: &NotificationDispatcher,
+    shared_state: Option<&SharedAgentState>,
     snapshot: Option<&UpsSnapshot>,
     driver: &mut D,
     queue_shutdown: impl FnOnce(&ShutdownRequest) -> AppResult<PlannedCommand>,
@@ -256,7 +326,7 @@ pub(super) fn start_shutdown_with_executor<D: UpsDriver>(
         format!("host shutdown queued: {}", planned.render()),
     ))?;
 
-    schedule_ups_power_off(config, logger, driver)?;
+    schedule_ups_power_off(config, logger, shared_state, driver)?;
 
     let planned = execute_shutdown(&request)?;
     logger.log(&Event::new(
@@ -278,6 +348,7 @@ pub(super) fn start_shutdown_with_executor<D: UpsDriver>(
 fn schedule_ups_power_off<D: UpsDriver>(
     config: &AgentConfig,
     logger: &EventLogger,
+    shared_state: Option<&SharedAgentState>,
     driver: &mut D,
 ) -> AppResult<()> {
     if !config.ups_turn_off_on_shutdown {
@@ -292,7 +363,11 @@ fn schedule_ups_power_off<D: UpsDriver>(
         return Ok(());
     }
 
-    match driver.schedule_power_off(config.ups_turn_off_delay_secs) {
+    let power_off_result = {
+        let _hw_guard = shared_state.map(SharedAgentState::lock_hardware);
+        driver.schedule_power_off(config.ups_turn_off_delay_secs)
+    };
+    match power_off_result {
         Ok(()) => logger.log(&Event::new(
             EventKind::Info,
             format!(

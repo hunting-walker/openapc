@@ -114,8 +114,22 @@ impl<T: Read + Write> UpsDriver for UpsLinkDriver<T> {
             self.probe_smart_mode()?;
         }
 
-        let raw_status = self.query_optional(STATUS_COMMAND);
-        let status_value = raw_status.as_deref().and_then(parse_hex_value);
+        let raw_status = match self.write_and_read(STATUS_COMMAND) {
+            Ok(response) => match non_empty_string(response) {
+                Some(status) => status,
+                None => {
+                    self.smart_mode_checked = false;
+                    return Err(app_error(
+                        "UPSLink status command returned an empty or unsupported response",
+                    ));
+                }
+            },
+            Err(err) => {
+                self.smart_mode_checked = false;
+                return Err(err);
+            }
+        };
+        let status_value = parse_hex_value(&raw_status);
 
         Ok(UpsSnapshot {
             line_state: status_value
@@ -144,7 +158,7 @@ impl<T: Read + Write> UpsDriver for UpsLinkDriver<T> {
                 "upslink status={}",
                 status_value
                     .map(|value| format!("0x{value:X}"))
-                    .unwrap_or_else(|| raw_status.unwrap_or_else(|| "unknown".to_string()))
+                    .unwrap_or(raw_status)
             )),
         })
     }
@@ -320,5 +334,29 @@ mod tests {
         assert_eq!(snapshot.model.as_deref(), Some("Smart-UPS 1500"));
         assert_eq!(snapshot.serial.as_deref(), Some("SER12345"));
         assert_eq!(snapshot.raw_status.as_deref(), Some("upslink status=0x8"));
+    }
+
+    #[test]
+    fn status_command_timeout_returns_error_and_resets_smart_mode() {
+        let stream = ScriptedUpsLinkStream::new(vec![("Y", "SM\r\n")]);
+        let mut driver = UpsLinkDriver::new("upslink-test", stream).with_timing(0, 10);
+
+        let err = driver
+            .snapshot()
+            .expect_err("missing status response should fail snapshot");
+        assert!(err.to_string().contains("timed out"));
+        assert!(!driver.smart_mode_checked);
+    }
+
+    #[test]
+    fn empty_status_response_returns_error_and_resets_smart_mode() {
+        let stream = ScriptedUpsLinkStream::new(vec![("Y", "SM\r\n"), ("Q", "NA\r\n")]);
+        let mut driver = UpsLinkDriver::new("upslink-test", stream).with_timing(0, 50);
+
+        let err = driver
+            .snapshot()
+            .expect_err("NA/empty status response should fail snapshot");
+        assert!(err.to_string().contains("empty"));
+        assert!(!driver.smart_mode_checked);
     }
 }
