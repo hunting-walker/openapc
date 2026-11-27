@@ -52,23 +52,72 @@ fn main() {
 
     writeln!(
         output,
-        "pub static EMBEDDED_UI_ASSETS: &[(&str, &[u8])] = &["
+        "pub struct EmbeddedUiAsset {{\n    pub path: &'static str,\n    pub bytes: &'static [u8],\n    pub raw_len: usize,\n    pub gzipped: bool,\n    pub hash: &'static str,\n}}\n"
+    )
+    .expect("write embedded asset struct");
+    writeln!(
+        output,
+        "pub static EMBEDDED_UI_ASSETS: &[EmbeddedUiAsset] = &["
     )
     .expect("write embedded asset table header");
-    for (relative_path, absolute_path) in assets {
-        let absolute_str = absolute_path.to_str().unwrap_or_else(|| {
+    for (relative_path, raw_path) in assets {
+        let raw_bytes = fs::read(&raw_path).unwrap_or_else(|err| {
+            panic!(
+                "failed to read embedded-ui asset {}: {err}",
+                raw_path.display()
+            )
+        });
+        let raw_len = raw_bytes.len();
+        let hash = fnv1a_128_hex(&raw_bytes);
+        let (include_path, gzipped) =
+            find_smaller_gzip_sidecar(&canonical_dist, &raw_path, raw_len)
+                .unwrap_or((raw_path, false));
+
+        let include_str = include_path.to_str().unwrap_or_else(|| {
             panic!(
                 "embedded-ui asset path is not valid UTF-8: {}",
-                absolute_path.display()
+                include_path.display()
             )
         });
         writeln!(
             output,
-            "    ({relative_path:?}, include_bytes!({absolute_str:?})),"
+            "    EmbeddedUiAsset {{ path: {relative_path:?}, bytes: include_bytes!({include_str:?}), raw_len: {raw_len}, gzipped: {gzipped}, hash: {hash:?} }},"
         )
         .expect("write embedded asset entry");
     }
     writeln!(output, "];").expect("write embedded asset table footer");
+}
+
+fn find_smaller_gzip_sidecar(
+    root: &Path,
+    raw_path: &Path,
+    raw_len: usize,
+) -> Option<(PathBuf, bool)> {
+    let mut gz_os = raw_path.as_os_str().to_os_string();
+    gz_os.push(".gz");
+    let gz_candidate = PathBuf::from(gz_os);
+    let canonical_gz = fs::canonicalize(&gz_candidate).ok()?;
+    if !canonical_gz.starts_with(root) || !canonical_gz.is_file() {
+        return None;
+    }
+    let gz_len = fs::metadata(&canonical_gz).ok()?.len();
+    if gz_len < raw_len as u64 {
+        println!("cargo:rerun-if-changed={}", canonical_gz.display());
+        Some((canonical_gz, true))
+    } else {
+        None
+    }
+}
+
+fn fnv1a_128_hex(bytes: &[u8]) -> String {
+    const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let mut hash = OFFSET;
+    for &byte in bytes {
+        hash ^= u128::from(byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    format!("{hash:032x}")
 }
 
 fn collect_assets(root: &Path, current: &Path, out: &mut Vec<(String, PathBuf)>) {
@@ -97,6 +146,12 @@ fn collect_assets(root: &Path, current: &Path, out: &mut Vec<(String, PathBuf)>)
         if canonical.is_dir() {
             collect_assets(root, &canonical, out);
         } else if canonical.is_file() {
+            if matches!(
+                canonical.extension().and_then(|ext| ext.to_str()),
+                Some("gz" | "br")
+            ) {
+                continue;
+            }
             println!("cargo:rerun-if-changed={}", canonical.display());
             let relative = canonical
                 .strip_prefix(root)

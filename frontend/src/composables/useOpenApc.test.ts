@@ -2,7 +2,7 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { defineComponent, h, nextTick } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { useOpenApc } from './useOpenApc'
+import { mergeHistoryPoints, useOpenApc } from './useOpenApc'
 import { parseOptionalInt } from '../utils/openapc'
 
 type OpenApcStore = ReturnType<typeof useOpenApc>
@@ -525,6 +525,162 @@ describe('useOpenApc', () => {
     await flushPromises()
 
     expect(store.isActionPending('control:self-test')).toBe(false)
+  })
+
+  it('keeps other core endpoints when snapshot returns 503 and lazy-loads secondary endpoints', async () => {
+    const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const path = new URL(String(input), 'http://openapc.test').pathname
+      if (path === '/api/v1/ups/snapshot') {
+        return jsonResponse({ error: 'UPS snapshot is not available yet' }, 503)
+      }
+      return successfulApiResponse(input)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const store = mountStore()
+    store.tokenDraft.value = 'secret'
+    await store.connect()
+    await flushPromises()
+
+    expect(store.connected.value).toBe(true)
+    expect(store.health.value?.status).toBe('healthy')
+    expect(store.config.value?.ups.driver).toBe('mock')
+    expect(store.events.value).toHaveLength(1)
+    expect(store.error.value).toBe('UPS snapshot is not available yet')
+
+    expect(countRequests(fetchMock, '/api/v1/notify/config')).toBe(0)
+    expect(countRequests(fetchMock, '/api/v1/ups/shutdown-target')).toBe(0)
+    expect(countRequests(fetchMock, '/api/v1/config/general-settings')).toBe(0)
+    expect(countRequests(fetchMock, '/api/v1/powerchute/settings')).toBe(0)
+
+    await Promise.all([
+      store.ensureGeneralConfigSettings(),
+      store.ensureGeneralConfigSettings(),
+      store.ensureSettings(),
+      store.ensureSettings()
+    ])
+    expect(countRequests(fetchMock, '/api/v1/config/general-settings')).toBe(1)
+    expect(countRequests(fetchMock, '/api/v1/powerchute/settings')).toBe(1)
+  })
+
+  it('keeps SSE alive on keep-alive comments and reconnects after 55s of inactivity', async () => {
+    const encoder = new TextEncoder()
+    const streamControllers: Array<ReadableStreamDefaultController<Uint8Array>> = []
+    let streamCalls = 0
+    const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const url = new URL(String(input), 'http://openapc.test')
+      if (url.pathname === '/api/v1/stream') {
+        streamCalls += 1
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            streamControllers.push(controller)
+          }
+        })
+        return Promise.resolve(new Response(body, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' }
+        }))
+      }
+      return successfulApiResponse(input)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const store = mountStore()
+    store.tokenDraft.value = 'secret'
+    await store.connect()
+    await flushPromises()
+
+    expect(store.liveTransport.value).toBe('sse')
+    expect(streamCalls).toBe(1)
+
+    await vi.advanceTimersByTimeAsync(40_000)
+    streamControllers[0]?.enqueue(encoder.encode(': keep-alive\n\n'))
+    await flushPromises()
+
+    await vi.advanceTimersByTimeAsync(40_000)
+    expect(store.liveTransport.value).toBe('sse')
+    expect(streamCalls).toBe(1)
+
+    await vi.advanceTimersByTimeAsync(15_500)
+    await flushPromises()
+
+    expect(store.liveTransport.value).toBe('polling')
+    expect(streamCalls).toBe(1)
+    await vi.advanceTimersByTimeAsync(1500)
+    await flushPromises()
+    expect(streamCalls).toBe(2)
+    expect(store.liveTransport.value).toBe('sse')
+  })
+
+  it('disconnects immediately when a domain write request receives 401', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input), 'http://openapc.test').pathname
+      if (init?.method === 'POST' && path === '/api/v1/ups/self-tests') {
+        return Promise.resolve(jsonResponse({ error: 'token revoked' }, 401))
+      }
+      return successfulApiResponse(input)
+    }))
+
+    const store = mountStore()
+    store.tokenDraft.value = 'secret'
+    await store.connect()
+    await flushPromises()
+    if (!store.authSession.value) {
+      throw new Error('auth session missing')
+    }
+    store.authSession.value.can_write = true
+
+    await store.runTestCommand('self-test')
+    expect(store.connected.value).toBe(false)
+    expect(store.error.value).toBe('token revoked')
+  })
+
+  it('advances event time window cutoff reactively and merges history fast paths', async () => {
+    const startMs = Date.UTC(2026, 5, 1, 12, 0, 0)
+    vi.setSystemTime(startMs)
+    const eventTs = Math.floor(startMs / 1000) - 600
+    vi.stubGlobal('fetch', vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const path = new URL(String(input), 'http://openapc.test').pathname
+      if (path === '/api/v1/events') {
+        return Promise.resolve(jsonResponse({
+          events: [{
+            id: 'recent-1',
+            read: false,
+            timestamp_secs: eventTs,
+            kind: 'info',
+            severity: 'neutral',
+            message: 'recent event'
+          }]
+        }))
+      }
+      return successfulApiResponse(input)
+    }))
+
+    const store = mountStore()
+    store.tokenDraft.value = 'secret'
+    await store.connect()
+    await flushPromises()
+
+    store.eventWindow.value = '1h'
+    expect(store.displayedEvents.value).toHaveLength(1)
+
+    await vi.advanceTimersByTimeAsync(2 * 3600 * 1000)
+    await flushPromises()
+    expect(store.displayedEvents.value).toHaveLength(0)
+
+    const p1 = { timestamp_secs: 100, battery_capacity_percent: 90, runtime_remaining_secs: 3000, load_percent: 10, line_state: 'online' as const }
+    const p2 = { timestamp_secs: 200, battery_capacity_percent: 89, runtime_remaining_secs: 2900, load_percent: 12, line_state: 'online' as const }
+    const p3 = { timestamp_secs: 4000, battery_capacity_percent: 88, runtime_remaining_secs: 2800, load_percent: 14, line_state: 'online' as const }
+    const p2Updated = { ...p2, load_percent: 15 }
+
+    expect(mergeHistoryPoints([p1, p2], [p2], 1).changed).toBe(false)
+    const updatedTail = mergeHistoryPoints([p1, p2], [p2Updated], 1)
+    expect(updatedTail.changed).toBe(true)
+    expect(updatedTail.points[1]?.load_percent).toBe(15)
+
+    const appended = mergeHistoryPoints([p1, p2], [p3], 1)
+    expect(appended.changed).toBe(true)
+    expect(appended.points.map(point => point.timestamp_secs)).toEqual([4000])
   })
 })
 

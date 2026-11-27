@@ -1,9 +1,11 @@
 <script setup lang="ts">
+import { onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useOpenApc } from '../../composables/useOpenApc'
 
 const router = useRouter()
 const {
+  connected,
   settingsRefreshing,
   isActionPending,
   error,
@@ -16,6 +18,7 @@ const {
   settingOptions,
   settingInputAttrs,
   settingRangeLabel,
+  ensureSettings,
   refreshAllSettings,
   writeSetting,
   settingLabel,
@@ -25,6 +28,18 @@ const {
   settingRiskColor,
   settingAvailabilityColor
 } = useOpenApc()
+
+onMounted(() => {
+  if (connected.value) {
+    void ensureSettings()
+  }
+})
+
+watch(connected, (isConnected) => {
+  if (isConnected) {
+    void ensureSettings()
+  }
+})
 </script>
 
 <template>

@@ -15,6 +15,7 @@ const API_BASE_STORAGE_KEY = 'openapc.apiBase'
 const REMEMBER_KEY_STORAGE_KEY = 'openapc.rememberKey'
 const SSE_MAX_BACKOFF_MS = 30_000
 const SSE_BASE_BACKOFF_MS = 1000
+const SSE_INACTIVITY_TIMEOUT_MS = 55_000
 
 interface OpenApcConnectionContext {
   connecting: Ref<boolean>
@@ -27,6 +28,7 @@ interface OpenApcConnectionContext {
   onStreamEvent: (payload: StreamEventsPayload) => void
   onStreamConfig: (payload: StreamConfigPayload) => void
   onStreamResync: () => void
+  onBrowserResume?: () => void
   clearData: () => void
   setError: (message: string) => void
 }
@@ -40,13 +42,12 @@ export function useOpenApcConnection(context: OpenApcConnectionContext) {
   const apiBaseDraft = ref(apiBase.value)
   const autoRefresh = ref(sessionStorage.getItem('openapc.autoRefresh') !== 'false')
   const connected = computed(() => token.value.trim().length > 0)
-  const client = computed(() => new OpenApcApi(token.value, apiBase.value))
-  const refreshIntervalMs = computed(() => Math.max(5000, context.pollIntervalSecs.value * 1000))
   const liveTransport = ref<LiveTransport>('idle')
 
   let refreshTimer: number | null = null
   let sseAbortController: AbortController | null = null
   let sseReconnectTimer: number | null = null
+  let sseWatchdogTimer: number | null = null
   let sseRetryAttempt = 0
   let sseUnsupported = false
   let hasEverConnectedSse = false
@@ -54,6 +55,33 @@ export function useOpenApcConnection(context: OpenApcConnectionContext) {
   let lastBrowserResumeRefreshAt = 0
   let initialLoading = false
   let unmounted = false
+
+  function disconnect() {
+    token.value = ''
+    tokenDraft.value = ''
+    rememberKey.value = false
+    clearStoredConnection()
+    context.clearData()
+    sseUnsupported = false
+    hasEverConnectedSse = false
+    sseRetryAttempt = 0
+    stopLiveUpdates()
+    liveTransport.value = 'idle'
+  }
+
+  const client = computed(() => {
+    const currentToken = token.value
+    const currentBase = apiBase.value
+    return new OpenApcApi(currentToken, currentBase, {
+      onUnauthorized: (message) => {
+        if (token.value === currentToken && apiBase.value === currentBase && connected.value) {
+          context.setError(message)
+          disconnect()
+        }
+      }
+    })
+  })
+  const refreshIntervalMs = computed(() => Math.max(5000, context.pollIntervalSecs.value * 1000))
 
   onMounted(() => {
     if (connected.value) {
@@ -120,19 +148,6 @@ export function useOpenApcConnection(context: OpenApcConnectionContext) {
         startLiveUpdates()
       }
     }
-  }
-
-  function disconnect() {
-    token.value = ''
-    tokenDraft.value = ''
-    rememberKey.value = false
-    clearStoredConnection()
-    context.clearData()
-    sseUnsupported = false
-    hasEverConnectedSse = false
-    sseRetryAttempt = 0
-    stopLiveUpdates()
-    liveTransport.value = 'idle'
   }
 
   function persistConnection(nextToken: string, nextBase: string) {
@@ -206,7 +221,15 @@ export function useOpenApcConnection(context: OpenApcConnectionContext) {
     refreshTimer = null
   }
 
+  function clearSseWatchdog() {
+    if (sseWatchdogTimer != null) {
+      window.clearTimeout(sseWatchdogTimer)
+      sseWatchdogTimer = null
+    }
+  }
+
   function stopSse() {
+    clearSseWatchdog()
     if (sseReconnectTimer != null) {
       window.clearTimeout(sseReconnectTimer)
       sseReconnectTimer = null
@@ -226,6 +249,21 @@ export function useOpenApcConnection(context: OpenApcConnectionContext) {
     const controller = new AbortController()
     sseAbortController = controller
     const streamClient = client.value
+    let watchdogTimedOut = false
+
+    const resetWatchdog = () => {
+      if (sseAbortController !== controller || controller.signal.aborted) {
+        return
+      }
+      clearSseWatchdog()
+      sseWatchdogTimer = window.setTimeout(() => {
+        sseWatchdogTimer = null
+        if (sseAbortController === controller && !controller.signal.aborted) {
+          watchdogTimedOut = true
+          controller.abort()
+        }
+      }, SSE_INACTIVITY_TIMEOUT_MS)
+    }
 
     try {
       await streamClient.stream('/api/v1/stream', {
@@ -238,14 +276,20 @@ export function useOpenApcConnection(context: OpenApcConnectionContext) {
           hasEverConnectedSse = true
           sseRetryAttempt = 0
           lastStreamActivityAt = Date.now()
+          resetWatchdog()
           liveTransport.value = 'sse'
           stopPolling()
           if (wasReconnect) {
             void context.refreshLiveData({ includeEvents: true })
           }
         },
+        onActivity: () => {
+          lastStreamActivityAt = Date.now()
+          resetWatchdog()
+        },
         onEvent: (event, data) => {
           lastStreamActivityAt = Date.now()
+          resetWatchdog()
           dispatchStreamEvent(event, data)
         }
       })
@@ -254,6 +298,10 @@ export function useOpenApcConnection(context: OpenApcConnectionContext) {
         scheduleSseReconnect()
       }
     } catch (err) {
+      if (watchdogTimedOut && !unmounted && connected.value && autoRefresh.value) {
+        scheduleSseReconnect()
+        return
+      }
       if (controller.signal.aborted || !connected.value || !autoRefresh.value) {
         return
       }
@@ -269,6 +317,10 @@ export function useOpenApcConnection(context: OpenApcConnectionContext) {
         return
       }
       scheduleSseReconnect()
+    } finally {
+      if (sseAbortController === controller) {
+        clearSseWatchdog()
+      }
     }
   }
 
@@ -336,9 +388,18 @@ export function useOpenApcConnection(context: OpenApcConnectionContext) {
       return
     }
     lastBrowserResumeRefreshAt = now
+    context.onBrowserResume?.()
 
     if (liveTransport.value === 'sse') {
-      if (now - lastStreamActivityAt > refreshIntervalMs.value * 2 && !context.liveRefreshing.value) {
+      const inactiveMs = now - lastStreamActivityAt
+      if (inactiveMs > SSE_INACTIVITY_TIMEOUT_MS) {
+        if (!context.liveRefreshing.value) {
+          void context.refreshLiveData({ includeEvents: true })
+        }
+        void openSseLoop()
+        return
+      }
+      if (inactiveMs > refreshIntervalMs.value * 2 && !context.liveRefreshing.value) {
         void context.refreshLiveData({ includeEvents: true })
       }
       return

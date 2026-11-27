@@ -1,5 +1,5 @@
-import { computed, ref } from 'vue'
-import type { ComputedRef } from 'vue'
+import { computed, ref, watch } from 'vue'
+import type { ComputedRef, Ref } from 'vue'
 
 import type { OpenApcApi } from '../api'
 import type {
@@ -17,8 +17,10 @@ export type EventReadFilter = 'all' | 'unread' | 'read'
 
 export function useOpenApcEvents(
   client: ComputedRef<OpenApcApi>,
-  canWrite: ComputedRef<boolean>
+  canWrite: ComputedRef<boolean>,
+  nowSecs?: Ref<number>
 ) {
+  const clockSecs = nowSecs ?? ref(Math.floor(Date.now() / 1000))
   const events = ref<EventResponse[]>([])
   const eventsError = ref('')
   const eventsRefreshing = ref(false)
@@ -28,9 +30,13 @@ export function useOpenApcEvents(
   const eventReadFilter = ref<EventReadFilter>('all')
   const eventQuery = ref('')
 
+  watch(eventWindow, () => {
+    clockSecs.value = Math.floor(Date.now() / 1000)
+  })
+
   const unreadEventCount = computed(() => events.value.filter(event => !event.read).length)
   const eventSinceSecs = computed(() => {
-    const now = Math.floor(Date.now() / 1000)
+    const now = clockSecs.value
     switch (eventWindow.value) {
       case '1h':
         return now - 3600
@@ -103,12 +109,20 @@ export function useOpenApcEvents(
     if (options?.manual) {
       eventsRefreshing.value = true
     }
+    const requestClient = client.value
     try {
       const params = new URLSearchParams({ limit: '500' })
-      const response = await client.value.get<EventsResponse>(`/api/v1/events?${params}`)
+      const response = await requestClient.get<EventsResponse>(`/api/v1/events?${params}`)
+      if (client.value !== requestClient) {
+        return
+      }
       events.value = response.events
+      clockSecs.value = Math.floor(Date.now() / 1000)
       eventsError.value = ''
     } catch (err) {
+      if (client.value !== requestClient) {
+        return
+      }
       eventsError.value = errorMessage(err)
     } finally {
       if (options?.manual) {
@@ -118,6 +132,7 @@ export function useOpenApcEvents(
   }
 
   function applyStreamEvent(payload: StreamEventsPayload) {
+    clockSecs.value = Math.floor(Date.now() / 1000)
     switch (payload.kind) {
       case 'added': {
         if (events.value.some(item => item.id === payload.event.id)) {
@@ -156,14 +171,21 @@ export function useOpenApcEvents(
     if (!canWrite.value) {
       return
     }
+    const requestClient = client.value
     eventsError.value = ''
     try {
-      await client.value.put<EventActionResponse>(
+      await requestClient.put<EventActionResponse>(
         `/api/v1/events/${encodeURIComponent(event.id)}`,
         { read }
       )
+      if (client.value !== requestClient) {
+        return
+      }
       events.value = events.value.map(item => item.id === event.id ? { ...item, read } : item)
     } catch (err) {
+      if (client.value !== requestClient) {
+        return
+      }
       eventsError.value = errorMessage(err)
     }
   }
@@ -172,11 +194,18 @@ export function useOpenApcEvents(
     if (!canWrite.value) {
       return
     }
+    const requestClient = client.value
     eventsError.value = ''
     try {
-      await client.value.post<EventActionResponse>('/api/v1/events/read')
+      await requestClient.post<EventActionResponse>('/api/v1/events/read')
+      if (client.value !== requestClient) {
+        return
+      }
       events.value = events.value.map(event => ({ ...event, read: true }))
     } catch (err) {
+      if (client.value !== requestClient) {
+        return
+      }
       eventsError.value = errorMessage(err)
     }
   }
@@ -185,11 +214,18 @@ export function useOpenApcEvents(
     if (!canWrite.value) {
       return
     }
+    const requestClient = client.value
     eventsError.value = ''
     try {
-      await client.value.delete<EventActionResponse>(`/api/v1/events/${encodeURIComponent(event.id)}`)
+      await requestClient.delete<EventActionResponse>(`/api/v1/events/${encodeURIComponent(event.id)}`)
+      if (client.value !== requestClient) {
+        return
+      }
       events.value = events.value.filter(item => item.id !== event.id)
     } catch (err) {
+      if (client.value !== requestClient) {
+        return
+      }
       eventsError.value = errorMessage(err)
     }
   }
@@ -198,11 +234,18 @@ export function useOpenApcEvents(
     if (!canWrite.value) {
       return
     }
+    const requestClient = client.value
     eventsError.value = ''
     try {
-      await client.value.delete<EventActionResponse>('/api/v1/events')
+      await requestClient.delete<EventActionResponse>('/api/v1/events')
+      if (client.value !== requestClient) {
+        return
+      }
       events.value = []
     } catch (err) {
+      if (client.value !== requestClient) {
+        return
+      }
       eventsError.value = errorMessage(err)
     }
   }

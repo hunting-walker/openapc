@@ -52,11 +52,18 @@ export function useOpenApcNotifications(context: OpenApcNotificationsContext) {
     if (options?.manual) {
       notifyRefreshing.value = true
     }
+    const requestClient = context.client.value
     try {
-      const response = await context.client.value.get<NotifyManagementResponse>('/api/v1/notify/config')
+      const response = await requestClient.get<NotifyManagementResponse>('/api/v1/notify/config')
+      if (context.client.value !== requestClient) {
+        return
+      }
       applyNotifyConfig(response)
       notifyError.value = ''
     } catch (err) {
+      if (context.client.value !== requestClient) {
+        return
+      }
       notifyError.value = errorMessage(err)
     } finally {
       if (options?.manual) {
@@ -83,6 +90,7 @@ export function useOpenApcNotifications(context: OpenApcNotificationsContext) {
     }
 
     return context.withPendingAction('notify:defaults', async () => {
+      const requestClient = context.client.value
       context.actionResult.value = ''
       context.error.value = ''
       try {
@@ -92,10 +100,13 @@ export function useOpenApcNotifications(context: OpenApcNotificationsContext) {
           timeout_secs: timeoutSecs,
           cooldown_secs: cooldownSecs
         }
-        const response = await context.client.value.put<NotifyManagementResponse>(
+        const response = await requestClient.put<NotifyManagementResponse>(
           '/api/v1/notify/settings',
           payload
         )
+        if (context.client.value !== requestClient) {
+          return false
+        }
         applyNotifyConfig(response)
         context.actionResult.value = response.persisted
           ? 'Notification defaults saved.'
@@ -103,6 +114,9 @@ export function useOpenApcNotifications(context: OpenApcNotificationsContext) {
         await context.refreshConfigSummary()
         return true
       } catch (err) {
+        if (context.client.value !== requestClient) {
+          return false
+        }
         context.error.value = errorMessage(err)
         return false
       }
@@ -114,18 +128,25 @@ export function useOpenApcNotifications(context: OpenApcNotificationsContext) {
       return false
     }
     return context.withPendingAction('notify:save', async () => {
+      const requestClient = context.client.value
       context.actionResult.value = ''
       context.error.value = ''
       try {
-        const response = await context.client.value.post<NotifyManagementResponse>(
+        const response = await requestClient.post<NotifyManagementResponse>(
           '/api/v1/notify/channels',
           payload
         )
+        if (context.client.value !== requestClient) {
+          return false
+        }
         applyNotifyConfig(response)
         context.actionResult.value = `Notification channel ${payload.name ?? ''} added.`
         await context.refreshConfigSummary()
         return true
       } catch (err) {
+        if (context.client.value !== requestClient) {
+          return false
+        }
         context.error.value = errorMessage(err)
         return false
       }
@@ -141,18 +162,25 @@ export function useOpenApcNotifications(context: OpenApcNotificationsContext) {
       return false
     }
     return context.withPendingAction(actionKey, async () => {
+      const requestClient = context.client.value
       context.actionResult.value = ''
       context.error.value = ''
       try {
-        const response = await context.client.value.put<NotifyManagementResponse>(
+        const response = await requestClient.put<NotifyManagementResponse>(
           `/api/v1/notify/channels/${encodeURIComponent(name)}`,
           payload
         )
+        if (context.client.value !== requestClient) {
+          return false
+        }
         applyNotifyConfig(response)
         context.actionResult.value = `Notification channel ${name} saved.`
         await context.refreshConfigSummary()
         return true
       } catch (err) {
+        if (context.client.value !== requestClient) {
+          return false
+        }
         context.error.value = errorMessage(err)
         return false
       }
@@ -202,17 +230,24 @@ export function useOpenApcNotifications(context: OpenApcNotificationsContext) {
       return false
     }
     return context.withPendingAction(`notify:delete:${name}`, async () => {
+      const requestClient = context.client.value
       context.actionResult.value = ''
       context.error.value = ''
       try {
-        const response = await context.client.value.delete<NotifyManagementResponse>(
+        const response = await requestClient.delete<NotifyManagementResponse>(
           `/api/v1/notify/channels/${encodeURIComponent(name)}`
         )
+        if (context.client.value !== requestClient) {
+          return false
+        }
         applyNotifyConfig(response)
         context.actionResult.value = `Notification channel ${name} removed.`
         await context.refreshConfigSummary()
         return true
       } catch (err) {
+        if (context.client.value !== requestClient) {
+          return false
+        }
         context.error.value = errorMessage(err)
         return false
       }
@@ -225,13 +260,17 @@ export function useOpenApcNotifications(context: OpenApcNotificationsContext) {
     }
     const actionKey = channel ? `notify:test:${channel}` : 'notify:test-all'
     await context.withPendingAction(actionKey, async () => {
+      const requestClient = context.client.value
       context.actionResult.value = ''
       context.error.value = ''
       try {
-        const response = await context.client.value.post<NotifyTestResponse>(
+        const response = await requestClient.post<NotifyTestResponse>(
           '/api/v1/notify/test',
           channel ? { channel } : undefined
         )
+        if (context.client.value !== requestClient) {
+          return
+        }
         const failed = response.results.filter(result => !result.ok)
         if (failed.length === 0) {
           const names = response.results
@@ -245,6 +284,9 @@ export function useOpenApcNotifications(context: OpenApcNotificationsContext) {
           context.error.value = `Notification test failed: ${details}`
         }
       } catch (err) {
+        if (context.client.value !== requestClient) {
+          return
+        }
         context.error.value = errorMessage(err)
       }
     })

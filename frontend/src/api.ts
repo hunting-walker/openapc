@@ -1,3 +1,5 @@
+const DEFAULT_REQUEST_TIMEOUT_MS = 15_000
+
 export class ApiError extends Error {
   readonly status: number
 
@@ -7,16 +9,23 @@ export class ApiError extends Error {
   }
 }
 
+export interface OpenApcApiOptions {
+  onUnauthorized?: (message: string) => void
+  timeoutMs?: number
+}
+
 export interface EventStreamHandlers {
   signal: AbortSignal
   onOpen?: () => void
+  onActivity?: () => void
   onEvent: (event: string, data: string) => void
 }
 
 export class OpenApcApi {
   constructor(
     private readonly token: string,
-    private readonly baseUrl = ''
+    private readonly baseUrl = '',
+    private readonly options: OpenApcApiOptions = {}
   ) {}
 
   async get<T>(path: string): Promise<T> {
@@ -53,7 +62,11 @@ export class OpenApcApi {
     })
 
     if (!response.ok) {
-      throw new ApiError(response.status, await responseMessage(response))
+      const message = await responseMessage(response)
+      if (response.status === 401) {
+        this.options.onUnauthorized?.(message)
+      }
+      throw new ApiError(response.status, message)
     }
 
     const contentType = (response.headers.get('content-type') ?? '').toLowerCase()
@@ -71,6 +84,14 @@ export class OpenApcApi {
     handlers.onOpen?.()
 
     const reader = response.body.getReader()
+    const abortReader = () => {
+      void reader.cancel().catch(() => {})
+    }
+    if (handlers.signal.aborted) {
+      abortReader()
+    } else {
+      handlers.signal.addEventListener('abort', abortReader, { once: true })
+    }
     const decoder = new TextDecoder('utf-8')
     let buffer = ''
     let eventName = ''
@@ -111,10 +132,13 @@ export class OpenApcApi {
     }
 
     try {
-      while (true) {
+      while (!handlers.signal.aborted) {
         const { done, value } = await reader.read()
         if (done) {
           break
+        }
+        if (value && value.byteLength > 0) {
+          handlers.onActivity?.()
         }
         buffer += decoder.decode(value, { stream: true })
         let newlineIndex = buffer.indexOf('\n')
@@ -126,6 +150,10 @@ export class OpenApcApi {
         }
       }
 
+      if (handlers.signal.aborted) {
+        throw handlers.signal.reason ?? new DOMException('Aborted', 'AbortError')
+      }
+
       buffer += decoder.decode()
       if (buffer.length > 0) {
         for (const line of buffer.split('\n')) {
@@ -134,22 +162,50 @@ export class OpenApcApi {
       }
       dispatchFrame()
     } finally {
+      handlers.signal.removeEventListener('abort', abortReader)
       reader.releaseLock()
     }
   }
 
   private async request<T>(path: string, init: RequestInit): Promise<T> {
-    const response = await fetch(`${this.baseUrl}${path}`, {
-      ...init,
-      headers: {
-        Authorization: `Bearer ${this.token}`,
-        Accept: 'application/json',
-        ...(init.body ? { 'Content-Type': 'application/json' } : {})
+    const timeoutMs = this.options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
+    const controller = new AbortController()
+    let timedOut = false
+    const timeoutId = timeoutMs > 0
+      ? globalThis.setTimeout(() => {
+          timedOut = true
+          controller.abort()
+        }, timeoutMs)
+      : null
+
+    let response: Response
+    try {
+      response = await fetch(`${this.baseUrl}${path}`, {
+        ...init,
+        signal: controller.signal,
+        headers: {
+          Authorization: `Bearer ${this.token}`,
+          Accept: 'application/json',
+          ...(init.body ? { 'Content-Type': 'application/json' } : {})
+        }
+      })
+    } catch (err) {
+      if (timedOut) {
+        throw new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s`)
       }
-    })
+      throw err
+    } finally {
+      if (timeoutId != null) {
+        globalThis.clearTimeout(timeoutId)
+      }
+    }
 
     if (!response.ok) {
-      throw new ApiError(response.status, await responseMessage(response))
+      const message = await responseMessage(response)
+      if (response.status === 401) {
+        this.options.onUnauthorized?.(message)
+      }
+      throw new ApiError(response.status, message)
     }
 
     return parseJsonResponse<T>(response)

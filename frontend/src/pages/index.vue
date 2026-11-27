@@ -1,8 +1,11 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, defineAsyncComponent, ref, watch } from 'vue'
 import { useDashboard } from '../composables/useDashboard'
 import { useOpenApc } from '../composables/useOpenApc'
 import type { HistoryPoint } from '../types/openapc'
+import { isHistorySortedAscending, lowerBoundByTimestamp } from '../utils/chart'
+
+const HomeChart = defineAsyncComponent(() => import('../components/home/HomeChart.vue'))
 
 type ChartWindow = '15m' | '1h' | '6h' | '24h' | 'all'
 type ChartSeriesKey = 'battery' | 'load' | 'runtime'
@@ -11,6 +14,7 @@ type ChartSplitThreeLayout = 'large-small' | 'stacked'
 
 const { isNotificationsSlideoverOpen } = useDashboard()
 const {
+  connected,
   manualRefreshing,
   liveTransport,
   actionResult,
@@ -30,11 +34,22 @@ const {
   unreadEventCount,
   lastRefreshLabel,
   apiBaseLabel,
+  ensureSettings,
   refreshAll,
   selectSetting,
   settingValue,
   formatTime
 } = useOpenApc()
+
+watch(
+  [connected, () => config.value?.ups.driver],
+  ([isConnected, driver]) => {
+    if (isConnected && driver === 'usb') {
+      void ensureSettings()
+    }
+  },
+  { immediate: true }
+)
 
 const chartWindow = ref<ChartWindow>('1h')
 const chartPanelCount = ref(1)
@@ -112,32 +127,66 @@ const filteredHistory = computed<HistoryPoint[]>(() => {
 
   const latestTimestamp = points[points.length - 1]?.timestamp_secs ?? Math.floor(Date.now() / 1000)
   const cutoff = latestTimestamp - chartWindowSeconds[chartWindow.value]
+  if (isHistorySortedAscending(points)) {
+    const startIdx = lowerBoundByTimestamp(points, cutoff)
+    return startIdx === 0 ? points : points.slice(startIdx)
+  }
   return points.filter(point => point.timestamp_secs >= cutoff)
 })
 
 const chartHistoryDiagnostics = computed(() => {
-  const points = [...filteredHistory.value].sort((left, right) => left.timestamp_secs - right.timestamp_secs)
-  if (points.length < 2) {
+  const rawPoints = filteredHistory.value
+  if (rawPoints.length < 2) {
     return 'Need two samples for chart diagnostics'
   }
 
-  const intervals = points
-    .slice(1)
-    .map((point, index) => point.timestamp_secs - points[index].timestamp_secs)
-    .filter(interval => interval > 0)
+  const points = isHistorySortedAscending(rawPoints)
+    ? rawPoints
+    : [...rawPoints].sort((left, right) => left.timestamp_secs - right.timestamp_secs)
   const pollInterval = Number(config.value?.agent.poll_interval_secs ?? 5)
   const gapThreshold = pollInterval > 0 ? pollInterval * 3 : 0
-  const gapCount = gapThreshold > 0
-    ? intervals.filter(interval => interval > gapThreshold).length
-    : 0
-  const maxGap = intervals.length > 0 ? Math.max(...intervals) : 0
-  const span = points[points.length - 1].timestamp_secs - points[0].timestamp_secs
+  let gapCount = 0
+  let maxGap = 0
+  const batteryValues = new Set<number>()
+  const loadValues = new Set<number>()
+  const runtimeValues = new Set<number>()
+
+  for (let i = 0; i < points.length; i += 1) {
+    const point = points[i]!
+    if (i > 0) {
+      const interval = point.timestamp_secs - points[i - 1]!.timestamp_secs
+      if (interval > 0) {
+        if (interval > maxGap) {
+          maxGap = interval
+        }
+        if (gapThreshold > 0 && interval > gapThreshold) {
+          gapCount += 1
+        }
+      }
+    }
+    if (point.battery_capacity_percent != null) {
+      batteryValues.add(point.battery_capacity_percent)
+    }
+    if (point.load_percent != null) {
+      loadValues.add(point.load_percent)
+    }
+    if (point.runtime_remaining_secs != null) {
+      runtimeValues.add(point.runtime_remaining_secs)
+    }
+  }
+
+  const span = points[points.length - 1]!.timestamp_secs - points[0]!.timestamp_secs
+  const valueCounts = [
+    `Battery ${formatCount(batteryValues.size, 'value')}`,
+    `Load ${formatCount(loadValues.size, 'value')}`,
+    `Runtime ${formatCount(runtimeValues.size, 'value')}`
+  ].join(' · ')
 
   return [
     `span ${formatCompactDuration(span)}`,
     `max gap ${formatCompactDuration(maxGap)}`,
     `${formatCount(gapCount + 1, 'segment')}`,
-    formatValueCounts(points)
+    valueCounts
   ].join(' · ')
 })
 
@@ -219,21 +268,6 @@ function formatCompactDuration(seconds: number) {
 
 function formatCount(value: number, label: string) {
   return `${value} ${label}${value === 1 ? '' : 's'}`
-}
-
-function formatValueCounts(points: HistoryPoint[]) {
-  return [
-    `Battery ${formatCount(uniqueValueCount(points, point => point.battery_capacity_percent), 'value')}`,
-    `Load ${formatCount(uniqueValueCount(points, point => point.load_percent), 'value')}`,
-    `Runtime ${formatCount(uniqueValueCount(points, point => point.runtime_remaining_secs), 'value')}`
-  ].join(' · ')
-}
-
-function uniqueValueCount(points: HistoryPoint[], valueForPoint: (point: HistoryPoint) => number | null) {
-  return new Set(points
-    .map(valueForPoint)
-    .filter(value => value != null)
-  ).size
 }
 </script>
 

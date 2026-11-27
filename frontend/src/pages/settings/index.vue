@@ -1,9 +1,11 @@
 <script setup lang="ts">
+import { onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useOpenApc } from '../../composables/useOpenApc'
 
 const router = useRouter()
 const {
+  connected,
   settingsRefreshing,
   isActionPending,
   error,
@@ -27,9 +29,26 @@ const {
   settingAvailabilityColor,
   writeGeneralConfigSetting,
   writeSetting,
+  ensureGeneralConfigSettings,
+  ensureSettings,
   refreshAllSettings,
   openSettingsDomain
 } = useOpenApc()
+
+function loadPageSettings() {
+  if (!connected.value) {
+    return
+  }
+  void ensureGeneralConfigSettings()
+  void ensureSettings()
+}
+
+onMounted(loadPageSettings)
+watch(connected, (isConnected) => {
+  if (isConnected) {
+    loadPageSettings()
+  }
+})
 
 function browseDomain(domain: string) {
   openSettingsDomain(domain)

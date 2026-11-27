@@ -9,10 +9,11 @@ repository = "https://github.com/hunting-walker/openapc"
 
 [features]
 default = []
-embedded-ui = []
+embedded-ui = ["dep:flate2"]
 
 [dependencies]
 axum = "0.8"
+flate2 = { version = "1", optional = true, default-features = false, features = ["rust_backend"] }
 futures-core = "0.3"
 lettre = { version = "0.11", default-features = false, features = ["builder", "hostname", "smtp-transport", "rustls", "ring", "webpki-roots"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }

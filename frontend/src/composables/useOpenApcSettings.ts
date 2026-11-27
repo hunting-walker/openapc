@@ -212,6 +212,10 @@ export function useOpenApcSettings(context: OpenApcSettingsContext) {
   const settingsError = ref('')
   const powerChuteUnavailableReason = ref('')
   const settingsRefreshing = ref(false)
+  const generalConfigLoaded = ref(false)
+  const settingsLoaded = ref(false)
+  let generalConfigInFlight: Promise<void> | null = null
+  let settingsInFlight: Promise<void> | null = null
   const generalConfigSettings = ref<GeneralConfigSettingResponse[]>([])
   const settings = ref<SettingResponse[]>([])
   const generalConfigBaselines = ref<Record<string, string>>({})
@@ -382,8 +386,12 @@ export function useOpenApcSettings(context: OpenApcSettingsContext) {
   })
 
   async function refreshSettings(options?: { force?: boolean }) {
+    const requestClient = client.value
     try {
-      const response = await client.value.get<SettingsListResponse>('/api/v1/powerchute/settings')
+      const response = await requestClient.get<SettingsListResponse>('/api/v1/powerchute/settings')
+      if (client.value !== requestClient) {
+        return
+      }
       settings.value = response.settings
       syncSettingDrafts(options)
       if (selectedSetting.value) {
@@ -391,7 +399,11 @@ export function useOpenApcSettings(context: OpenApcSettingsContext) {
       }
       powerChuteUnavailableReason.value = ''
       settingsError.value = ''
+      settingsLoaded.value = true
     } catch (err) {
+      if (client.value !== requestClient) {
+        return
+      }
       if (err instanceof ApiError && err.status === 404) {
         settings.value = []
         settingBaselines.value = {}
@@ -399,6 +411,7 @@ export function useOpenApcSettings(context: OpenApcSettingsContext) {
         selectedSetting.value = null
         settingsError.value = ''
         powerChuteUnavailableReason.value = err.message
+        settingsLoaded.value = true
       } else {
         powerChuteUnavailableReason.value = ''
         settingsError.value = errorMessage(err)
@@ -407,18 +420,58 @@ export function useOpenApcSettings(context: OpenApcSettingsContext) {
   }
 
   async function refreshGeneralConfigSettings(options?: { force?: boolean }) {
+    const requestClient = client.value
     try {
       const [nextConfig, response] = await Promise.all([
-        client.value.get<ConfigResponse>('/api/v1/config'),
-        client.value.get<GeneralConfigSettingsResponse>('/api/v1/config/general-settings')
+        requestClient.get<ConfigResponse>('/api/v1/config'),
+        requestClient.get<GeneralConfigSettingsResponse>('/api/v1/config/general-settings')
       ])
+      if (client.value !== requestClient) {
+        return
+      }
       config.value = nextConfig
       generalConfigSettings.value = response.settings
       syncGeneralConfigDrafts(options)
       settingsError.value = ''
+      generalConfigLoaded.value = true
     } catch (err) {
+      if (client.value !== requestClient) {
+        return
+      }
       settingsError.value = errorMessage(err)
     }
+  }
+
+  async function ensureSettings() {
+    if (settingsLoaded.value) {
+      return
+    }
+    if (settingsInFlight) {
+      return settingsInFlight
+    }
+    const request = refreshSettings().finally(() => {
+      if (settingsInFlight === request) {
+        settingsInFlight = null
+      }
+    })
+    settingsInFlight = request
+    return request
+  }
+
+  async function ensureGeneralConfigSettings() {
+    if (generalConfigLoaded.value) {
+      return
+    }
+    if (generalConfigInFlight) {
+      return generalConfigInFlight
+    }
+    const request = refreshGeneralConfigSettings().finally(() => {
+      if (generalConfigInFlight === request) {
+        generalConfigInFlight = null
+      }
+    })
+    generalConfigInFlight = request
+    return request
   }
 
   async function refreshAllSettings(options?: { manual?: boolean, force?: boolean }) {
@@ -572,14 +625,18 @@ export function useOpenApcSettings(context: OpenApcSettingsContext) {
 
   async function writeSetting(setting: SettingResponse) {
     await withPendingAction(`setting:${setting.name}`, async () => {
+      const requestClient = client.value
       actionResult.value = ''
       error.value = ''
       try {
         const value = settingDrafts.value[setting.name] ?? defaultSettingDraft(setting)
-        const response = await client.value.put<SettingWriteResponse>(
+        const response = await requestClient.put<SettingWriteResponse>(
           `/api/v1/powerchute/settings/${encodeURIComponent(setting.name)}`,
           { value: String(value) }
         )
+        if (client.value !== requestClient) {
+          return
+        }
         actionResult.value = `${response.name} set to ${response.decoded}`
         const currentValue = response.current.toString()
         settingBaselines.value = {
@@ -589,6 +646,9 @@ export function useOpenApcSettings(context: OpenApcSettingsContext) {
         settingDrafts.value[response.name] = currentValue
         await refreshSettings()
       } catch (err) {
+        if (client.value !== requestClient) {
+          return
+        }
         error.value = errorMessage(err)
       }
     })
@@ -596,14 +656,18 @@ export function useOpenApcSettings(context: OpenApcSettingsContext) {
 
   async function writeGeneralConfigSetting(setting: GeneralConfigSettingResponse) {
     await withPendingAction(`general:${setting.name}`, async () => {
+      const requestClient = client.value
       actionResult.value = ''
       error.value = ''
       try {
         const value = generalConfigDrafts.value[setting.name] ?? setting.value
-        const response = await client.value.put<GeneralConfigWriteResponse>(
+        const response = await requestClient.put<GeneralConfigWriteResponse>(
           `/api/v1/config/general-settings/${encodeURIComponent(setting.name)}`,
           { value: String(value) }
         )
+        if (client.value !== requestClient) {
+          return
+        }
         actionResult.value = `${setting.label} set to ${response.decoded}`
         generalConfigBaselines.value = {
           ...generalConfigBaselines.value,
@@ -612,6 +676,9 @@ export function useOpenApcSettings(context: OpenApcSettingsContext) {
         generalConfigDrafts.value[response.name] = response.value
         await refreshGeneralConfigSettings()
       } catch (err) {
+        if (client.value !== requestClient) {
+          return
+        }
         error.value = errorMessage(err)
       }
     })
@@ -623,9 +690,14 @@ export function useOpenApcSettings(context: OpenApcSettingsContext) {
   ) {
     generalConfigSettings.value = nextSettings
     syncGeneralConfigDrafts(options)
+    generalConfigLoaded.value = true
   }
 
   function clearSettings() {
+    generalConfigLoaded.value = false
+    settingsLoaded.value = false
+    generalConfigInFlight = null
+    settingsInFlight = null
     generalConfigSettings.value = []
     settings.value = []
     generalConfigBaselines.value = {}
@@ -640,6 +712,8 @@ export function useOpenApcSettings(context: OpenApcSettingsContext) {
     settingsError,
     powerChuteUnavailableReason,
     settingsRefreshing,
+    generalConfigLoaded,
+    settingsLoaded,
     generalConfigSettings,
     settings,
     generalConfigDrafts,
@@ -663,6 +737,8 @@ export function useOpenApcSettings(context: OpenApcSettingsContext) {
     clearSettings,
     refreshGeneralConfigSettings,
     refreshSettings,
+    ensureGeneralConfigSettings,
+    ensureSettings,
     refreshAllSettings,
     selectSetting,
     openSettingsDomain,

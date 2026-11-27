@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { h, resolveComponent } from 'vue'
+import { h, onMounted, resolveComponent, watch } from 'vue'
 import type { TableColumn } from '@nuxt/ui'
 import { useOpenApc } from '../../composables/useOpenApc'
 import type { SettingResponse } from '../../types/openapc'
@@ -7,6 +7,7 @@ import type { SettingResponse } from '../../types/openapc'
 const UBadge = resolveComponent('UBadge')
 
 const {
+  connected,
   isActionPending,
   powerChuteUnavailableReason,
   settingsQuery,
@@ -32,10 +33,23 @@ const {
   domainMeta,
   settingOpenApcItems,
   formatOpenApcCapability,
+  ensureSettings,
   selectSetting,
   resetSettingsFilters,
   writeSetting
 } = useOpenApc()
+
+onMounted(() => {
+  if (connected.value) {
+    void ensureSettings()
+  }
+})
+
+watch(connected, (isConnected) => {
+  if (isConnected) {
+    void ensureSettings()
+  }
+})
 
 const columns: TableColumn<SettingResponse>[] = [{
   accessorKey: 'name',

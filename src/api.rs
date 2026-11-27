@@ -1764,6 +1764,101 @@ mod tests {
         let _ = std::fs::remove_dir_all(override_dir);
     }
 
+    #[cfg(feature = "embedded-ui")]
+    #[tokio::test]
+    async fn embedded_frontend_negotiates_gzip_and_etag() {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+
+        let config = AgentConfig {
+            web_enabled: true,
+            ..AgentConfig::default()
+        };
+        let frontend = FrontendAssets::from_config(&config).expect("embedded frontend");
+        let addr = spawn_test_router(config, frontend).await;
+
+        let (status, head, raw_body) = send_http_request_raw(
+            addr,
+            "GET / HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200);
+        let lower_head = head.to_ascii_lowercase();
+        assert!(lower_head.contains("content-encoding: gzip"));
+        assert!(lower_head.contains("vary: accept-encoding"));
+        let etag = extract_header(&head, "etag").expect("ETag header on embedded UI response");
+
+        let mut decoder = GzDecoder::new(&raw_body[..]);
+        let mut html = String::new();
+        decoder
+            .read_to_string(&mut html)
+            .expect("valid gzip payload for embedded index.html");
+        assert!(html.to_ascii_lowercase().contains("<!doctype html>"));
+
+        let not_modified_req = format!(
+            "GET / HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nIf-None-Match: {etag}\r\nConnection: close\r\n\r\n"
+        );
+        let (status, _, cached_body) = send_http_request_raw(addr, &not_modified_req).await;
+        assert_eq!(status, 304);
+        assert!(cached_body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn directory_frontend_negotiates_precompressed_sidecars_and_etag() {
+        let dir = temp_dir("compressed-dir-frontend");
+        std::fs::create_dir_all(dir.join("assets")).expect("create dir frontend");
+        std::fs::write(dir.join("index.html"), "<html>dir-ui</html>").expect("write index");
+        std::fs::write(dir.join("assets/app.js"), "console.log('raw');").expect("write raw js");
+        std::fs::write(dir.join("assets/app.js.gz"), b"fake-gz-bytes").expect("write gz sidecar");
+        std::fs::write(dir.join("assets/app.js.br"), b"fake-br-bytes").expect("write br sidecar");
+
+        let config = AgentConfig {
+            web_enabled: true,
+            web_static_dir: Some(dir.clone()),
+            ..AgentConfig::default()
+        };
+        let frontend = FrontendAssets::from_config(&config).expect("directory frontend");
+        let addr = spawn_test_router(config, frontend).await;
+
+        let (status, head, body) = send_http_request_raw(
+            addr,
+            "GET /assets/app.js HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip, br\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(head.to_ascii_lowercase().contains("content-encoding: br"));
+        assert!(head.to_ascii_lowercase().contains("vary: accept-encoding"));
+        assert_eq!(body, b"fake-br-bytes");
+        let br_etag = extract_header(&head, "etag").expect("ETag header on br response");
+
+        let (status, head, body) = send_http_request_raw(
+            addr,
+            "GET /assets/app.js HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(head.to_ascii_lowercase().contains("content-encoding: gzip"));
+        assert_eq!(body, b"fake-gz-bytes");
+
+        let (status, head, body) = send_http_request_raw(
+            addr,
+            "GET /assets/app.js HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(!head.to_ascii_lowercase().contains("content-encoding:"));
+        assert_eq!(body, b"console.log('raw');");
+
+        let not_modified_req = format!(
+            "GET /assets/app.js HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip, br\r\nIf-None-Match: {br_etag}\r\nConnection: close\r\n\r\n"
+        );
+        let (status, _, cached_body) = send_http_request_raw(addr, &not_modified_req).await;
+        assert_eq!(status, 304);
+        assert!(cached_body.is_empty());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn history_endpoint_supports_incremental_since_secs_filter() {
         let now = SystemTime::now()
@@ -1941,6 +2036,11 @@ mod tests {
     }
 
     async fn send_http_request(addr: SocketAddr, request: &str) -> (u16, String, String) {
+        let (status, head, body) = send_http_request_raw(addr, request).await;
+        (status, head, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    async fn send_http_request_raw(addr: SocketAddr, request: &str) -> (u16, String, Vec<u8>) {
         let request = request.to_string();
         tokio::task::spawn_blocking(move || {
             use std::io::{Read, Write};
@@ -1953,20 +2053,34 @@ mod tests {
                 .expect("write HTTP request");
             let mut raw = Vec::new();
             stream.read_to_end(&mut raw).expect("read HTTP response");
-            let text = String::from_utf8_lossy(&raw).into_owned();
-            let (head, body) = text
-                .split_once("\r\n\r\n")
+            let header_end = raw
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
                 .expect("HTTP header/body separator");
+            let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+            let body = raw[header_end + 4..].to_vec();
             let status = head
                 .lines()
                 .next()
                 .and_then(|line| line.split_whitespace().nth(1))
                 .and_then(|code| code.parse::<u16>().ok())
                 .expect("HTTP status code");
-            (status, head.to_string(), body.to_string())
+            (status, head, body)
         })
         .await
         .expect("join HTTP client task")
+    }
+
+    fn extract_header(head: &str, name: &str) -> Option<String> {
+        let prefix = format!("{}:", name.to_ascii_lowercase());
+        head.lines().find_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.to_ascii_lowercase().starts_with(&prefix) {
+                Some(trimmed[prefix.len()..].trim().to_string())
+            } else {
+                None
+            }
+        })
     }
 
     fn temp_dir(name: &str) -> PathBuf {

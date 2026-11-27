@@ -95,6 +95,62 @@ describe('OpenApcApi', () => {
     ])
   })
 
+  it('notifies onActivity on keep-alive chunks and invokes onUnauthorized on 401', async () => {
+    const encoder = new TextEncoder()
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(': keep-alive\r\n\r\n'))
+        controller.close()
+      }
+    })
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(body, {
+      status: 200,
+      headers: { 'Content-Type': 'text/event-stream' }
+    })))
+
+    let activityCount = 0
+    await new OpenApcApi('secret').stream('/api/v1/stream', {
+      signal: new AbortController().signal,
+      onActivity: () => {
+        activityCount += 1
+      },
+      onEvent: () => {}
+    })
+    expect(activityCount).toBeGreaterThanOrEqual(1)
+
+    const onUnauthorized = vi.fn()
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse(
+      { error: 'token expired' },
+      401
+    )))
+
+    await expect(new OpenApcApi('expired', '', { onUnauthorized }).get('/api/v1/health')).rejects.toMatchObject({
+      status: 401,
+      message: 'token expired'
+    })
+    expect(onUnauthorized).toHaveBeenCalledWith('token expired')
+  })
+
+  it('aborts and rejects slow JSON requests when timeoutMs elapses', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.stubGlobal('fetch', vi.fn().mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'))
+          })
+        })
+      }))
+
+      const request = new OpenApcApi('secret', '', { timeoutMs: 250 }).get('/api/v1/health')
+      const assertion = expect(request).rejects.toThrow(/timed out/i)
+      await vi.advanceTimersByTimeAsync(250)
+      await assertion
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('rejects non-SSE and unauthorized stream responses with ApiError', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse(
       { error: 'missing or invalid bearer token' },

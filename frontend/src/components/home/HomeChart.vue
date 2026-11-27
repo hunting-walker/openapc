@@ -1,9 +1,15 @@
 <script setup lang="ts">
 import { computed, useTemplateRef } from 'vue'
-import { format } from 'date-fns'
 import { VisXYContainer, VisLine, VisAxis, VisArea, VisCrosshair, VisTooltip } from '@unovis/vue'
 import { useElementSize } from '@vueuse/core'
 import type { HistoryPoint } from '../../types/openapc'
+import {
+  downsampleChartRecords,
+  formatTimeHM,
+  formatTimeHMS,
+  isHistorySortedAscending,
+  type ChartDataRecord
+} from '../../utils/chart'
 
 type ChartSeriesKey = 'battery' | 'load' | 'runtime'
 type ChartSplitTwoMode = 'single-combined' | 'single-single'
@@ -14,15 +20,6 @@ interface SeriesMeta {
   label: string
   unit: string
   color: string
-}
-
-type DataRecord = {
-  date: Date
-  timestamp: number
-  battery: number | null
-  load: number | null
-  runtime: number | null
-  gap: boolean
 }
 
 const cardRef = useTemplateRef<HTMLElement | null>('cardRef')
@@ -66,21 +63,26 @@ const seriesMeta: Record<ChartSeriesKey, SeriesMeta> = {
 }
 
 const sortedHistory = computed(() => {
-  return [...props.history].sort((left, right) => left.timestamp_secs - right.timestamp_secs)
+  return isHistorySortedAscending(props.history)
+    ? props.history
+    : [...props.history].sort((left, right) => left.timestamp_secs - right.timestamp_secs)
 })
 
 const medianSampleInterval = computed(() => {
-  const intervals = sortedHistory.value
-    .slice(1)
-    .map((point, index) => point.timestamp_secs - sortedHistory.value[index].timestamp_secs)
-    .filter(interval => interval > 0)
-    .sort((left, right) => left - right)
-
+  const points = sortedHistory.value
+  const intervals: number[] = []
+  for (let i = 1; i < points.length; i += 1) {
+    const interval = points[i]!.timestamp_secs - points[i - 1]!.timestamp_secs
+    if (interval > 0) {
+      intervals.push(interval)
+    }
+  }
   if (intervals.length === 0) {
     return 0
   }
 
-  return intervals[Math.floor(intervals.length / 2)]
+  intervals.sort((left, right) => left - right)
+  return intervals[Math.floor(intervals.length / 2)]!
 })
 
 const sampleInterval = computed(() => {
@@ -93,7 +95,7 @@ const gapThreshold = computed(() => {
   return sampleInterval.value > 0 ? sampleInterval.value * 3 : 0
 })
 
-const rawData = computed<DataRecord[]>(() => {
+const rawData = computed<ChartDataRecord[]>(() => {
   return sortedHistory.value.map(point => ({
     date: new Date(point.timestamp_secs * 1000),
     timestamp: point.timestamp_secs,
@@ -111,37 +113,22 @@ const hasTelemetryGaps = computed(() => {
     return false
   }
 
-  return records.some((record, index) => {
-    return index > 0 && record.timestamp - records[index - 1].timestamp > threshold
-  })
+  for (let i = 1; i < records.length; i += 1) {
+    if (records[i]!.timestamp - records[i - 1]!.timestamp > threshold) {
+      return true
+    }
+  }
+  return false
 })
 
-const data = computed<DataRecord[]>(() => {
-  const records = rawData.value
-  const threshold = gapThreshold.value
-  if (records.length < 2 || threshold <= 0) {
-    return records
-  }
+const maxRenderedPoints = computed(() => {
+  const effectiveWidth = width.value > 0 ? width.value : 640
+  const perChartWidth = normalizedPanelCount.value >= 2 ? effectiveWidth / 2 : effectiveWidth
+  return Math.max(240, Math.min(720, Math.ceil(perChartWidth / 160) * 120))
+})
 
-  const points: DataRecord[] = []
-  for (const record of records) {
-    const previous = points[points.length - 1]
-    if (previous && record.timestamp - previous.timestamp > threshold) {
-      const gapTimestamp = Math.floor((previous.timestamp + record.timestamp) / 2)
-      points.push({
-        date: new Date(gapTimestamp * 1000),
-        timestamp: gapTimestamp,
-        battery: null,
-        load: null,
-        runtime: null,
-        gap: true
-      })
-    }
-
-    points.push(record)
-  }
-
-  return points
+const data = computed<ChartDataRecord[]>(() => {
+  return downsampleChartRecords(rawData.value, gapThreshold.value, maxRenderedPoints.value)
 })
 
 const visibleSeries = computed(() => {
@@ -186,23 +173,45 @@ const chartClass = (index: number) => {
 
 const latest = computed(() => rawData.value[rawData.value.length - 1])
 
-const x = (d: DataRecord) => d.timestamp
+const x = (d: ChartDataRecord) => d.timestamp
 
 const xTicks = (value: number) => {
   if (!Number.isFinite(value)) {
     return ''
   }
 
-  return format(new Date(value * 1000), 'HH:mm')
+  return formatTimeHM(new Date(value * 1000))
 }
 
-const valueAccessor = (series: SeriesMeta) => {
-  return (d: DataRecord) => d.gap ? undefined : d[series.key] ?? undefined
+const seriesAccessors: Record<ChartSeriesKey, (d: ChartDataRecord) => number | undefined> = {
+  battery: d => (d.gap ? undefined : d.battery ?? undefined),
+  load: d => (d.gap ? undefined : d.load ?? undefined),
+  runtime: d => (d.gap ? undefined : d.runtime ?? undefined)
 }
 
-const canRenderArea = (series: SeriesMeta) => {
-  return !hasTelemetryGaps.value && rawData.value.every(record => record[series.key] != null)
-}
+const areaAvailability = computed<Record<ChartSeriesKey, boolean>>(() => {
+  if (hasTelemetryGaps.value) {
+    return { battery: false, load: false, runtime: false }
+  }
+  let battery = true
+  let load = true
+  let runtime = true
+  for (const record of rawData.value) {
+    if (record.battery == null) {
+      battery = false
+    }
+    if (record.load == null) {
+      load = false
+    }
+    if (record.runtime == null) {
+      runtime = false
+    }
+    if (!battery && !load && !runtime) {
+      break
+    }
+  }
+  return { battery, load, runtime }
+})
 
 const latestValue = (series: SeriesMeta) => {
   const value = latest.value?.[series.key]
@@ -210,14 +219,22 @@ const latestValue = (series: SeriesMeta) => {
 }
 
 const tooltipFor = (seriesList: SeriesMeta[]) => {
-  return (d: DataRecord) => [
-    format(d.date, 'HH:mm:ss'),
-    ...seriesList.map(series => {
+  return (d: ChartDataRecord) => [
+    formatTimeHMS(d.date),
+    ...seriesList.map((series) => {
       const value = d[series.key]
       return `${series.label}: ${value == null ? '-' : `${value}${series.unit}`}`
     })
   ].join(' · ')
 }
+
+const chartGroupConfigs = computed(() => {
+  return chartGroups.value.map(seriesList => ({
+    key: seriesList.map(series => series.key).join('-'),
+    seriesList,
+    tooltip: tooltipFor(seriesList)
+  }))
+})
 </script>
 
 <template>
@@ -238,23 +255,23 @@ const tooltipFor = (seriesList: SeriesMeta[]) => {
       :class="gridClass"
     >
       <VisXYContainer
-        v-for="(seriesList, index) in chartGroups"
-        :key="seriesList.map(series => series.key).join('-')"
+        v-for="(group, index) in chartGroupConfigs"
+        :key="group.key"
         :data="data"
         :padding="{ top: 32, left: 44, right: 20, bottom: 28 }"
         :class="chartClass(index)"
         :width="normalizedPanelCount === 1 ? width : undefined"
       >
-        <template v-for="series in seriesList" :key="series.key">
+        <template v-for="series in group.seriesList" :key="series.key">
           <VisLine
             :x="x"
-            :y="valueAccessor(series)"
+            :y="seriesAccessors[series.key]"
             :color="series.color"
           />
           <VisArea
-            v-if="seriesList.length === 1 && canRenderArea(series)"
+            v-if="group.seriesList.length === 1 && areaAvailability[series.key]"
             :x="x"
-            :y="valueAccessor(series)"
+            :y="seriesAccessors[series.key]"
             :color="series.color"
             :opacity="0.08"
           />
@@ -263,7 +280,7 @@ const tooltipFor = (seriesList: SeriesMeta[]) => {
         <VisAxis type="x" :x="x" :tick-format="xTicks" />
         <VisAxis type="y" />
 
-        <VisCrosshair color="var(--ui-primary)" :template="tooltipFor(seriesList)" />
+        <VisCrosshair color="var(--ui-primary)" :template="group.tooltip" />
 
         <VisTooltip />
       </VisXYContainer>
