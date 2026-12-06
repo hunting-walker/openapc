@@ -10,7 +10,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 
 use crate::agent::SharedAgentState;
-use crate::config::{AgentConfig, CommandNotifyConfig, EmailNotifyConfig, WebhookNotifyConfig};
+use crate::config::{
+    AgentConfig, CommandNotifyConfig, EmailNotifyConfig, WeComAppNotifyConfig, WebhookNotifyConfig,
+};
 use crate::events::{Event, EventKind};
 use crate::ups::UpsSnapshot;
 use crate::{app_error, AppResult};
@@ -18,6 +20,8 @@ use crate::{app_error, AppResult};
 mod command;
 mod email;
 mod webhook;
+mod wecom;
+mod wecom_app;
 
 const DISPATCH_QUEUE_CAPACITY: usize = 64;
 
@@ -178,6 +182,7 @@ pub struct ChannelDeliveryResult {
 #[derive(Debug, Clone)]
 enum ExternalChannel {
     Webhook(WebhookNotifyConfig),
+    WeComApp(WeComAppNotifyConfig),
     Command(CommandNotifyConfig),
     Email(EmailNotifyConfig),
 }
@@ -186,6 +191,7 @@ impl ExternalChannel {
     fn name(&self) -> &str {
         match self {
             Self::Webhook(cfg) => &cfg.name,
+            Self::WeComApp(cfg) => &cfg.name,
             Self::Command(cfg) => &cfg.name,
             Self::Email(cfg) => &cfg.name,
         }
@@ -194,6 +200,7 @@ impl ExternalChannel {
     fn kind(&self) -> &'static str {
         match self {
             Self::Webhook(_) => "webhook",
+            Self::WeComApp(_) => "wecom_app",
             Self::Command(_) => "command",
             Self::Email(_) => "email",
         }
@@ -202,6 +209,7 @@ impl ExternalChannel {
     fn enabled(&self) -> bool {
         match self {
             Self::Webhook(cfg) => cfg.enabled,
+            Self::WeComApp(cfg) => cfg.enabled,
             Self::Command(cfg) => cfg.enabled,
             Self::Email(cfg) => cfg.enabled,
         }
@@ -210,6 +218,7 @@ impl ExternalChannel {
     fn subscribes_to(&self, kind: &EventKind) -> bool {
         let events = match self {
             Self::Webhook(cfg) => &cfg.events,
+            Self::WeComApp(cfg) => &cfg.events,
             Self::Command(cfg) => &cfg.events,
             Self::Email(cfg) => &cfg.events,
         };
@@ -219,6 +228,7 @@ impl ExternalChannel {
     fn timeout(&self, default_timeout_secs: u64) -> Duration {
         let secs = match self {
             Self::Webhook(cfg) => cfg.timeout_secs,
+            Self::WeComApp(cfg) => cfg.timeout_secs,
             Self::Command(cfg) => cfg.timeout_secs,
             Self::Email(cfg) => cfg.timeout_secs,
         }
@@ -230,6 +240,7 @@ impl ExternalChannel {
     fn cooldown(&self, default_cooldown_secs: u64) -> Duration {
         let secs = match self {
             Self::Webhook(cfg) => cfg.cooldown_secs,
+            Self::WeComApp(cfg) => cfg.cooldown_secs,
             Self::Command(cfg) => cfg.cooldown_secs,
             Self::Email(cfg) => cfg.cooldown_secs,
         }
@@ -246,6 +257,7 @@ impl ExternalChannel {
         let timeout = self.timeout(default_timeout_secs);
         let outcome = match self {
             Self::Webhook(cfg) => webhook::send_webhook(cfg, payload, timeout),
+            Self::WeComApp(cfg) => wecom_app::send_wecom_app(cfg, payload, timeout),
             Self::Command(cfg) => command::send_command(cfg, payload, timeout),
             Self::Email(cfg) => email::send_email(cfg, payload, timeout),
         };
@@ -428,7 +440,10 @@ pub fn send_test_notifications(
 
 fn collect_external_channels(config: &AgentConfig) -> Vec<ExternalChannel> {
     let mut channels = Vec::with_capacity(
-        config.notify_webhooks.len() + config.notify_commands.len() + config.notify_emails.len(),
+        config.notify_webhooks.len()
+            + config.notify_wecom_apps.len()
+            + config.notify_commands.len()
+            + config.notify_emails.len(),
     );
     channels.extend(
         config
@@ -436,6 +451,13 @@ fn collect_external_channels(config: &AgentConfig) -> Vec<ExternalChannel> {
             .iter()
             .cloned()
             .map(ExternalChannel::Webhook),
+    );
+    channels.extend(
+        config
+            .notify_wecom_apps
+            .iter()
+            .cloned()
+            .map(ExternalChannel::WeComApp),
     );
     channels.extend(
         config

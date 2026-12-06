@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{
     default_external_notify_events, AgentConfig, CommandNotifyConfig, EmailNotifyConfig,
-    EmailSecurity, NotificationsFileConfig, WebhookNotifyConfig, WebhookPreset,
+    EmailSecurity, NotificationsFileConfig, WeComAppMsgType, WeComAppNotifyConfig,
+    WebhookNotifyConfig, WebhookPreset,
 };
 use crate::events::EventKind;
 use crate::notify::{resolve_hostname, send_test_notifications, ChannelDeliveryResult};
@@ -41,9 +42,23 @@ const ALL_NOTIFY_EVENTS: &[&str] = &[
 ];
 
 const WEBHOOK_PRESETS: &[&str] = &[
-    "generic", "bark", "ntfy", "gotify", "wecom", "feishu", "dingtalk", "discord", "slack",
+    "generic",
+    "bark",
+    "ntfy",
+    "gotify",
+    "wecom",
+    "wecom_markdown",
+    "wecom_markdown_v2",
+    "wecom_news",
+    "wecom_template_card",
+    "feishu",
+    "dingtalk",
+    "discord",
+    "slack",
     "telegram",
 ];
+
+const WECOM_APP_MSG_TYPES: &[&str] = &["text", "textcard", "markdown", "news", "template_card"];
 
 const EMAIL_SECURITIES: &[&str] = &["starttls", "tls", "none"];
 
@@ -75,6 +90,7 @@ pub(super) struct NotifyChannelUpsertRequest {
     timeout_secs: Option<u64>,
     cooldown_secs: Option<u64>,
     webhook: Option<WebhookChannelInput>,
+    wecom_app: Option<WeComAppChannelInput>,
     email: Option<EmailChannelInput>,
 }
 
@@ -92,6 +108,28 @@ pub(super) struct WebhookChannelInput {
     #[serde(default)]
     clear_bearer_token: bool,
     chat_id: Option<String>,
+    card_url: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct WeComAppChannelInput {
+    corpid: String,
+    corpsecret: Option<String>,
+    corpsecret_file: Option<String>,
+    #[serde(default)]
+    clear_corpsecret: bool,
+    agentid: u64,
+    msgtype: Option<String>,
+    touser: Option<String>,
+    toparty: Option<String>,
+    totag: Option<String>,
+    #[serde(default)]
+    safe: bool,
+    #[serde(default)]
+    enable_duplicate_check: bool,
+    duplicate_check_interval: Option<u64>,
+    card_url: Option<String>,
+    api_base_url: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -121,6 +159,7 @@ pub(super) struct NotifyManagementResponse {
     available_events: &'static [&'static str],
     default_events: Vec<String>,
     webhook_presets: &'static [&'static str],
+    wecom_app_msgtypes: &'static [&'static str],
     email_securities: &'static [&'static str],
     channels: Vec<NotifyChannelDetailResponse>,
 }
@@ -137,6 +176,7 @@ pub(super) struct NotifyChannelDetailResponse {
     cooldown_secs: Option<u64>,
     effective_cooldown_secs: u64,
     webhook: Option<WebhookChannelDetailResponse>,
+    wecom_app: Option<WeComAppChannelDetailResponse>,
     command: Option<CommandChannelDetailResponse>,
     email: Option<EmailChannelDetailResponse>,
 }
@@ -151,7 +191,27 @@ pub(super) struct WebhookChannelDetailResponse {
     bearer_token_configured: bool,
     bearer_token_file: Option<String>,
     chat_id: Option<String>,
+    card_url: Option<String>,
     header_names: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct WeComAppChannelDetailResponse {
+    corpid: String,
+    corpsecret_configured: bool,
+    corpsecret_source: &'static str,
+    corpsecret_file: Option<String>,
+    agentid: u64,
+    msgtype: &'static str,
+    touser: Option<String>,
+    toparty: Option<String>,
+    totag: Option<String>,
+    effective_touser: Option<String>,
+    safe: bool,
+    enable_duplicate_check: bool,
+    duplicate_check_interval: Option<u64>,
+    card_url: Option<String>,
+    api_base_url: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -266,6 +326,10 @@ pub(super) async fn create_notify_channel(
             let webhook = build_webhook_config(&name, &body, None)?;
             next_config.notify_webhooks.push(webhook);
         }
+        "wecom_app" => {
+            let app = build_wecom_app_config(&name, &body, None)?;
+            next_config.notify_wecom_apps.push(app);
+        }
         "email" => {
             let email = build_email_config(&name, &body, None)?;
             next_config.notify_emails.push(email);
@@ -354,6 +418,23 @@ pub(super) async fn update_notify_channel(
         next_config.notify_webhooks[index] = build_webhook_config(&name, &body, Some(&existing))?;
         "webhook"
     } else if let Some(index) = next_config
+        .notify_wecom_apps
+        .iter()
+        .position(|app| app.name == name)
+    {
+        if !body.kind.trim().eq_ignore_ascii_case("wecom_app") {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "channel {name:?} is a wecom_app channel; delete and recreate to change kind"
+                ),
+            ));
+        }
+        let existing = next_config.notify_wecom_apps[index].clone();
+        next_config.notify_wecom_apps[index] =
+            build_wecom_app_config(&name, &body, Some(&existing))?;
+        "wecom_app"
+    } else if let Some(index) = next_config
         .notify_emails
         .iter()
         .position(|email| email.name == name)
@@ -427,10 +508,13 @@ pub(super) async fn delete_notify_channel(
     next_config
         .notify_webhooks
         .retain(|webhook| webhook.name != name);
+    let wecom_apps_before = next_config.notify_wecom_apps.len();
+    next_config.notify_wecom_apps.retain(|app| app.name != name);
     let emails_before = next_config.notify_emails.len();
     next_config.notify_emails.retain(|email| email.name != name);
 
     if next_config.notify_webhooks.len() == webhooks_before
+        && next_config.notify_wecom_apps.len() == wecom_apps_before
         && next_config.notify_emails.len() == emails_before
     {
         return Err(ApiError::new(
@@ -504,6 +588,7 @@ impl NotifyManagementResponse {
     fn from_config(config: &AgentConfig, main_config_path: Option<&FsPath>) -> Self {
         let mut channels = Vec::with_capacity(
             config.notify_webhooks.len()
+                + config.notify_wecom_apps.len()
                 + config.notify_commands.len()
                 + config.notify_emails.len(),
         );
@@ -512,6 +597,9 @@ impl NotifyManagementResponse {
                 webhook,
                 config.notify_cooldown_secs,
             ));
+        }
+        for app in &config.notify_wecom_apps {
+            channels.push(wecom_app_detail_response(app, config.notify_cooldown_secs));
         }
         for email in &config.notify_emails {
             channels.push(email_detail_response(email, config.notify_cooldown_secs));
@@ -537,6 +625,7 @@ impl NotifyManagementResponse {
                 .map(ToString::to_string)
                 .collect(),
             webhook_presets: WEBHOOK_PRESETS,
+            wecom_app_msgtypes: WECOM_APP_MSG_TYPES,
             email_securities: EMAIL_SECURITIES,
             channels,
         }
@@ -588,7 +677,58 @@ fn webhook_detail_response(
                 .as_ref()
                 .map(|path| path.display().to_string()),
             chat_id: webhook.chat_id.clone(),
+            card_url: webhook.card_url.clone(),
             header_names: webhook.headers.keys().cloned().collect(),
+        }),
+        wecom_app: None,
+        command: None,
+        email: None,
+    }
+}
+
+fn wecom_app_detail_response(
+    app: &WeComAppNotifyConfig,
+    default_cooldown_secs: u64,
+) -> NotifyChannelDetailResponse {
+    let corpsecret_source = if app.corpsecret_file.is_some() {
+        "file"
+    } else if app.corpsecret.is_some() {
+        "inline"
+    } else {
+        "none"
+    };
+    let corpsecret_file = app
+        .corpsecret_file
+        .as_ref()
+        .map(|path| path.display().to_string());
+
+    NotifyChannelDetailResponse {
+        name: app.name.clone(),
+        kind: "wecom_app",
+        enabled: app.enabled,
+        editable: true,
+        detail: format!("agentid={} ({})", app.agentid, app.msgtype.as_str()),
+        events: app.events.iter().map(ToString::to_string).collect(),
+        timeout_secs: app.timeout_secs,
+        cooldown_secs: app.cooldown_secs,
+        effective_cooldown_secs: app.cooldown_secs.unwrap_or(default_cooldown_secs),
+        webhook: None,
+        wecom_app: Some(WeComAppChannelDetailResponse {
+            corpid: app.corpid.clone(),
+            corpsecret_configured: app.corpsecret.is_some() || app.corpsecret_file.is_some(),
+            corpsecret_source,
+            corpsecret_file,
+            agentid: app.agentid,
+            msgtype: app.msgtype.as_str(),
+            touser: app.touser.clone(),
+            toparty: app.toparty.clone(),
+            totag: app.totag.clone(),
+            effective_touser: app.effective_touser().map(str::to_string),
+            safe: app.safe,
+            enable_duplicate_check: app.enable_duplicate_check,
+            duplicate_check_interval: app.duplicate_check_interval,
+            card_url: app.card_url.clone(),
+            api_base_url: app.api_base_url.clone(),
         }),
         command: None,
         email: None,
@@ -610,6 +750,7 @@ fn command_detail_response(
         cooldown_secs: command.cooldown_secs,
         effective_cooldown_secs: command.cooldown_secs.unwrap_or(default_cooldown_secs),
         webhook: None,
+        wecom_app: None,
         command: Some(CommandChannelDetailResponse {
             program: command.program.clone(),
             args_count: command.args.len(),
@@ -639,6 +780,7 @@ fn email_detail_response(
         cooldown_secs: email.cooldown_secs,
         effective_cooldown_secs: email.cooldown_secs.unwrap_or(default_cooldown_secs),
         webhook: None,
+        wecom_app: None,
         command: None,
         email: Some(EmailChannelDetailResponse {
             host: email.host.clone(),
@@ -660,6 +802,10 @@ fn email_detail_response(
 
 fn channel_exists(config: &AgentConfig, name: &str) -> bool {
     config.notify_webhooks.iter().any(|item| item.name == name)
+        || config
+            .notify_wecom_apps
+            .iter()
+            .any(|item| item.name == name)
         || config.notify_commands.iter().any(|item| item.name == name)
         || config.notify_emails.iter().any(|item| item.name == name)
 }
@@ -736,9 +882,75 @@ fn build_webhook_config(
         bearer_token,
         bearer_token_file,
         chat_id: normalize_optional_string(input.chat_id.clone()),
+        card_url: normalize_optional_string(input.card_url.clone()),
         headers: existing
             .map(|item| item.headers.clone())
             .unwrap_or_default(),
+        events,
+        timeout_secs: body.timeout_secs,
+        cooldown_secs: body.cooldown_secs,
+    })
+}
+
+fn build_wecom_app_config(
+    name: &str,
+    body: &NotifyChannelUpsertRequest,
+    existing: Option<&WeComAppNotifyConfig>,
+) -> Result<WeComAppNotifyConfig, ApiError> {
+    let input = body.wecom_app.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "wecom_app configuration payload is required",
+        )
+    })?;
+    let msgtype = match &input.msgtype {
+        Some(value) => WeComAppMsgType::parse(value)
+            .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err.to_string()))?,
+        None => existing.map(|item| item.msgtype).unwrap_or_default(),
+    };
+    let events = parse_event_list(body.events.as_deref())?;
+
+    let input_secret = normalize_optional_string(input.corpsecret.clone());
+    let input_secret_file =
+        normalize_optional_string(input.corpsecret_file.clone()).map(PathBuf::from);
+    if let Some(req_secret_file) = &input_secret_file {
+        let matches_existing =
+            existing.and_then(|item| item.corpsecret_file.as_ref()) == Some(req_secret_file);
+        if !matches_existing {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "wecom_app corpsecret_file must be configured directly in notifications.toml or openapc.toml",
+            ));
+        }
+    }
+    let (corpsecret, corpsecret_file) = if input.clear_corpsecret {
+        (None, None)
+    } else {
+        match (input_secret, input_secret_file) {
+            (Some(secret), _) => (Some(secret), None),
+            (None, Some(path)) => (None, Some(path)),
+            (None, None) => existing
+                .map(|item| (item.corpsecret.clone(), item.corpsecret_file.clone()))
+                .unwrap_or((None, None)),
+        }
+    };
+
+    Ok(WeComAppNotifyConfig {
+        name: name.to_string(),
+        enabled: body.enabled,
+        corpid: input.corpid.trim().to_string(),
+        corpsecret,
+        corpsecret_file,
+        agentid: input.agentid,
+        msgtype,
+        touser: normalize_optional_string(input.touser.clone()),
+        toparty: normalize_optional_string(input.toparty.clone()),
+        totag: normalize_optional_string(input.totag.clone()),
+        safe: input.safe,
+        enable_duplicate_check: input.enable_duplicate_check,
+        duplicate_check_interval: input.duplicate_check_interval,
+        card_url: normalize_optional_string(input.card_url.clone()),
+        api_base_url: normalize_optional_string(input.api_base_url.clone()),
         events,
         timeout_secs: body.timeout_secs,
         cooldown_secs: body.cooldown_secs,
@@ -1090,8 +1302,14 @@ fn rewrite_notify_channels_toml(contents: &str, config: &AgentConfig) -> String 
     rewrite_channels_toml_with_headers(
         contents,
         config,
-        &["notify.webhooks", "notify.emails"],
+        &[
+            "notify.webhooks",
+            "notify.wecom_apps",
+            "notify.wecom_app",
+            "notify.emails",
+        ],
         "[[notify.webhooks]]",
+        "[[notify.wecom_apps]]",
         "[[notify.emails]]",
     )
 }
@@ -1100,8 +1318,18 @@ fn rewrite_notifications_file_channels_toml(contents: &str, config: &AgentConfig
     rewrite_channels_toml_with_headers(
         contents,
         config,
-        &["webhooks", "emails", "notify.webhooks", "notify.emails"],
+        &[
+            "webhooks",
+            "wecom_apps",
+            "wecom_app",
+            "emails",
+            "notify.webhooks",
+            "notify.wecom_apps",
+            "notify.wecom_app",
+            "notify.emails",
+        ],
         "[[webhooks]]",
+        "[[wecom_apps]]",
         "[[emails]]",
     )
 }
@@ -1111,12 +1339,16 @@ fn rewrite_channels_toml_with_headers(
     config: &AgentConfig,
     strip_targets: &[&str],
     webhook_header: &str,
+    wecom_app_header: &str,
     email_header: &str,
 ) -> String {
     let stripped = strip_toml_array_tables(contents, strip_targets);
     let mut rendered_blocks = Vec::new();
     for webhook in &config.notify_webhooks {
         rendered_blocks.push(render_webhook_toml(webhook, webhook_header));
+    }
+    for app in &config.notify_wecom_apps {
+        rendered_blocks.push(render_wecom_app_toml(app, wecom_app_header));
     }
     for email in &config.notify_emails {
         rendered_blocks.push(render_email_toml(email, email_header));
@@ -1227,6 +1459,9 @@ fn render_webhook_toml(webhook: &WebhookNotifyConfig, header: &str) -> String {
     if let Some(chat_id) = &webhook.chat_id {
         lines.push(format!("chat_id = {}", toml_string(chat_id)));
     }
+    if let Some(card_url) = &webhook.card_url {
+        lines.push(format!("card_url = {}", toml_string(card_url)));
+    }
     if !webhook.headers.is_empty() {
         let entries = webhook
             .headers
@@ -1241,6 +1476,58 @@ fn render_webhook_toml(webhook: &WebhookNotifyConfig, header: &str) -> String {
         lines.push(format!("timeout_secs = {timeout}"));
     }
     if let Some(cooldown) = webhook.cooldown_secs {
+        lines.push(format!("cooldown_secs = {cooldown}"));
+    }
+    lines.join("\n")
+}
+
+fn render_wecom_app_toml(app: &WeComAppNotifyConfig, header: &str) -> String {
+    let mut lines = vec![
+        header.to_string(),
+        format!("name = {}", toml_string(&app.name)),
+        format!("enabled = {}", app.enabled),
+        format!("corpid = {}", toml_string(&app.corpid)),
+    ];
+    if let Some(secret) = &app.corpsecret {
+        lines.push(format!("corpsecret = {}", toml_string(secret)));
+    }
+    if let Some(secret_file) = &app.corpsecret_file {
+        lines.push(format!(
+            "corpsecret_file = {}",
+            toml_string(&secret_file.display().to_string())
+        ));
+    }
+    lines.push(format!("agentid = {}", app.agentid));
+    lines.push(format!("msgtype = {}", toml_string(app.msgtype.as_str())));
+    if let Some(touser) = &app.touser {
+        lines.push(format!("touser = {}", toml_string(touser)));
+    }
+    if let Some(toparty) = &app.toparty {
+        lines.push(format!("toparty = {}", toml_string(toparty)));
+    }
+    if let Some(totag) = &app.totag {
+        lines.push(format!("totag = {}", toml_string(totag)));
+    }
+    if app.safe {
+        lines.push("safe = true".to_string());
+    }
+    if app.enable_duplicate_check {
+        lines.push("enable_duplicate_check = true".to_string());
+    }
+    if let Some(interval) = app.duplicate_check_interval {
+        lines.push(format!("duplicate_check_interval = {interval}"));
+    }
+    if let Some(card_url) = &app.card_url {
+        lines.push(format!("card_url = {}", toml_string(card_url)));
+    }
+    if let Some(api_base_url) = &app.api_base_url {
+        lines.push(format!("api_base_url = {}", toml_string(api_base_url)));
+    }
+    lines.push(format!("events = {}", render_events_array(&app.events)));
+    if let Some(timeout) = app.timeout_secs {
+        lines.push(format!("timeout_secs = {timeout}"));
+    }
+    if let Some(cooldown) = app.cooldown_secs {
         lines.push(format!("cooldown_secs = {cooldown}"));
     }
     lines.join("\n")
@@ -1357,6 +1644,7 @@ bind = "127.0.0.1:6547"
             bearer_token: None,
             bearer_token_file: None,
             chat_id: None,
+            card_url: None,
             headers: BTreeMap::new(),
             events: vec![EventKind::OnBattery, EventKind::Online],
             timeout_secs: None,
@@ -1426,6 +1714,7 @@ program = "/bin/true"
                 bearer_token: None,
                 bearer_token_file: None,
                 chat_id: None,
+                card_url: None,
                 headers: BTreeMap::new(),
                 events: vec![EventKind::OnBattery, EventKind::Online],
                 timeout_secs: None,
@@ -1480,6 +1769,7 @@ program = "/bin/true"
                 url_file: Some("/etc/openapc/api.token".to_string()),
                 ..WebhookChannelInput::default()
             }),
+            wecom_app: None,
             email: None,
         };
         assert_eq!(
@@ -1502,6 +1792,7 @@ program = "/bin/true"
                 bearer_token_file: Some("/etc/openapc/api.token".to_string()),
                 ..WebhookChannelInput::default()
             }),
+            wecom_app: None,
             email: None,
         };
         assert_eq!(
@@ -1519,6 +1810,7 @@ program = "/bin/true"
             timeout_secs: None,
             cooldown_secs: None,
             webhook: None,
+            wecom_app: None,
             email: Some(EmailChannelInput {
                 host: "smtp.example.com".to_string(),
                 username: Some("ops".to_string()),
@@ -1544,6 +1836,7 @@ program = "/bin/true"
             bearer_token: None,
             bearer_token_file: Some(PathBuf::from("/etc/openapc/notify/ops.token")),
             chat_id: None,
+            card_url: None,
             headers: BTreeMap::new(),
             events: default_external_notify_events(),
             timeout_secs: None,
@@ -1561,6 +1854,7 @@ program = "/bin/true"
                 preset: Some("generic".to_string()),
                 ..WebhookChannelInput::default()
             }),
+            wecom_app: None,
             email: None,
         };
         let preserved =
@@ -1581,10 +1875,104 @@ program = "/bin/true"
                 url_file: Some("/etc/openapc/api.token".to_string()),
                 ..WebhookChannelInput::default()
             }),
+            wecom_app: None,
             email: None,
         };
         assert_eq!(
             build_webhook_config("ops", &change_file, Some(&existing))
+                .unwrap_err()
+                .status,
+            StatusCode::FORBIDDEN
+        );
+
+        let create_wecom_secret_file = NotifyChannelUpsertRequest {
+            name: Some("leak-wecom".to_string()),
+            kind: "wecom_app".to_string(),
+            enabled: true,
+            events: None,
+            timeout_secs: None,
+            cooldown_secs: None,
+            webhook: None,
+            wecom_app: Some(WeComAppChannelInput {
+                corpid: "ww123".to_string(),
+                corpsecret_file: Some("/etc/openapc/api.token".to_string()),
+                agentid: 1000002,
+                ..WeComAppChannelInput::default()
+            }),
+            email: None,
+        };
+        assert_eq!(
+            build_wecom_app_config("leak-wecom", &create_wecom_secret_file, None)
+                .unwrap_err()
+                .status,
+            StatusCode::FORBIDDEN
+        );
+
+        let existing_wecom = WeComAppNotifyConfig {
+            name: "wecom-ops".to_string(),
+            enabled: true,
+            corpid: "ww123".to_string(),
+            corpsecret: None,
+            corpsecret_file: Some(PathBuf::from("/etc/openapc/notify/wecom.secret")),
+            agentid: 1000002,
+            msgtype: WeComAppMsgType::TextCard,
+            touser: Some("alice".to_string()),
+            toparty: None,
+            totag: None,
+            safe: false,
+            enable_duplicate_check: true,
+            duplicate_check_interval: Some(300),
+            card_url: Some("https://nas.example.com/ups".to_string()),
+            api_base_url: None,
+            events: default_external_notify_events(),
+            timeout_secs: None,
+            cooldown_secs: None,
+        };
+        let toggle_wecom = NotifyChannelUpsertRequest {
+            name: None,
+            kind: "wecom_app".to_string(),
+            enabled: false,
+            events: Some(vec!["on_battery".to_string()]),
+            timeout_secs: None,
+            cooldown_secs: Some(45),
+            webhook: None,
+            wecom_app: Some(WeComAppChannelInput {
+                corpid: "ww123".to_string(),
+                agentid: 1000002,
+                msgtype: Some("textcard".to_string()),
+                touser: Some("alice".to_string()),
+                card_url: Some("https://nas.example.com/ups".to_string()),
+                ..WeComAppChannelInput::default()
+            }),
+            email: None,
+        };
+        let preserved_wecom =
+            build_wecom_app_config("wecom-ops", &toggle_wecom, Some(&existing_wecom))
+                .expect("preserve wecom secret file");
+        assert!(!preserved_wecom.enabled);
+        assert_eq!(
+            preserved_wecom.corpsecret_file,
+            existing_wecom.corpsecret_file
+        );
+
+        let change_wecom_file = NotifyChannelUpsertRequest {
+            name: None,
+            kind: "wecom_app".to_string(),
+            enabled: true,
+            events: None,
+            timeout_secs: None,
+            cooldown_secs: None,
+            webhook: None,
+            wecom_app: Some(WeComAppChannelInput {
+                corpid: "ww123".to_string(),
+                corpsecret_file: Some("/etc/shadow".to_string()),
+                agentid: 1000002,
+                ..WeComAppChannelInput::default()
+            }),
+            email: None,
+        };
+        assert_eq!(
+            build_wecom_app_config("wecom-ops", &change_wecom_file, Some(&existing_wecom))
                 .unwrap_err()
                 .status,
             StatusCode::FORBIDDEN
@@ -1615,6 +2003,7 @@ X-Old = "1"
                 bearer_token: None,
                 bearer_token_file: None,
                 chat_id: None,
+                card_url: None,
                 headers: BTreeMap::new(),
                 events: vec![EventKind::OnBattery],
                 timeout_secs: None,
@@ -1630,5 +2019,76 @@ X-Old = "1"
             NotificationsFileConfig::from_toml_str(&rewritten).expect("parse cleaned subtable");
         assert_eq!(parsed.webhooks.len(), 1);
         assert_eq!(parsed.webhooks[0].name, "new");
+    }
+
+    #[test]
+    fn rewrites_wecom_app_and_wecom_card_url_in_inline_and_standalone_toml() {
+        let inline_original = "[notify]\nall = false\n\n[[notify.wecom_apps]]\nname = \"old\"\ncorpid = \"ww0\"\ncorpsecret = \"s0\"\nagentid = 1\n";
+        let config = AgentConfig {
+            notify_webhooks: vec![WebhookNotifyConfig {
+                name: "wecom-card".to_string(),
+                enabled: true,
+                preset: WebhookPreset::WeComTemplateCard,
+                url: Some("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc".to_string()),
+                url_file: None,
+                bearer_token: None,
+                bearer_token_file: None,
+                chat_id: None,
+                card_url: Some("https://nas.example.com/ups".to_string()),
+                headers: BTreeMap::new(),
+                events: vec![EventKind::OnBattery],
+                timeout_secs: None,
+                cooldown_secs: None,
+            }],
+            notify_wecom_apps: vec![WeComAppNotifyConfig {
+                name: "ops-app".to_string(),
+                enabled: true,
+                corpid: "ww123".to_string(),
+                corpsecret: Some("app-sec".to_string()),
+                corpsecret_file: None,
+                agentid: 1000002,
+                msgtype: WeComAppMsgType::TextCard,
+                touser: Some("alice|bob".to_string()),
+                toparty: Some("1".to_string()),
+                totag: None,
+                safe: false,
+                enable_duplicate_check: true,
+                duplicate_check_interval: Some(300),
+                card_url: Some("https://nas.example.com/ups".to_string()),
+                api_base_url: Some("https://wecom-proxy.example.com".to_string()),
+                events: vec![EventKind::OnBattery, EventKind::Online],
+                timeout_secs: Some(10),
+                cooldown_secs: Some(30),
+            }],
+            ..AgentConfig::default()
+        };
+
+        let inline_rewritten = rewrite_notify_channels_toml(inline_original, &config);
+        assert!(inline_rewritten.contains("[[notify.wecom_apps]]"));
+        let reparsed_inline =
+            AgentConfig::from_toml_str(&inline_rewritten).expect("reparse inline wecom config");
+        assert_eq!(reparsed_inline.notify_webhooks.len(), 1);
+        assert_eq!(
+            reparsed_inline.notify_webhooks[0].card_url.as_deref(),
+            Some("https://nas.example.com/ups")
+        );
+        assert_eq!(reparsed_inline.notify_wecom_apps.len(), 1);
+        assert_eq!(
+            reparsed_inline.notify_wecom_apps[0].msgtype,
+            WeComAppMsgType::TextCard
+        );
+
+        let standalone_original = "timeout_secs = 8\n";
+        let standalone_rewritten =
+            rewrite_notifications_file_channels_toml(standalone_original, &config);
+        assert!(standalone_rewritten.contains("[[wecom_apps]]"));
+        assert!(!standalone_rewritten.contains("[[notify.wecom_apps]]"));
+        let reparsed_standalone = NotificationsFileConfig::from_toml_str(&standalone_rewritten)
+            .expect("reparse standalone wecom config");
+        assert_eq!(reparsed_standalone.wecom_apps.len(), 1);
+        assert_eq!(
+            reparsed_standalone.wecom_apps[0].duplicate_check_interval,
+            Some(300)
+        );
     }
 }

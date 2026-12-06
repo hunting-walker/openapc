@@ -753,7 +753,10 @@ pub(super) struct NotifyChannelConfigResponse {
 
 fn notify_channels_from_config(config: &AgentConfig) -> Vec<NotifyChannelConfigResponse> {
     let mut channels = Vec::with_capacity(
-        config.notify_webhooks.len() + config.notify_commands.len() + config.notify_emails.len(),
+        config.notify_webhooks.len()
+            + config.notify_wecom_apps.len()
+            + config.notify_commands.len()
+            + config.notify_emails.len(),
     );
 
     for webhook in &config.notify_webhooks {
@@ -764,6 +767,17 @@ fn notify_channels_from_config(config: &AgentConfig) -> Vec<NotifyChannelConfigR
             detail: format!("preset={}", webhook.preset.as_str()),
             events: webhook.events.iter().map(ToString::to_string).collect(),
             cooldown_secs: webhook.cooldown_secs.unwrap_or(config.notify_cooldown_secs),
+        });
+    }
+
+    for app in &config.notify_wecom_apps {
+        channels.push(NotifyChannelConfigResponse {
+            name: app.name.clone(),
+            kind: "wecom_app",
+            enabled: app.enabled,
+            detail: format!("agentid={} ({})", app.agentid, app.msgtype.as_str()),
+            events: app.events.iter().map(ToString::to_string).collect(),
+            cooldown_secs: app.cooldown_secs.unwrap_or(config.notify_cooldown_secs),
         });
     }
 

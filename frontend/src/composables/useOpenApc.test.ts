@@ -227,6 +227,95 @@ describe('useOpenApc', () => {
     })
     expect(added).toBe(true)
     expect(countRequests(fetchMock, '/api/v1/notify/channels')).toBe(1)
+
+    const addedWeComApp = await store.createNotifyChannel({
+      name: 'wecom-ops',
+      kind: 'wecom_app',
+      enabled: true,
+      events: ['on_battery', 'online'],
+      timeout_secs: 10,
+      cooldown_secs: 60,
+      wecom_app: {
+        corpid: 'ww123456',
+        corpsecret: 'app-secret',
+        agentid: 1000002,
+        msgtype: 'textcard',
+        touser: '@all',
+        card_url: 'https://nas.example.com/ups'
+      }
+    })
+    expect(addedWeComApp).toBe(true)
+    expect(countRequests(fetchMock, '/api/v1/notify/channels')).toBe(2)
+
+    const toggledWeComApp = await store.toggleNotifyChannel({
+      name: 'wecom-ops',
+      kind: 'wecom_app',
+      enabled: true,
+      editable: true,
+      detail: 'agentid=1000002 (textcard)',
+      events: ['on_battery', 'online'],
+      timeout_secs: 10,
+      cooldown_secs: 60,
+      effective_cooldown_secs: 60,
+      webhook: null,
+      wecom_app: {
+        corpid: 'ww123456',
+        corpsecret_configured: true,
+        corpsecret_source: 'inline',
+        corpsecret_file: null,
+        agentid: 1000002,
+        msgtype: 'textcard',
+        touser: '@all',
+        toparty: null,
+        totag: null,
+        effective_touser: '@all',
+        safe: false,
+        enable_duplicate_check: true,
+        duplicate_check_interval: 300,
+        card_url: 'https://nas.example.com/ups',
+        api_base_url: null
+      },
+      command: null,
+      email: null
+    }, false)
+    expect(toggledWeComApp).toBe(true)
+    const toggleCall = fetchMock.mock.calls.find(call => String(call[0]) === '/api/v1/notify/channels/wecom-ops')
+    expect(toggleCall).toBeTruthy()
+    const toggleBody = JSON.parse(String((toggleCall?.[1] as RequestInit | undefined)?.body ?? '{}'))
+    expect(toggleBody.wecom_app.corpid).toBe('ww123456')
+    expect(toggleBody.wecom_app.corpsecret).toBeUndefined()
+    expect(toggleBody.wecom_app.card_url).toBe('https://nas.example.com/ups')
+
+    const toggledWeComCardWebhook = await store.toggleNotifyChannel({
+      name: 'wecom-card',
+      kind: 'webhook',
+      enabled: true,
+      editable: true,
+      detail: 'preset=wecom_template_card',
+      events: ['on_battery'],
+      timeout_secs: null,
+      cooldown_secs: null,
+      effective_cooldown_secs: 60,
+      webhook: {
+        preset: 'wecom_template_card',
+        url_configured: true,
+        url_source: 'inline',
+        url_file: null,
+        url_preview: 'https://qyapi.weixin.qq.com/...',
+        bearer_token_configured: false,
+        bearer_token_file: null,
+        chat_id: null,
+        card_url: 'https://nas.example.com/ups',
+        header_names: []
+      },
+      wecom_app: null,
+      command: null,
+      email: null
+    }, false)
+    expect(toggledWeComCardWebhook).toBe(true)
+    const cardToggleCall = fetchMock.mock.calls.find(call => String(call[0]) === '/api/v1/notify/channels/wecom-card')
+    const cardToggleBody = JSON.parse(String((cardToggleCall?.[1] as RequestInit | undefined)?.body ?? '{}'))
+    expect(cardToggleBody.webhook.card_url).toBe('https://nas.example.com/ups')
   })
 
   it('handles numeric and cleared values in notification inputs and defaults', async () => {
@@ -771,6 +860,8 @@ function successfulApiResponse(input: RequestInfo | URL): Promise<Response> {
     '/api/v1/notify/config': mockNotifyManagementResponse(),
     '/api/v1/notify/settings': mockNotifyManagementResponse(),
     '/api/v1/notify/channels': mockNotifyManagementResponse(),
+    '/api/v1/notify/channels/wecom-ops': mockNotifyManagementResponse(),
+    '/api/v1/notify/channels/wecom-card': mockNotifyManagementResponse(),
     '/api/v1/events': {
       events: [{
         id: 'event-1', read: false, timestamp_secs: 1, kind: 'info',
@@ -803,7 +894,8 @@ function mockNotifyManagementResponse() {
     persisted: true,
     available_events: ['online', 'on_battery', 'low_battery'],
     default_events: ['online', 'on_battery', 'low_battery'],
-    webhook_presets: ['generic', 'feishu', 'bark'],
+    webhook_presets: ['generic', 'feishu', 'bark', 'wecom', 'wecom_markdown', 'wecom_markdown_v2', 'wecom_news', 'wecom_template_card'],
+    wecom_app_msgtypes: ['text', 'textcard', 'markdown', 'news', 'template_card'],
     email_securities: ['starttls', 'tls', 'none'],
     channels: [{
       name: 'feishu',
@@ -824,8 +916,10 @@ function mockNotifyManagementResponse() {
         bearer_token_configured: false,
         bearer_token_file: null,
         chat_id: null,
+        card_url: null,
         header_names: []
       },
+      wecom_app: null,
       command: null,
       email: null
     }]

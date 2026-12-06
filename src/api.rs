@@ -1414,7 +1414,28 @@ mod tests {
                 bearer_token: Some("SUPER_SECRET_TOKEN".to_string()),
                 bearer_token_file: None,
                 chat_id: None,
+                card_url: None,
                 headers: std::collections::BTreeMap::new(),
+                events: crate::config::default_external_notify_events(),
+                timeout_secs: Some(5),
+                cooldown_secs: Some(60),
+            }],
+            notify_wecom_apps: vec![crate::config::WeComAppNotifyConfig {
+                name: "secret-wecom-app".to_string(),
+                enabled: false,
+                corpid: "ww123456".to_string(),
+                corpsecret: Some("SUPER_SECRET_CORPSECRET".to_string()),
+                corpsecret_file: None,
+                agentid: 1000002,
+                msgtype: crate::config::WeComAppMsgType::Text,
+                touser: None,
+                toparty: None,
+                totag: None,
+                safe: false,
+                enable_duplicate_check: false,
+                duplicate_check_interval: None,
+                card_url: None,
+                api_base_url: None,
                 events: crate::config::default_external_notify_events(),
                 timeout_secs: Some(5),
                 cooldown_secs: Some(60),
@@ -1440,8 +1461,11 @@ mod tests {
         assert_eq!(status, 200);
         assert!(body.contains("\"name\":\"secret-hook\""));
         assert!(body.contains("\"detail\":\"preset=bark\""));
+        assert!(body.contains("\"name\":\"secret-wecom-app\""));
+        assert!(body.contains("\"detail\":\"agentid=1000002 (text)\""));
         assert!(!body.contains("SUPER_SECRET_DEVICE_KEY"));
         assert!(!body.contains("SUPER_SECRET_TOKEN"));
+        assert!(!body.contains("SUPER_SECRET_CORPSECRET"));
 
         let (status, _, _) = send_http_request(
             addr_ro,
@@ -1571,6 +1595,51 @@ mod tests {
         assert_eq!(status, 200);
         assert!(body.contains("\"channels\":[]"));
         assert!(shared_state.config().notify_webhooks.is_empty());
+
+        let create_wecom_app = r#"{"name":"wecom-ops","kind":"wecom_app","enabled":true,"events":["on_battery","online"],"wecom_app":{"corpid":"ww-api-corp","corpsecret":"api-corp-secret-xyz","agentid":1000009,"msgtype":"textcard","touser":"alice","card_url":"https://nas.example.com/ups","enable_duplicate_check":true,"duplicate_check_interval":120}}"#;
+        let (status, _, body) = send_http_request(
+            addr,
+            &format!(
+                "POST /api/v1/notify/channels HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                create_wecom_app.len(),
+                create_wecom_app
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(body.contains("\"name\":\"wecom-ops\""));
+        assert!(body.contains("\"corpsecret_configured\":true"));
+        assert!(!body.contains("api-corp-secret-xyz"));
+
+        let update_wecom_app = r#"{"kind":"wecom_app","enabled":false,"events":["on_battery"],"wecom_app":{"corpid":"ww-api-corp","agentid":1000009,"msgtype":"text","touser":"alice","safe":true}}"#;
+        let (status, _, body) = send_http_request(
+            addr,
+            &format!(
+                "PUT /api/v1/notify/channels/wecom-ops HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                update_wecom_app.len(),
+                update_wecom_app
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(body.contains("\"enabled\":false"));
+        assert!(body.contains("\"corpsecret_configured\":true"));
+        assert!(!body.contains("api-corp-secret-xyz"));
+        assert_eq!(
+            shared_state.config().notify_wecom_apps[0]
+                .corpsecret
+                .as_deref(),
+            Some("api-corp-secret-xyz")
+        );
+
+        let (status, _, body) = send_http_request(
+            addr,
+            "DELETE /api/v1/notify/channels/wecom-ops HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(body.contains("\"channels\":[]"));
+        assert!(shared_state.config().notify_wecom_apps.is_empty());
 
         let _ = std::fs::remove_file(config_path);
         let _ = std::fs::remove_file(backup_path);

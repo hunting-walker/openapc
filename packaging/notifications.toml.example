@@ -23,7 +23,9 @@ cooldown_secs = 60
 #
 # Supported presets:
 #   "generic" (default JSON), "feishu", "bark", "ntfy", "gotify",
-#   "wecom", "dingtalk", "discord", "slack", "telegram"
+#   "wecom" (text, WeChat compatible), "wecom_markdown", "wecom_markdown_v2",
+#   "wecom_news" (WeChat compatible), "wecom_template_card",
+#   "dingtalk", "discord", "slack", "telegram"
 #
 # [[webhooks]]
 # name = "feishu"
@@ -34,7 +36,35 @@ cooldown_secs = 60
 # # bearer_token = "optional-token"
 # # bearer_token_file = "/etc/openapc/notify/webhook.token"
 # # chat_id = "123456789" # required for preset = "telegram" unless in URL
+# # card_url = "https://ups.example.com" # optional jump link for wecom_news / wecom_template_card
 # # headers = { X-OpenAPC-Env = "prod" }
+# # events = ["online", "on_battery", "low_battery", "runtime_low", "output_load_high", "communication_lost", "shutdown_scheduled", "shutdown_started"]
+# # timeout_secs = 8
+# # cooldown_secs = 60
+
+# Optional WeCom (企业微信) self-built application channels (`cgi-bin/message/send`).
+# Supports cached `access_token` management (`cgi-bin/gettoken`) with automatic
+# refresh on token expiration. `msgtype` can be "text" (default, WeChat plugin
+# compatible), "textcard" (WeChat compatible), "markdown", "news" (WeChat
+# compatible), or "template_card". If `touser`, `toparty`, and `totag` are all
+# omitted, `touser` defaults to "@all".
+#
+# [[wecom_apps]]
+# name = "wecom-ops"
+# enabled = true
+# corpid = "ww1234567890abcdef"
+# corpsecret = "your-app-secret"
+# # corpsecret_file = "/etc/openapc/notify/wecom.secret"
+# agentid = 1000002
+# msgtype = "text"
+# # touser = "@all"
+# # toparty = "1|2"
+# # totag = "10"
+# # safe = false # applies to msgtype = "text"
+# # enable_duplicate_check = false
+# # duplicate_check_interval = 1800 # 1..=14400 seconds
+# # card_url = "https://ups.example.com" # used by textcard / news / template_card
+# # api_base_url = "https://qyapi.weixin.qq.com" # or reverse proxy for trusted IP allowlist
 # # events = ["online", "on_battery", "low_battery", "runtime_low", "output_load_high", "communication_lost", "shutdown_scheduled", "shutdown_started"]
 # # timeout_secs = 8
 # # cooldown_secs = 60

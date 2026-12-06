@@ -254,7 +254,7 @@ export interface TestCommandResponse {
 
 export interface NotifyChannelConfigResponse {
   name: string
-  kind: 'webhook' | 'command' | 'email'
+  kind: 'webhook' | 'wecom_app' | 'command' | 'email'
   enabled: boolean
   detail: string
   events: string[]
@@ -263,7 +263,7 @@ export interface NotifyChannelConfigResponse {
 
 export interface NotifyChannelDeliveryResult {
   name: string
-  kind: 'webhook' | 'command' | 'email'
+  kind: 'webhook' | 'wecom_app' | 'command' | 'email'
   ok: boolean
   error: string | null
   duration_ms: number
@@ -282,7 +282,26 @@ export interface WebhookChannelDetailResponse {
   bearer_token_configured: boolean
   bearer_token_file: string | null
   chat_id: string | null
+  card_url: string | null
   header_names: string[]
+}
+
+export interface WeComAppChannelDetailResponse {
+  corpid: string
+  corpsecret_configured: boolean
+  corpsecret_source: 'inline' | 'file' | 'none'
+  corpsecret_file: string | null
+  agentid: number
+  msgtype: string
+  touser: string | null
+  toparty: string | null
+  totag: string | null
+  effective_touser: string | null
+  safe: boolean
+  enable_duplicate_check: boolean
+  duplicate_check_interval: number | null
+  card_url: string | null
+  api_base_url: string | null
 }
 
 export interface CommandChannelDetailResponse {
@@ -305,7 +324,7 @@ export interface EmailChannelDetailResponse {
 
 export interface NotifyChannelDetailResponse {
   name: string
-  kind: 'webhook' | 'command' | 'email'
+  kind: 'webhook' | 'wecom_app' | 'command' | 'email'
   enabled: boolean
   editable: boolean
   detail: string
@@ -314,6 +333,7 @@ export interface NotifyChannelDetailResponse {
   cooldown_secs: number | null
   effective_cooldown_secs: number
   webhook: WebhookChannelDetailResponse | null
+  wecom_app: WeComAppChannelDetailResponse | null
   command: CommandChannelDetailResponse | null
   email: EmailChannelDetailResponse | null
 }
@@ -329,6 +349,7 @@ export interface NotifyManagementResponse {
   available_events: string[]
   default_events: string[]
   webhook_presets: string[]
+  wecom_app_msgtypes?: string[]
   email_securities: string[]
   channels: NotifyChannelDetailResponse[]
 }
@@ -342,7 +363,7 @@ export interface NotifySettingsUpdateRequest {
 
 export interface NotifyChannelUpsertRequest {
   name?: string
-  kind: 'webhook' | 'email'
+  kind: 'webhook' | 'wecom_app' | 'email'
   enabled: boolean
   events: string[]
   timeout_secs: number | null
@@ -355,6 +376,23 @@ export interface NotifyChannelUpsertRequest {
     bearer_token_file?: string
     clear_bearer_token?: boolean
     chat_id?: string
+    card_url?: string
+  }
+  wecom_app?: {
+    corpid: string
+    corpsecret?: string
+    corpsecret_file?: string
+    clear_corpsecret?: boolean
+    agentid: number
+    msgtype: string
+    touser?: string
+    toparty?: string
+    totag?: string
+    safe?: boolean
+    enable_duplicate_check?: boolean
+    duplicate_check_interval?: number | null
+    card_url?: string
+    api_base_url?: string
   }
   email?: {
     host: string

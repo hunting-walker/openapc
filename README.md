@@ -306,9 +306,16 @@ for full examples), keeping webhook URLs and SMTP credentials out of
 tables:
 
 - **Webhooks (`[[webhooks]]`)**: supports `generic` (structured JSON),
-  `feishu`, `bark`, `ntfy`, `gotify`, `wecom`, `dingtalk`, `discord`, `slack`,
-  and `telegram` presets, plus optional `url_file` / `bearer_token_file` secret
-  loading.
+  `feishu`, `bark`, `ntfy`, `gotify`, `wecom` (`text`, compatible with WeCom
+  and WeChat plugin), `wecom_markdown`, `wecom_markdown_v2`, `wecom_news`,
+  `wecom_template_card`, `dingtalk`, `discord`, `slack`, and `telegram` presets,
+  plus optional `url_file` / `bearer_token_file` secret loading and `card_url`.
+- **WeCom Application Messages (`[[wecom_apps]]`)**: sends messages via the
+  official WeCom `gettoken` + `message/send` APIs with cached `access_token`
+  reuse and automatic refresh, supporting `text`, `textcard`, `markdown`,
+  `news`, and `template_card` formats, `touser` / `toparty` / `totag`
+  targeting, `safe` / duplicate check options, `corpsecret_file`, and custom
+  `api_base_url` proxies.
 - **Command / script hooks (`[[commands]]`)**: runs external scripts with
   enforced timeout and `OPENAPC_*` event/snapshot environment variables
   (read-only in the Web UI for security).
@@ -318,10 +325,9 @@ tables:
 External delivery runs on a dedicated non-blocking background worker with
 per-channel cooldowns so unreachable networks during a power outage never delay
 polling or host shutdown. Initial startup `online` samples are suppressed while
-recoveries from `on_battery` or `communication_lost` notify normally. Webhook
-and SMTP channels can be managed live from **Settings → Notifications** in the
-Web UI (persisted atomically with mode `0600`) or tested via
-`POST /api/v1/notify/test`.
+recoveries from `on_battery` or `communication_lost` notify normally. Webhook, WeCom App, and SMTP channels can be managed live from
+**Settings → Notifications** in the Web UI (persisted atomically with mode
+`0600`) or tested via `POST /api/v1/notify/test`.
 
 `/api/v1/health` reports `starting`, `healthy`, `degraded`, or `stale`. It also
 includes the current line state, snapshot age, and the last successful UPS

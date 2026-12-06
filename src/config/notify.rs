@@ -8,6 +8,8 @@ use super::AgentConfig;
 
 pub const DEFAULT_NOTIFY_TIMEOUT_SECS: u64 = 8;
 pub const DEFAULT_NOTIFY_COOLDOWN_SECS: u64 = 60;
+pub const DEFAULT_WECOM_API_BASE_URL: &str = "https://qyapi.weixin.qq.com";
+pub const DEFAULT_WECOM_TOUSER: &str = "@all";
 
 pub fn default_external_notify_events() -> Vec<EventKind> {
     vec![
@@ -30,6 +32,10 @@ pub enum WebhookPreset {
     Ntfy,
     Gotify,
     WeCom,
+    WeComMarkdown,
+    WeComMarkdownV2,
+    WeComNews,
+    WeComTemplateCard,
     Feishu,
     DingTalk,
     Discord,
@@ -44,14 +50,24 @@ impl WebhookPreset {
             "bark" => Ok(Self::Bark),
             "ntfy" => Ok(Self::Ntfy),
             "gotify" => Ok(Self::Gotify),
-            "wecom" | "wechat_work" | "qywx" => Ok(Self::WeCom),
+            "wecom" | "wecom_text" | "wechat_work" | "qywx" | "qywx_text" => Ok(Self::WeCom),
+            "wecom_markdown" | "wecom_md" | "qywx_markdown" | "qywx_md" => {
+                Ok(Self::WeComMarkdown)
+            }
+            "wecom_markdown_v2" | "wecom_md_v2" | "qywx_markdown_v2" | "qywx_md_v2" => {
+                Ok(Self::WeComMarkdownV2)
+            }
+            "wecom_news" | "qywx_news" => Ok(Self::WeComNews),
+            "wecom_template_card" | "wecom_card" | "qywx_template_card" | "qywx_card" => {
+                Ok(Self::WeComTemplateCard)
+            }
             "feishu" | "lark" => Ok(Self::Feishu),
             "dingtalk" | "dingding" => Ok(Self::DingTalk),
             "discord" => Ok(Self::Discord),
             "slack" => Ok(Self::Slack),
             "telegram" | "tg" => Ok(Self::Telegram),
             _ => Err(app_error(
-                "expected webhook preset generic/bark/ntfy/gotify/wecom/feishu/dingtalk/discord/slack/telegram",
+                "expected webhook preset generic/bark/ntfy/gotify/wecom/wecom_markdown/wecom_markdown_v2/wecom_news/wecom_template_card/feishu/dingtalk/discord/slack/telegram",
             )),
         }
     }
@@ -63,12 +79,70 @@ impl WebhookPreset {
             Self::Ntfy => "ntfy",
             Self::Gotify => "gotify",
             Self::WeCom => "wecom",
+            Self::WeComMarkdown => "wecom_markdown",
+            Self::WeComMarkdownV2 => "wecom_markdown_v2",
+            Self::WeComNews => "wecom_news",
+            Self::WeComTemplateCard => "wecom_template_card",
             Self::Feishu => "feishu",
             Self::DingTalk => "dingtalk",
             Self::Discord => "discord",
             Self::Slack => "slack",
             Self::Telegram => "telegram",
         }
+    }
+
+    pub fn is_wecom(self) -> bool {
+        matches!(
+            self,
+            Self::WeCom
+                | Self::WeComMarkdown
+                | Self::WeComMarkdownV2
+                | Self::WeComNews
+                | Self::WeComTemplateCard
+        )
+    }
+
+    pub fn uses_card_url(self) -> bool {
+        matches!(self, Self::WeComNews | Self::WeComTemplateCard)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WeComAppMsgType {
+    #[default]
+    Text,
+    TextCard,
+    Markdown,
+    News,
+    TemplateCard,
+}
+
+impl WeComAppMsgType {
+    pub fn parse(value: &str) -> AppResult<Self> {
+        match value.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "text" | "plain" => Ok(Self::Text),
+            "textcard" | "text_card" | "card" => Ok(Self::TextCard),
+            "markdown" | "md" => Ok(Self::Markdown),
+            "news" | "article" => Ok(Self::News),
+            "template_card" | "templatecard" => Ok(Self::TemplateCard),
+            _ => Err(app_error(
+                "expected wecom_app msgtype text, textcard, markdown, news, or template_card",
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::TextCard => "textcard",
+            Self::Markdown => "markdown",
+            Self::News => "news",
+            Self::TemplateCard => "template_card",
+        }
+    }
+
+    pub fn uses_card_url(self) -> bool {
+        matches!(self, Self::TextCard | Self::News | Self::TemplateCard)
     }
 }
 
@@ -117,10 +191,69 @@ pub struct WebhookNotifyConfig {
     pub bearer_token: Option<String>,
     pub bearer_token_file: Option<PathBuf>,
     pub chat_id: Option<String>,
+    pub card_url: Option<String>,
     pub headers: BTreeMap<String, String>,
     pub events: Vec<EventKind>,
     pub timeout_secs: Option<u64>,
     pub cooldown_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeComAppNotifyConfig {
+    pub name: String,
+    pub enabled: bool,
+    pub corpid: String,
+    pub corpsecret: Option<String>,
+    pub corpsecret_file: Option<PathBuf>,
+    pub agentid: u64,
+    pub msgtype: WeComAppMsgType,
+    pub touser: Option<String>,
+    pub toparty: Option<String>,
+    pub totag: Option<String>,
+    pub safe: bool,
+    pub enable_duplicate_check: bool,
+    pub duplicate_check_interval: Option<u64>,
+    pub card_url: Option<String>,
+    pub api_base_url: Option<String>,
+    pub events: Vec<EventKind>,
+    pub timeout_secs: Option<u64>,
+    pub cooldown_secs: Option<u64>,
+}
+
+impl WeComAppNotifyConfig {
+    pub fn effective_api_base_url(&self) -> &str {
+        self.api_base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| value.trim_end_matches('/'))
+            .unwrap_or(DEFAULT_WECOM_API_BASE_URL)
+    }
+
+    pub fn effective_touser(&self) -> Option<&str> {
+        if let Some(touser) = self
+            .touser
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(touser)
+        } else if self
+            .toparty
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|value| !value.is_empty())
+            || self
+                .totag
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|value| !value.is_empty())
+        {
+            None
+        } else {
+            Some(DEFAULT_WECOM_TOUSER)
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,6 +297,7 @@ pub struct NotificationsFileConfig {
     pub timeout_secs: u64,
     pub cooldown_secs: u64,
     pub webhooks: Vec<WebhookNotifyConfig>,
+    pub wecom_apps: Vec<WeComAppNotifyConfig>,
     pub commands: Vec<CommandNotifyConfig>,
     pub emails: Vec<EmailNotifyConfig>,
 }
@@ -175,6 +309,7 @@ impl Default for NotificationsFileConfig {
             timeout_secs: DEFAULT_NOTIFY_TIMEOUT_SECS,
             cooldown_secs: DEFAULT_NOTIFY_COOLDOWN_SECS,
             webhooks: Vec::new(),
+            wecom_apps: Vec::new(),
             commands: Vec::new(),
             emails: Vec::new(),
         }
@@ -199,6 +334,7 @@ impl NotificationsFileConfig {
         validate_notify_fields(
             self.timeout_secs,
             &self.webhooks,
+            &self.wecom_apps,
             &self.commands,
             &self.emails,
         )
@@ -209,6 +345,7 @@ impl NotificationsFileConfig {
         config.notify_timeout_secs = self.timeout_secs;
         config.notify_cooldown_secs = self.cooldown_secs;
         config.notify_webhooks = self.webhooks.clone();
+        config.notify_wecom_apps = self.wecom_apps.clone();
         config.notify_commands = self.commands.clone();
         config.notify_emails = self.emails.clone();
     }
@@ -236,6 +373,12 @@ fn apply_notifications_table(
                     app_error("notifications.webhooks must be an array of tables")
                 })?;
                 target.webhooks.extend(parse_webhooks_toml(items)?);
+            }
+            "wecom_apps" | "wecom_app" => {
+                let items = value.as_array().ok_or_else(|| {
+                    app_error("notifications.wecom_apps must be an array of tables")
+                })?;
+                target.wecom_apps.extend(parse_wecom_apps_toml(items)?);
             }
             "commands" => {
                 let items = value.as_array().ok_or_else(|| {
@@ -291,6 +434,7 @@ pub(super) fn parse_webhooks_toml(items: &[toml::Value]) -> AppResult<Vec<Webhoo
             bearer_token: None,
             bearer_token_file: None,
             chat_id: None,
+            card_url: None,
             headers: BTreeMap::new(),
             events: default_external_notify_events(),
             timeout_secs: None,
@@ -318,6 +462,9 @@ pub(super) fn parse_webhooks_toml(items: &[toml::Value]) -> AppResult<Vec<Webhoo
                         optional_non_empty_string(&context, &key, value)?.map(PathBuf::from)
                 }
                 "chat_id" => webhook.chat_id = optional_non_empty_string(&context, &key, value)?,
+                "card_url" | "detail_url" | "jump_url" => {
+                    webhook.card_url = optional_non_empty_string(&context, &key, value)?
+                }
                 "headers" => {
                     let headers_table = value
                         .as_table()
@@ -345,6 +492,87 @@ pub(super) fn parse_webhooks_toml(items: &[toml::Value]) -> AppResult<Vec<Webhoo
         webhooks.push(webhook);
     }
     Ok(webhooks)
+}
+
+pub(super) fn parse_wecom_apps_toml(items: &[toml::Value]) -> AppResult<Vec<WeComAppNotifyConfig>> {
+    let mut apps = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let context = format!("notify.wecom_apps[{index}]");
+        let table = item
+            .as_table()
+            .ok_or_else(|| app_error(format!("{context} must be a table")))?;
+        let mut app = WeComAppNotifyConfig {
+            name: String::new(),
+            enabled: true,
+            corpid: String::new(),
+            corpsecret: None,
+            corpsecret_file: None,
+            agentid: 0,
+            msgtype: WeComAppMsgType::Text,
+            touser: None,
+            toparty: None,
+            totag: None,
+            safe: false,
+            enable_duplicate_check: false,
+            duplicate_check_interval: None,
+            card_url: None,
+            api_base_url: None,
+            events: default_external_notify_events(),
+            timeout_secs: None,
+            cooldown_secs: None,
+        };
+
+        for (raw_key, value) in table {
+            let key = raw_key.trim().to_ascii_lowercase().replace('-', "_");
+            match key.as_str() {
+                "name" => app.name = expect_string(&context, &key, value)?,
+                "enabled" => app.enabled = expect_bool(&context, &key, value)?,
+                "corpid" | "corp_id" => app.corpid = expect_string(&context, &key, value)?,
+                "corpsecret" | "corp_secret" | "secret" => {
+                    app.corpsecret = optional_non_empty_string(&context, &key, value)?
+                }
+                "corpsecret_file" | "corp_secret_file" | "secret_file" => {
+                    app.corpsecret_file =
+                        optional_non_empty_string(&context, &key, value)?.map(PathBuf::from)
+                }
+                "agentid" | "agent_id" => app.agentid = expect_u64(&context, &key, value)?,
+                "msgtype" | "msg_type" | "format" => {
+                    app.msgtype = WeComAppMsgType::parse(&expect_string(&context, &key, value)?)?
+                }
+                "touser" | "to_user" => {
+                    app.touser = optional_non_empty_string(&context, &key, value)?
+                }
+                "toparty" | "to_party" => {
+                    app.toparty = optional_non_empty_string(&context, &key, value)?
+                }
+                "totag" | "to_tag" => app.totag = optional_non_empty_string(&context, &key, value)?,
+                "safe" => app.safe = expect_bool(&context, &key, value)?,
+                "enable_duplicate_check" => {
+                    app.enable_duplicate_check = expect_bool(&context, &key, value)?
+                }
+                "duplicate_check_interval" => {
+                    app.duplicate_check_interval = Some(expect_u64(&context, &key, value)?)
+                }
+                "card_url" | "detail_url" | "jump_url" => {
+                    app.card_url = optional_non_empty_string(&context, &key, value)?
+                }
+                "api_base_url" | "base_url" => {
+                    app.api_base_url = optional_non_empty_string(&context, &key, value)?
+                }
+                "events" => app.events = expect_events(&context, value)?,
+                "timeout_secs" | "timeout" => {
+                    app.timeout_secs = Some(expect_u64(&context, &key, value)?)
+                }
+                "cooldown_secs" | "cooldown" => {
+                    app.cooldown_secs = Some(expect_u64(&context, &key, value)?)
+                }
+                _ => return Err(app_error(format!("unknown setting {context}.{raw_key}"))),
+            }
+        }
+
+        apps.push(app);
+    }
+    Ok(apps)
 }
 
 pub(super) fn parse_commands_toml(items: &[toml::Value]) -> AppResult<Vec<CommandNotifyConfig>> {
@@ -474,6 +702,7 @@ pub(super) fn validate_notify_config(config: &AgentConfig) -> AppResult<()> {
     validate_notify_fields(
         config.notify_timeout_secs,
         &config.notify_webhooks,
+        &config.notify_wecom_apps,
         &config.notify_commands,
         &config.notify_emails,
     )
@@ -482,6 +711,7 @@ pub(super) fn validate_notify_config(config: &AgentConfig) -> AppResult<()> {
 fn validate_notify_fields(
     timeout_secs: u64,
     webhooks: &[WebhookNotifyConfig],
+    wecom_apps: &[WeComAppNotifyConfig],
     commands: &[CommandNotifyConfig],
     emails: &[EmailNotifyConfig],
 ) -> AppResult<()> {
@@ -499,11 +729,10 @@ fn validate_notify_fields(
             return Err(app_error(format!("{context} requires url or url_file")));
         }
         if let Some(url) = &webhook.url {
-            if !url.starts_with("http://") && !url.starts_with("https://") {
-                return Err(app_error(format!(
-                    "{context}.url must start with http:// or https://"
-                )));
-            }
+            validate_http_url(&format!("{context}.url"), url)?;
+        }
+        if let Some(card_url) = &webhook.card_url {
+            validate_http_url(&format!("{context}.card_url"), card_url)?;
         }
         if webhook.preset == WebhookPreset::Telegram && webhook.chat_id.is_none() {
             let has_query_chat_id = webhook
@@ -516,6 +745,38 @@ fn validate_notify_fields(
                     "{context}.chat_id is required for telegram preset"
                 )));
             }
+        }
+    }
+
+    for (index, app) in wecom_apps.iter().enumerate() {
+        let context = format!("notify.wecom_apps[{index}]");
+        validate_channel_name(&context, &app.name, &mut seen_names)?;
+        validate_optional_timeout(&context, app.timeout_secs)?;
+        if app.corpid.trim().is_empty() {
+            return Err(app_error(format!("{context}.corpid is required")));
+        }
+        if app.corpsecret.is_none() && app.corpsecret_file.is_none() {
+            return Err(app_error(format!(
+                "{context} requires corpsecret or corpsecret_file"
+            )));
+        }
+        if app.agentid == 0 {
+            return Err(app_error(format!(
+                "{context}.agentid must be greater than zero"
+            )));
+        }
+        if let Some(interval) = app.duplicate_check_interval {
+            if interval == 0 || interval > 14_400 {
+                return Err(app_error(format!(
+                    "{context}.duplicate_check_interval must be between 1 and 14400 seconds"
+                )));
+            }
+        }
+        if let Some(card_url) = &app.card_url {
+            validate_http_url(&format!("{context}.card_url"), card_url)?;
+        }
+        if let Some(api_base_url) = &app.api_base_url {
+            validate_http_url(&format!("{context}.api_base_url"), api_base_url)?;
         }
     }
 
@@ -585,6 +846,15 @@ fn validate_optional_timeout(context: &str, timeout_secs: Option<u64>) -> AppRes
     if timeout_secs == Some(0) {
         return Err(app_error(format!(
             "{context}.timeout_secs must be greater than zero"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_http_url(field: &str, url: &str) -> AppResult<()> {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(app_error(format!(
+            "{field} must start with http:// or https://"
         )));
     }
     Ok(())

@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use crate::config::{WebhookNotifyConfig, WebhookPreset};
 use crate::{app_error, AppResult};
 
-use super::{read_secret_file, NotificationPayload};
+use super::{read_secret_file, wecom, NotificationPayload};
 
 pub(super) fn send_webhook(
     config: &WebhookNotifyConfig,
@@ -69,10 +69,13 @@ pub(super) fn send_webhook(
         .map_err(|err| app_error(format!("webhook request failed: {}", err.without_url())))?;
 
     let status = response.status();
+    let text = response.text().unwrap_or_default();
     if status.is_success() {
+        if config.preset.is_wecom() {
+            wecom::check_wecom_api_error(&text, "wecom webhook")?;
+        }
         Ok(())
     } else {
-        let text = response.text().unwrap_or_default();
         let snippet = summarize_body(&text);
         if snippet.is_empty() {
             Err(app_error(format!(
@@ -139,10 +142,36 @@ fn build_webhook_body(config: &WebhookNotifyConfig, payload: &NotificationPayloa
             }))
         }
         WebhookPreset::WeCom => WebhookBody::Json(json!({
+            "msgtype": "text",
+            "text": {
+                "content": wecom::build_text_content(payload, wecom::WECOM_TEXT_MAX_BYTES),
+            }
+        })),
+        WebhookPreset::WeComMarkdown => WebhookBody::Json(json!({
             "msgtype": "markdown",
             "markdown": {
-                "content": format!("**{}**\n{}", payload.title, summary),
+                "content": wecom::build_markdown_content(
+                    payload,
+                    wecom::WECOM_WEBHOOK_MARKDOWN_MAX_BYTES,
+                ),
             }
+        })),
+        WebhookPreset::WeComMarkdownV2 => WebhookBody::Json(json!({
+            "msgtype": "markdown_v2",
+            "markdown_v2": {
+                "content": wecom::build_markdown_v2_content(
+                    payload,
+                    wecom::WECOM_WEBHOOK_MARKDOWN_MAX_BYTES,
+                ),
+            }
+        })),
+        WebhookPreset::WeComNews => WebhookBody::Json(json!({
+            "msgtype": "news",
+            "news": wecom::build_news_value(payload, config.card_url.as_deref()),
+        })),
+        WebhookPreset::WeComTemplateCard => WebhookBody::Json(json!({
+            "msgtype": "template_card",
+            "template_card": wecom::build_template_card_value(payload, config.card_url.as_deref()),
         })),
         WebhookPreset::Feishu => WebhookBody::Json(json!({
             "msg_type": "text",
@@ -230,11 +259,7 @@ fn resolve_bearer_token(config: &WebhookNotifyConfig) -> AppResult<Option<String
 
 fn summarize_body(text: &str) -> String {
     let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if normalized.len() > 160 {
-        format!("{}...", &normalized[..157])
-    } else {
-        normalized
-    }
+    wecom::truncate_utf8_bytes(&normalized, 160)
 }
 
 #[cfg(test)]
@@ -273,6 +298,7 @@ mod tests {
             bearer_token: Some("secret-token".to_string()),
             bearer_token_file: None,
             chat_id: Some("12345".to_string()),
+            card_url: None,
             headers: BTreeMap::new(),
             events: vec![EventKind::OnBattery],
             timeout_secs: Some(5),
@@ -288,6 +314,10 @@ mod tests {
             WebhookPreset::Bark,
             WebhookPreset::Gotify,
             WebhookPreset::WeCom,
+            WebhookPreset::WeComMarkdown,
+            WebhookPreset::WeComMarkdownV2,
+            WebhookPreset::WeComNews,
+            WebhookPreset::WeComTemplateCard,
             WebhookPreset::Feishu,
             WebhookPreset::DingTalk,
             WebhookPreset::Discord,
@@ -358,6 +388,102 @@ mod tests {
         assert!(err.to_string().contains("500"));
         let _ = rx.recv();
         handle.join().expect("join mock webhook server");
+    }
+
+    #[test]
+    fn builds_expected_wecom_preset_payloads() {
+        let payload = sample_payload();
+
+        let text_cfg = sample_config(WebhookPreset::WeCom, "http://127.0.0.1/hook".to_string());
+        let WebhookBody::Json(text_val) = build_webhook_body(&text_cfg, &payload) else {
+            panic!("expected json");
+        };
+        assert_eq!(text_val["msgtype"], "text");
+        assert!(text_val["text"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Battery: 82%"));
+
+        let md_cfg = sample_config(
+            WebhookPreset::WeComMarkdown,
+            "http://127.0.0.1/hook".to_string(),
+        );
+        let WebhookBody::Json(md_val) = build_webhook_body(&md_cfg, &payload) else {
+            panic!("expected json");
+        };
+        assert_eq!(md_val["msgtype"], "markdown");
+        assert!(md_val["markdown"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("<font color=\"warning\">"));
+
+        let md2_cfg = sample_config(
+            WebhookPreset::WeComMarkdownV2,
+            "http://127.0.0.1/hook".to_string(),
+        );
+        let WebhookBody::Json(md2_val) = build_webhook_body(&md2_cfg, &payload) else {
+            panic!("expected json");
+        };
+        assert_eq!(md2_val["msgtype"], "markdown_v2");
+        let md2_content = md2_val["markdown_v2"]["content"].as_str().unwrap();
+        assert!(!md2_content.contains("<font"));
+        assert!(md2_content.contains("| Field | Value |"));
+
+        let mut news_cfg = sample_config(
+            WebhookPreset::WeComNews,
+            "http://127.0.0.1/hook".to_string(),
+        );
+        news_cfg.card_url = Some("https://nas.example.com/ups".to_string());
+        let WebhookBody::Json(news_val) = build_webhook_body(&news_cfg, &payload) else {
+            panic!("expected json");
+        };
+        assert_eq!(news_val["msgtype"], "news");
+        assert_eq!(
+            news_val["news"]["articles"][0]["url"],
+            "https://nas.example.com/ups"
+        );
+
+        let mut card_cfg = sample_config(
+            WebhookPreset::WeComTemplateCard,
+            "http://127.0.0.1/hook".to_string(),
+        );
+        card_cfg.card_url = Some("https://nas.example.com/ups".to_string());
+        let WebhookBody::Json(card_val) = build_webhook_body(&card_cfg, &payload) else {
+            panic!("expected json");
+        };
+        assert_eq!(card_val["msgtype"], "template_card");
+        assert_eq!(card_val["template_card"]["card_type"], "text_notice");
+        assert_eq!(
+            card_val["template_card"]["card_action"]["url"],
+            "https://nas.example.com/ups"
+        );
+    }
+
+    #[test]
+    fn rejects_wecom_webhook_http_200_nonzero_errcode() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock wecom server");
+        let addr = listener.local_addr().expect("mock wecom addr");
+
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept request");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .expect("set read timeout");
+            let _ = read_full_http_request(&mut stream);
+            let body = r#"{"errcode":93000,"errmsg":"invalid webhook url"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).expect("write response");
+        });
+
+        let cfg = sample_config(WebhookPreset::WeCom, format!("http://{addr}/webhook/send"));
+        let err = send_webhook(&cfg, &sample_payload(), Duration::from_secs(3))
+            .expect_err("nonzero errcode must fail");
+        assert!(err.to_string().contains("93000"));
+        handle.join().expect("join mock wecom server");
     }
 
     fn read_full_http_request(stream: &mut std::net::TcpStream) -> String {

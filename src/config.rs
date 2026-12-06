@@ -9,8 +9,9 @@ mod notify;
 
 pub use notify::{
     default_external_notify_events, CommandNotifyConfig, EmailNotifyConfig, EmailSecurity,
-    NotificationsFileConfig, WebhookNotifyConfig, WebhookPreset, DEFAULT_NOTIFY_COOLDOWN_SECS,
-    DEFAULT_NOTIFY_TIMEOUT_SECS,
+    NotificationsFileConfig, WeComAppMsgType, WeComAppNotifyConfig, WebhookNotifyConfig,
+    WebhookPreset, DEFAULT_NOTIFY_COOLDOWN_SECS, DEFAULT_NOTIFY_TIMEOUT_SECS,
+    DEFAULT_WECOM_API_BASE_URL, DEFAULT_WECOM_TOUSER,
 };
 
 pub const DEFAULT_HISTORY_RETENTION_HOURS: u64 = 24;
@@ -110,6 +111,7 @@ pub struct AgentConfig {
     pub notify_timeout_secs: u64,
     pub notify_cooldown_secs: u64,
     pub notify_webhooks: Vec<WebhookNotifyConfig>,
+    pub notify_wecom_apps: Vec<WeComAppNotifyConfig>,
     pub notify_commands: Vec<CommandNotifyConfig>,
     pub notify_emails: Vec<EmailNotifyConfig>,
     pub execute_shutdown: bool,
@@ -150,6 +152,7 @@ impl Default for AgentConfig {
             notify_timeout_secs: DEFAULT_NOTIFY_TIMEOUT_SECS,
             notify_cooldown_secs: DEFAULT_NOTIFY_COOLDOWN_SECS,
             notify_webhooks: Vec::new(),
+            notify_wecom_apps: Vec::new(),
             notify_commands: Vec::new(),
             notify_emails: Vec::new(),
             execute_shutdown: false,
@@ -570,6 +573,13 @@ fn apply_toml_value(
         toml::Value::Array(items) if prefix == "notify.webhooks" => {
             *has_inline_external_notify = true;
             config.notify_webhooks = notify::parse_webhooks_toml(items)?;
+            Ok(())
+        }
+        toml::Value::Array(items)
+            if prefix == "notify.wecom_apps" || prefix == "notify.wecom_app" =>
+        {
+            *has_inline_external_notify = true;
+            config.notify_wecom_apps = notify::parse_wecom_apps_toml(items)?;
             Ok(())
         }
         toml::Value::Array(items) if prefix == "notify.commands" => {
@@ -1368,5 +1378,218 @@ url = "https://example.invalid/hook"
         assert!(mixed.to_string().contains("cannot be combined"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_wecom_webhook_presets_and_wecom_apps_toml() {
+        let config = AgentConfig::from_toml_str(
+            r#"
+            [[notify.webhooks]]
+            name = "wecom-text"
+            preset = "wecom"
+            url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=k1"
+
+            [[notify.webhooks]]
+            name = "wecom-md"
+            preset = "wecom_markdown"
+            url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=k2"
+
+            [[notify.webhooks]]
+            name = "wecom-md-v2"
+            preset = "wecom_markdown_v2"
+            url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=k3"
+
+            [[notify.webhooks]]
+            name = "wecom-news"
+            preset = "wecom_news"
+            url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=k4"
+            card_url = "https://nas.example.com/ups"
+
+            [[notify.webhooks]]
+            name = "wecom-card"
+            preset = "wecom_template_card"
+            url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=k5"
+            card_url = "https://nas.example.com/ups"
+
+            [[notify.wecom_apps]]
+            name = "ops-app"
+            corpid = "ww123456"
+            corpsecret = "app-secret"
+            agentid = 1000002
+            msgtype = "textcard"
+            touser = "alice|bob"
+            toparty = "1"
+            totag = "2"
+            safe = true
+            enable_duplicate_check = true
+            duplicate_check_interval = 300
+            card_url = "https://nas.example.com/ups"
+            api_base_url = "https://wecom-proxy.example.com"
+            events = ["on_battery", "online"]
+            timeout_secs = 10
+            cooldown_secs = 30
+            "#,
+        )
+        .expect("parse wecom webhook presets and wecom_apps");
+
+        assert_eq!(config.notify_webhooks.len(), 5);
+        assert_eq!(config.notify_webhooks[0].preset, WebhookPreset::WeCom);
+        assert_eq!(
+            config.notify_webhooks[1].preset,
+            WebhookPreset::WeComMarkdown
+        );
+        assert_eq!(
+            config.notify_webhooks[2].preset,
+            WebhookPreset::WeComMarkdownV2
+        );
+        assert_eq!(config.notify_webhooks[3].preset, WebhookPreset::WeComNews);
+        assert_eq!(
+            config.notify_webhooks[3].card_url.as_deref(),
+            Some("https://nas.example.com/ups")
+        );
+        assert_eq!(
+            config.notify_webhooks[4].preset,
+            WebhookPreset::WeComTemplateCard
+        );
+
+        assert_eq!(config.notify_wecom_apps.len(), 1);
+        let app = &config.notify_wecom_apps[0];
+        assert_eq!(app.name, "ops-app");
+        assert_eq!(app.corpid, "ww123456");
+        assert_eq!(app.corpsecret.as_deref(), Some("app-secret"));
+        assert_eq!(app.agentid, 1000002);
+        assert_eq!(app.msgtype, WeComAppMsgType::TextCard);
+        assert_eq!(app.touser.as_deref(), Some("alice|bob"));
+        assert_eq!(app.toparty.as_deref(), Some("1"));
+        assert_eq!(app.totag.as_deref(), Some("2"));
+        assert!(app.safe);
+        assert!(app.enable_duplicate_check);
+        assert_eq!(app.duplicate_check_interval, Some(300));
+        assert_eq!(app.card_url.as_deref(), Some("https://nas.example.com/ups"));
+        assert_eq!(
+            app.api_base_url.as_deref(),
+            Some("https://wecom-proxy.example.com")
+        );
+        assert_eq!(app.events.len(), 2);
+        assert_eq!(app.timeout_secs, Some(10));
+        assert_eq!(app.cooldown_secs, Some(30));
+
+        let standalone = NotificationsFileConfig::from_toml_str(
+            r#"
+            [[wecom_apps]]
+            name = "wechat-app"
+            corpid = "ww999"
+            corpsecret_file = "/etc/openapc/notify/wecom.secret"
+            agentid = 1000005
+            "#,
+        )
+        .expect("parse standalone notifications.toml with wecom_apps");
+        assert_eq!(standalone.wecom_apps.len(), 1);
+        assert_eq!(standalone.wecom_apps[0].msgtype, WeComAppMsgType::Text);
+        assert_eq!(standalone.wecom_apps[0].effective_touser(), Some("@all"));
+    }
+
+    #[test]
+    fn rejects_invalid_wecom_configs() {
+        let missing_corpid = AgentConfig::from_toml_str(
+            r#"
+            [[notify.wecom_apps]]
+            name = "app"
+            corpsecret = "sec"
+            agentid = 1000002
+            "#,
+        )
+        .unwrap_err();
+        assert!(missing_corpid.to_string().contains("corpid is required"));
+
+        let missing_secret = AgentConfig::from_toml_str(
+            r#"
+            [[notify.wecom_apps]]
+            name = "app"
+            corpid = "ww123"
+            agentid = 1000002
+            "#,
+        )
+        .unwrap_err();
+        assert!(missing_secret
+            .to_string()
+            .contains("corpsecret or corpsecret_file"));
+
+        let zero_agentid = AgentConfig::from_toml_str(
+            r#"
+            [[notify.wecom_apps]]
+            name = "app"
+            corpid = "ww123"
+            corpsecret = "sec"
+            agentid = 0
+            "#,
+        )
+        .unwrap_err();
+        assert!(zero_agentid
+            .to_string()
+            .contains("agentid must be greater than zero"));
+
+        let dup_name = AgentConfig::from_toml_str(
+            r#"
+            [[notify.webhooks]]
+            name = "dup-channel"
+            preset = "wecom"
+            url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=k1"
+
+            [[notify.wecom_apps]]
+            name = "dup-channel"
+            corpid = "ww123"
+            corpsecret = "sec"
+            agentid = 1000002
+            "#,
+        )
+        .unwrap_err();
+        assert!(dup_name
+            .to_string()
+            .contains("duplicate notification channel name"));
+
+        let bad_card_url = AgentConfig::from_toml_str(
+            r#"
+            [[notify.webhooks]]
+            name = "hook"
+            preset = "wecom_news"
+            url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=k1"
+            card_url = "ftp://invalid.example"
+            "#,
+        )
+        .unwrap_err();
+        assert!(bad_card_url
+            .to_string()
+            .contains("card_url must start with http:// or https://"));
+
+        let bad_base_url = AgentConfig::from_toml_str(
+            r#"
+            [[notify.wecom_apps]]
+            name = "app"
+            corpid = "ww123"
+            corpsecret = "sec"
+            agentid = 1000002
+            api_base_url = "qyapi.weixin.qq.com"
+            "#,
+        )
+        .unwrap_err();
+        assert!(bad_base_url
+            .to_string()
+            .contains("api_base_url must start with http:// or https://"));
+
+        let bad_interval = AgentConfig::from_toml_str(
+            r#"
+            [[notify.wecom_apps]]
+            name = "app"
+            corpid = "ww123"
+            corpsecret = "sec"
+            agentid = 1000002
+            duplicate_check_interval = 20000
+            "#,
+        )
+        .unwrap_err();
+        assert!(bad_interval
+            .to_string()
+            .contains("duplicate_check_interval must be between 1 and 14400"));
     }
 }

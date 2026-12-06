@@ -191,7 +191,10 @@ export function useOpenApcNotifications(context: OpenApcNotificationsContext) {
     channel: NotifyChannelDetailResponse,
     enabled: boolean
   ): Promise<boolean> {
-    if (!channel.editable || (channel.kind !== 'webhook' && channel.kind !== 'email')) {
+    if (
+      !channel.editable ||
+      (channel.kind !== 'webhook' && channel.kind !== 'wecom_app' && channel.kind !== 'email')
+    ) {
       return false
     }
     const payload: NotifyChannelUpsertRequest = {
@@ -204,7 +207,25 @@ export function useOpenApcNotifications(context: OpenApcNotificationsContext) {
         ? {
             webhook: {
               preset: channel.webhook.preset,
-              chat_id: channel.webhook.chat_id ?? undefined
+              chat_id: channel.webhook.chat_id ?? undefined,
+              card_url: channel.webhook.card_url ?? undefined
+            }
+          }
+        : {}),
+      ...(channel.kind === 'wecom_app' && channel.wecom_app
+        ? {
+            wecom_app: {
+              corpid: channel.wecom_app.corpid,
+              agentid: channel.wecom_app.agentid,
+              msgtype: channel.wecom_app.msgtype,
+              touser: channel.wecom_app.touser ?? undefined,
+              toparty: channel.wecom_app.toparty ?? undefined,
+              totag: channel.wecom_app.totag ?? undefined,
+              safe: channel.wecom_app.safe,
+              enable_duplicate_check: channel.wecom_app.enable_duplicate_check,
+              duplicate_check_interval: channel.wecom_app.duplicate_check_interval,
+              card_url: channel.wecom_app.card_url ?? undefined,
+              api_base_url: channel.wecom_app.api_base_url ?? undefined
             }
           }
         : {}),
