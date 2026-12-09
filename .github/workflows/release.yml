@@ -62,12 +62,12 @@ jobs:
             elf_machine: "Advanced Micro Devices X86-64"
           - arch: arm64
             target: aarch64-unknown-linux-gnu
-            gcc_pkg: gcc-aarch64-linux-gnu
+            gcc_pkg: gcc-aarch64-linux-gnu libc6-dev-arm64-cross
             strip: aarch64-linux-gnu-strip
             elf_machine: AArch64
           - arch: armhf
             target: armv7-unknown-linux-gnueabihf
-            gcc_pkg: gcc-arm-linux-gnueabihf
+            gcc_pkg: gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
             strip: arm-linux-gnueabihf-strip
             elf_machine: ARM
     steps:

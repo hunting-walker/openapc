@@ -37,7 +37,7 @@ OpenAPC release packages target Linux `amd64`, `arm64`, and `armhf`. To
 cross-compile a `.deb` package from an `x86_64` Debian/Ubuntu host:
 
 ```bash
-sudo apt install gcc-aarch64-linux-gnu   # or gcc-arm-linux-gnueabihf for armhf
+sudo apt install gcc-aarch64-linux-gnu libc6-dev-arm64-cross   # or gcc-arm-linux-gnueabihf libc6-dev-armhf-cross for armhf
 rustup target add aarch64-unknown-linux-gnu
 TARGET=aarch64-unknown-linux-gnu scripts/build-deb.sh
 # or for 32-bit ARM (armhf):

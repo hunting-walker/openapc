@@ -39,7 +39,7 @@ if [ -n "$TARGET" ] && [ -n "$HOST_ARCH" ] && [ "$ARCH" != "$HOST_ARCH" ]; then
         aarch64-unknown-linux-gnu)
             CROSS_PREFIX="${CROSS_PREFIX:-aarch64-linux-gnu-}"
             REQUIRED_LINKER="${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER:-${CROSS_PREFIX}gcc}"
-            INSTALL_HINT="gcc-aarch64-linux-gnu"
+            INSTALL_HINT="gcc-aarch64-linux-gnu libc6-dev-arm64-cross"
             export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="$REQUIRED_LINKER"
             export CC_aarch64_unknown_linux_gnu="${CC_aarch64_unknown_linux_gnu:-${CROSS_PREFIX}gcc}"
             export AR_aarch64_unknown_linux_gnu="${AR_aarch64_unknown_linux_gnu:-${CROSS_PREFIX}ar}"
@@ -47,7 +47,7 @@ if [ -n "$TARGET" ] && [ -n "$HOST_ARCH" ] && [ "$ARCH" != "$HOST_ARCH" ]; then
         armv7-unknown-linux-gnueabihf)
             CROSS_PREFIX="${CROSS_PREFIX:-arm-linux-gnueabihf-}"
             REQUIRED_LINKER="${CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER:-${CROSS_PREFIX}gcc}"
-            INSTALL_HINT="gcc-arm-linux-gnueabihf"
+            INSTALL_HINT="gcc-arm-linux-gnueabihf libc6-dev-armhf-cross"
             export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER="$REQUIRED_LINKER"
             export CC_armv7_unknown_linux_gnueabihf="${CC_armv7_unknown_linux_gnueabihf:-${CROSS_PREFIX}gcc}"
             export AR_armv7_unknown_linux_gnueabihf="${AR_armv7_unknown_linux_gnueabihf:-${CROSS_PREFIX}ar}"
@@ -55,7 +55,7 @@ if [ -n "$TARGET" ] && [ -n "$HOST_ARCH" ] && [ "$ARCH" != "$HOST_ARCH" ]; then
         x86_64-unknown-linux-gnu)
             CROSS_PREFIX="${CROSS_PREFIX:-x86_64-linux-gnu-}"
             REQUIRED_LINKER="${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER:-${CROSS_PREFIX}gcc}"
-            INSTALL_HINT="gcc-x86-64-linux-gnu"
+            INSTALL_HINT="gcc-x86-64-linux-gnu libc6-dev-amd64-cross"
             export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$REQUIRED_LINKER"
             export CC_x86_64_unknown_linux_gnu="${CC_x86_64_unknown_linux_gnu:-${CROSS_PREFIX}gcc}"
             export AR_x86_64_unknown_linux_gnu="${AR_x86_64_unknown_linux_gnu:-${CROSS_PREFIX}ar}"
