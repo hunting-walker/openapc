@@ -157,6 +157,7 @@ const availableEvents = computed(() =>
     'runtime_low',
     'output_load_high',
     'communication_lost',
+    'device_conflict',
     'shutdown_scheduled',
     'shutdown_started'
   ]

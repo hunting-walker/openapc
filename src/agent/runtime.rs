@@ -4,7 +4,10 @@ use std::time::{Duration, Instant};
 use crate::config::AgentConfig;
 use crate::events::{Event, EventKind, EventLogger};
 use crate::notify::{NotificationDispatcher, Notifier, NotifyTarget};
-use crate::ups::{LineState, UpsDriver, UpsSnapshot};
+use crate::ups::{
+    format_device_conflict_message, format_device_conflict_resolved_message,
+    normalize_device_conflicts, DeviceConflictProcess, LineState, UpsDriver, UpsSnapshot,
+};
 use crate::AppResult;
 
 use super::shutdown_policy::{
@@ -49,6 +52,7 @@ pub(super) fn run_agent_with_state<D: UpsDriver>(
     let mut previous_line_state: Option<LineState> = None;
     let mut low_battery_state = LowThresholdState::default();
     let mut low_runtime_state = LowThresholdState::default();
+    let mut conflict_tracker = DeviceConflictTracker::default();
 
     logger.log(&Event::new(
         EventKind::Info,
@@ -76,6 +80,7 @@ pub(super) fn run_agent_with_state<D: UpsDriver>(
         let snapshot = match snapshot_result {
             Ok(snapshot) => snapshot,
             Err(err) => {
+                conflict_tracker.reset_check_timer();
                 let message = format!("UPS snapshot failed: {err}");
                 if let Some(shared_state) = &shared_state {
                     shared_state.set_communication_lost(driver.name(), &message);
@@ -116,6 +121,26 @@ pub(super) fn run_agent_with_state<D: UpsDriver>(
                 continue;
             }
         };
+
+        let check_now = Instant::now();
+        if conflict_tracker.should_check(check_now) {
+            let device_path = driver
+                .device_path()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_else(|| driver.name().to_string());
+            let conflicts = driver.device_conflicts();
+            conflict_tracker.observe(
+                &DeviceConflictContext {
+                    logger: &logger,
+                    dispatcher: &dispatcher,
+                    shared_state: shared_state.as_ref(),
+                },
+                &device_path,
+                conflicts,
+                Some(&snapshot),
+                check_now,
+            )?;
+        }
 
         if let Some(shared_state) = &shared_state {
             shared_state.set_snapshot(driver.name(), &snapshot);
@@ -187,6 +212,78 @@ pub(super) fn run_agent_with_state<D: UpsDriver>(
 }
 
 const STOP_POLL_SLICE: Duration = Duration::from_millis(200);
+const DEVICE_CONFLICT_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+
+pub(super) struct DeviceConflictContext<'a> {
+    pub(super) logger: &'a EventLogger,
+    pub(super) dispatcher: &'a NotificationDispatcher,
+    pub(super) shared_state: Option<&'a SharedAgentState>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct DeviceConflictTracker {
+    last_checked_at: Option<Instant>,
+    active_conflicts: Vec<DeviceConflictProcess>,
+    last_device_path: Option<String>,
+}
+
+impl DeviceConflictTracker {
+    pub(super) fn should_check(&self, now: Instant) -> bool {
+        self.last_checked_at
+            .map(|prev| now.saturating_duration_since(prev) >= DEVICE_CONFLICT_CHECK_INTERVAL)
+            .unwrap_or(true)
+    }
+
+    pub(super) fn reset_check_timer(&mut self) {
+        self.last_checked_at = None;
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        context: &DeviceConflictContext<'_>,
+        device_path: &str,
+        conflicts: Vec<DeviceConflictProcess>,
+        snapshot: Option<&UpsSnapshot>,
+        now: Instant,
+    ) -> AppResult<()> {
+        self.last_checked_at = Some(now);
+        let conflicts = normalize_device_conflicts(conflicts);
+        if conflicts == self.active_conflicts {
+            return Ok(());
+        }
+
+        if !conflicts.is_empty() {
+            self.active_conflicts = conflicts.clone();
+            self.last_device_path = Some(device_path.to_string());
+            if let Some(shared_state) = context.shared_state {
+                shared_state.set_device_conflicts(conflicts.clone());
+            }
+            let event = Event::new(
+                EventKind::DeviceConflict,
+                format_device_conflict_message(device_path, &conflicts),
+            );
+            context.logger.log(&event)?;
+            context.dispatcher.dispatch_event(&event, snapshot);
+        } else {
+            let previous_path = self.last_device_path.take();
+            let resolved_path = if !device_path.is_empty() {
+                device_path
+            } else {
+                previous_path.as_deref().unwrap_or("UPS")
+            };
+            self.active_conflicts.clear();
+            if let Some(shared_state) = context.shared_state {
+                shared_state.set_device_conflicts(Vec::new());
+            }
+            context.logger.log(&Event::new(
+                EventKind::Info,
+                format_device_conflict_resolved_message(resolved_path),
+            ))?;
+        }
+
+        Ok(())
+    }
+}
 
 fn should_stop(shared_state: Option<&SharedAgentState>) -> bool {
     crate::agent::is_process_stop_requested()

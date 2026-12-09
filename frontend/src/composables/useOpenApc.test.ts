@@ -3,7 +3,7 @@ import { defineComponent, h, nextTick } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { mergeHistoryPoints, useOpenApc } from './useOpenApc'
-import { parseOptionalInt } from '../utils/openapc'
+import { eventIcon, eventKindMatchesFilter, parseOptionalInt } from '../utils/openapc'
 
 type OpenApcStore = ReturnType<typeof useOpenApc>
 
@@ -771,6 +771,55 @@ describe('useOpenApc', () => {
     expect(appended.changed).toBe(true)
     expect(appended.points.map(point => point.timestamp_secs)).toEqual([4000])
   })
+
+  it('surfaces a warning banner when health reports shared UPS device conflicts', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const path = new URL(String(input), 'http://openapc.test').pathname
+      if (path === '/api/v1/health') {
+        return jsonResponse({
+          service: 'openapc',
+          version: '0.1.0',
+          api_version: 'v1',
+          status: 'healthy',
+          driver: 'hiddev-usb',
+          line_state: 'online',
+          latest_snapshot_timestamp_secs: 1,
+          last_successful_snapshot_timestamp_secs: 1,
+          snapshot_age_secs: 0,
+          stale_after_secs: 15,
+          device_conflicts: [{
+            pid: 1234,
+            process_name: 'upowerd',
+            device_path: '/dev/usb/hiddev0'
+          }]
+        })
+      }
+      return successfulApiResponse(input)
+    }))
+
+    const store = mountStore()
+    store.tokenDraft.value = 'secret'
+    await store.connect()
+    await nextTick()
+
+    const banner = store.dashboardBanners.value.find(item => item.key === 'device-conflict')
+    expect(banner).toBeDefined()
+    expect(banner?.tone).toBe('warning')
+    expect(banner?.detail).toContain('upowerd (pid 1234)')
+    expect(banner?.detail).toContain('suspend/hibernate')
+
+    const conflictEvent = {
+      id: 'conflict-1',
+      read: false,
+      timestamp_secs: 100,
+      kind: 'device_conflict',
+      severity: 'warning' as const,
+      message: 'UPS device /dev/usb/hiddev0 is also open in another process: upowerd (pid 1234)'
+    }
+    expect(eventIcon(conflictEvent)).toBe('i-lucide-triangle-alert')
+    expect(eventKindMatchesFilter(conflictEvent, 'communication')).toBe(true)
+    expect(eventKindMatchesFilter(conflictEvent, 'power')).toBe(false)
+  })
 })
 
 function mountStore(): OpenApcStore {
@@ -800,7 +849,8 @@ function successfulApiResponse(input: RequestInfo | URL): Promise<Response> {
       latest_snapshot_timestamp_secs: 1,
       last_successful_snapshot_timestamp_secs: 1,
       snapshot_age_secs: 0,
-      stale_after_secs: 15
+      stale_after_secs: 15,
+      device_conflicts: []
     },
     '/api/v1/auth/session': {
       key_name: 'viewer',

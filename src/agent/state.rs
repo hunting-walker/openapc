@@ -8,7 +8,7 @@ use tokio::sync::{broadcast, watch};
 
 use crate::config::AgentConfig;
 use crate::events::EventHistory;
-use crate::ups::{LineState, UpsSnapshot};
+use crate::ups::{normalize_device_conflicts, DeviceConflictProcess, LineState, UpsSnapshot};
 use crate::AppResult;
 
 const HISTORY_MAX_POINTS: usize = 100_000;
@@ -21,6 +21,7 @@ pub enum AgentUpdate {
     SnapshotUpdated {
         history_point: Option<HistorySnapshot>,
     },
+    HealthUpdated,
     ConfigUpdated,
 }
 
@@ -106,6 +107,7 @@ pub struct SharedAgentState {
     history: Arc<RwLock<Vec<HistorySnapshot>>>,
     shutdown_status: Arc<RwLock<SharedShutdownStatus>>,
     runtime_calibration_status: Arc<RwLock<SharedRuntimeCalibrationStatus>>,
+    device_conflicts: Arc<RwLock<Vec<DeviceConflictProcess>>>,
     energy: Arc<RwLock<EnergyAccumulator>>,
     history_file_lock: Arc<Mutex<()>>,
     history_log_last_rewrite_secs: Arc<RwLock<u64>>,
@@ -135,6 +137,7 @@ impl SharedAgentState {
             runtime_calibration_status: Arc::new(RwLock::new(
                 SharedRuntimeCalibrationStatus::default(),
             )),
+            device_conflicts: Arc::new(RwLock::new(Vec::new())),
             energy: Arc::new(RwLock::new(EnergyAccumulator::default())),
             history_file_lock: Arc::new(Mutex::new(())),
             history_log_last_rewrite_secs: Arc::new(RwLock::new(0)),
@@ -401,6 +404,31 @@ impl SharedAgentState {
         let _ = self.updates.send(AgentUpdate::SnapshotUpdated {
             history_point: None,
         });
+    }
+
+    pub fn device_conflicts(&self) -> Vec<DeviceConflictProcess> {
+        self.device_conflicts
+            .read()
+            .ok()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_device_conflicts(&self, conflicts: Vec<DeviceConflictProcess>) {
+        let conflicts = normalize_device_conflicts(conflicts);
+        let changed = if let Ok(mut guard) = self.device_conflicts.write() {
+            if *guard == conflicts {
+                false
+            } else {
+                *guard = conflicts;
+                true
+            }
+        } else {
+            false
+        };
+        if changed {
+            let _ = self.updates.send(AgentUpdate::HealthUpdated);
+        }
     }
 
     pub fn flush_history(&self) {

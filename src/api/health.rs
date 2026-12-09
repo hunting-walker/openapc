@@ -33,6 +33,7 @@ pub(super) fn build_health_response(state: &ApiState) -> HealthResponse {
             .as_ref()
             .map(|snapshot| now_secs.saturating_sub(snapshot.timestamp_secs)),
         stale_after_secs,
+        device_conflicts: state.shared_state.device_conflicts(),
     }
 }
 
@@ -72,4 +73,5 @@ pub(super) struct HealthResponse {
     pub(super) last_successful_snapshot_timestamp_secs: Option<u64>,
     pub(super) snapshot_age_secs: Option<u64>,
     pub(super) stale_after_secs: u64,
+    pub(super) device_conflicts: Vec<crate::ups::DeviceConflictProcess>,
 }

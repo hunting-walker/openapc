@@ -544,6 +544,7 @@ fn event_kind_label(kind: &EventKind) -> &'static str {
         EventKind::RuntimeLow => "Low Runtime",
         EventKind::OutputLoadHigh => "High Output Load",
         EventKind::CommunicationLost => "Communication Lost",
+        EventKind::DeviceConflict => "Device Conflict",
         EventKind::ShutdownScheduled => "Shutdown Scheduled",
         EventKind::ShutdownStarted => "Shutdown Started",
         EventKind::RuntimeCalibrationStarted => "Calibration Started",

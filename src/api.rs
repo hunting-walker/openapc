@@ -911,6 +911,39 @@ mod tests {
         assert_eq!(recovered.line_state.as_deref(), Some("online"));
     }
 
+    #[tokio::test]
+    async fn health_exposes_device_conflicts_while_preserving_healthy_status() {
+        let shared_state = SharedAgentState::new(AgentConfig::default());
+        shared_state.set_snapshot(
+            "hiddev-usb",
+            &UpsSnapshot {
+                line_state: LineState::Online,
+                ..UpsSnapshot::default()
+            },
+        );
+        let state = Arc::new(ApiState {
+            config_path: None,
+            shared_state: shared_state.clone(),
+            api_keys: test_api_keys(),
+            frontend: FrontendAssets::None,
+        });
+
+        let Json(initial) = health(State(state.clone())).await;
+        assert_eq!(initial.status, "healthy");
+        assert!(initial.device_conflicts.is_empty());
+
+        let conflict = crate::ups::DeviceConflictProcess {
+            pid: 987,
+            process_name: "upowerd".to_string(),
+            device_path: "/dev/usb/hiddev0".to_string(),
+        };
+        shared_state.set_device_conflicts(vec![conflict.clone()]);
+
+        let Json(with_conflict) = health(State(state)).await;
+        assert_eq!(with_conflict.status, "healthy");
+        assert_eq!(with_conflict.device_conflicts, vec![conflict]);
+    }
+
     #[test]
     fn output_shutdown_requires_separate_power_off_permission() {
         let denied = require_api_power_off(

@@ -22,6 +22,7 @@ pub enum EventKind {
     RuntimeLow,
     OutputLoadHigh,
     CommunicationLost,
+    DeviceConflict,
     ShutdownScheduled,
     ShutdownStarted,
     RuntimeCalibrationStarted,
@@ -40,6 +41,7 @@ impl fmt::Display for EventKind {
             EventKind::RuntimeLow => "runtime_low",
             EventKind::OutputLoadHigh => "output_load_high",
             EventKind::CommunicationLost => "communication_lost",
+            EventKind::DeviceConflict => "device_conflict",
             EventKind::ShutdownScheduled => "shutdown_scheduled",
             EventKind::ShutdownStarted => "shutdown_started",
             EventKind::RuntimeCalibrationStarted => "runtime_calibration_started",
@@ -60,6 +62,7 @@ impl EventKind {
             "runtime_low" => Some(Self::RuntimeLow),
             "output_load_high" => Some(Self::OutputLoadHigh),
             "communication_lost" => Some(Self::CommunicationLost),
+            "device_conflict" => Some(Self::DeviceConflict),
             "shutdown_scheduled" => Some(Self::ShutdownScheduled),
             "shutdown_started" => Some(Self::ShutdownStarted),
             "runtime_calibration_started" => Some(Self::RuntimeCalibrationStarted),
@@ -76,6 +79,7 @@ impl EventKind {
             EventKind::Online | EventKind::RuntimeCalibrationFinished => "success",
             EventKind::OnBattery
             | EventKind::OutputLoadHigh
+            | EventKind::DeviceConflict
             | EventKind::ShutdownScheduled
             | EventKind::RuntimeCalibrationStarted
             | EventKind::RuntimeCalibrationAborted => "warning",
@@ -705,8 +709,25 @@ mod tests {
     fn event_kind_maps_to_ui_severity() {
         assert_eq!(EventKind::Online.severity(), "success");
         assert_eq!(EventKind::OnBattery.severity(), "warning");
+        assert_eq!(EventKind::DeviceConflict.severity(), "warning");
         assert_eq!(EventKind::LowBattery.severity(), "error");
         assert_eq!(EventKind::Info.severity(), "neutral");
+    }
+
+    #[test]
+    fn device_conflict_event_round_trips_through_log_line() {
+        let original = Event::with_timestamp(
+            456,
+            EventKind::DeviceConflict,
+            "UPS device /dev/usb/hiddev0 is also open in another process: upowerd (pid 123)",
+        );
+        let line = original.log_line();
+        let parsed = Event::parse_log_line(line.trim_end()).expect("valid device_conflict line");
+        assert_eq!(parsed.timestamp_secs, 456);
+        assert_eq!(parsed.kind, EventKind::DeviceConflict);
+        assert_eq!(parsed.kind.to_string(), "device_conflict");
+        assert_eq!(parsed.kind.severity(), "warning");
+        assert_eq!(parsed.message, original.message);
     }
 
     #[test]

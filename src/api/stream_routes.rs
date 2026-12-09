@@ -96,6 +96,13 @@ pub(super) async fn stream_updates(State(state): State<Arc<ApiState>>) -> Respon
                             break;
                         }
                     }
+                    Ok(AgentUpdate::HealthUpdated) => {
+                        let health = build_health_response(&state);
+                        last_health_status = health.status.clone();
+                        if !send_sse_json(&tx, "health", &StreamHealthPayload { health }).await {
+                            break;
+                        }
+                    }
                     Ok(AgentUpdate::ConfigUpdated) => {
                         let payload = StreamConfigPayload {
                             config: ConfigResponse::from_config(&state.config()),

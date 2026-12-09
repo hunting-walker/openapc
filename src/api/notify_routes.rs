@@ -32,6 +32,7 @@ const ALL_NOTIFY_EVENTS: &[&str] = &[
     "runtime_low",
     "output_load_high",
     "communication_lost",
+    "device_conflict",
     "shutdown_scheduled",
     "shutdown_started",
     "runtime_calibration_started",

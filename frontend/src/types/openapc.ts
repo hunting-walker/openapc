@@ -73,6 +73,12 @@ export interface EventActionResponse {
   count: number | null
 }
 
+export interface DeviceConflictProcess {
+  pid: number
+  process_name: string
+  device_path: string
+}
+
 export interface HealthResponse {
   service: string
   version: string
@@ -84,6 +90,7 @@ export interface HealthResponse {
   last_successful_snapshot_timestamp_secs: number | null
   snapshot_age_secs: number | null
   stale_after_secs: number
+  device_conflicts?: DeviceConflictProcess[]
 }
 
 export type WebKeyAccess = 'read-only' | 'write' | 'power-off'

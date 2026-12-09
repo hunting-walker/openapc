@@ -96,7 +96,11 @@ raw_status=hiddev ac_present=1 discharging=0
 ```
 
 `--probe` is read-only. It does not start the event loop, shut down the host,
-or write UPS settings.
+or write UPS settings. If another process (such as Ubuntu Desktop's `upowerd` or
+`apcupsd`) also holds the UPS device open, `--probe` prints a `warning=` line
+and `openapc-agent` emits a `device_conflict` warning event plus a dashboard
+banner; see [packaging/README.md](packaging/README.md) for desktop `upowerd`
+mitigation notes.
 
 ## Shutdown Safety
 

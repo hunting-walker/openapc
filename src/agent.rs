@@ -26,7 +26,8 @@ pub use runtime::run_agent;
 use runtime::run_agent_with_state;
 #[cfg(test)]
 use runtime::{
-    crossed_upper_percent_threshold, emit_line_state_event, emit_state_events, StateEventContext,
+    crossed_upper_percent_threshold, emit_line_state_event, emit_state_events,
+    DeviceConflictContext, DeviceConflictTracker, StateEventContext,
 };
 
 static SIGNAL_STOP_REQUESTED: std::sync::atomic::AtomicBool =
@@ -370,6 +371,17 @@ where
         &self.active_name
     }
 
+    fn device_path(&self) -> Option<&std::path::Path> {
+        self.inner.as_deref().and_then(UpsDriver::device_path)
+    }
+
+    fn device_conflicts(&self) -> Vec<crate::ups::DeviceConflictProcess> {
+        self.inner
+            .as_deref()
+            .map(UpsDriver::device_conflicts)
+            .unwrap_or_default()
+    }
+
     fn snapshot(&mut self) -> AppResult<UpsSnapshot> {
         let result = self.ensure_connected()?.snapshot();
         if result.is_err() {
@@ -446,6 +458,17 @@ fn print_ups_snapshot(driver: &mut dyn UpsDriver) -> AppResult<()> {
     if let Some(value) = snapshot.raw_status {
         println!("raw_status={value}");
     }
+    let conflicts = crate::ups::normalize_device_conflicts(driver.device_conflicts());
+    if !conflicts.is_empty() {
+        let device_path = driver
+            .device_path()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|| driver.name().to_string());
+        println!(
+            "warning={}",
+            crate::ups::format_device_conflict_message(&device_path, &conflicts)
+        );
+    }
     Ok(())
 }
 
@@ -461,7 +484,9 @@ fn build_serial_ups_driver(config: &AgentConfig) -> AppResult<Box<dyn UpsDriver>
 
     match crate::linux::open_microlink_serial_auto(path, config.serial_baud_rate, None) {
         Ok(translator) => Ok(Box::new(
-            MicroLinkUpsDriver::new("microlink-serial", translator).with_pending_blob(),
+            MicroLinkUpsDriver::new("microlink-serial", translator)
+                .with_device_path(path)
+                .with_pending_blob(),
         )),
         Err(microlink_err) if config.serial_baud_rate.is_none() => {
             match crate::linux::open_upslink_serial(path) {
@@ -1614,5 +1639,194 @@ mod tests {
             self.power_off_delay = Some(delay_secs);
             Ok(())
         }
+    }
+
+    #[test]
+    fn device_conflict_tracker_deduplicates_tracks_changes_and_resolves() {
+        let config = AgentConfig::default();
+        let shared_state = SharedAgentState::new(config);
+        let history = shared_state.event_history();
+        let logger = EventLogger::new(None).with_history(history.clone());
+        let dispatcher = NotificationDispatcher::disabled();
+        let context = DeviceConflictContext {
+            logger: &logger,
+            dispatcher: &dispatcher,
+            shared_state: Some(&shared_state),
+        };
+        let mut tracker = DeviceConflictTracker::default();
+        let t0 = Instant::now();
+        let upower = crate::ups::DeviceConflictProcess {
+            pid: 4242,
+            process_name: "upowerd".to_string(),
+            device_path: "/dev/usb/hiddev0".to_string(),
+        };
+        let apcupsd = crate::ups::DeviceConflictProcess {
+            pid: 5151,
+            process_name: "apcupsd".to_string(),
+            device_path: "/dev/usb/hiddev0".to_string(),
+        };
+
+        assert!(tracker.should_check(t0));
+        tracker
+            .observe(&context, "/dev/usb/hiddev0", Vec::new(), None, t0)
+            .unwrap();
+        assert!(!tracker.should_check(t0 + Duration::from_secs(5)));
+        assert!(tracker.should_check(t0 + Duration::from_secs(30)));
+        assert!(history.recent(10).is_empty());
+
+        tracker
+            .observe(&context, "/dev/usb/hiddev0", vec![upower.clone()], None, t0)
+            .unwrap();
+        assert_eq!(shared_state.device_conflicts(), vec![upower.clone()]);
+        let events = history.recent(10);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, EventKind::DeviceConflict);
+        assert!(events[0].message.contains("upowerd (pid 4242)"));
+
+        // Identical active conflicts should not emit duplicate events.
+        tracker
+            .observe(
+                &context,
+                "/dev/usb/hiddev0",
+                vec![upower.clone()],
+                None,
+                t0 + Duration::from_secs(30),
+            )
+            .unwrap();
+        assert_eq!(history.recent(10).len(), 1);
+
+        // Changed process set should emit an updated warning event.
+        tracker
+            .observe(
+                &context,
+                "/dev/usb/hiddev0",
+                vec![apcupsd.clone(), upower.clone()],
+                None,
+                t0 + Duration::from_secs(60),
+            )
+            .unwrap();
+        assert_eq!(
+            shared_state.device_conflicts(),
+            vec![apcupsd, upower.clone()]
+        );
+        assert_eq!(history.recent(10).len(), 2);
+        assert_eq!(history.recent(10)[1].kind, EventKind::DeviceConflict);
+
+        // Resolving conflicts should clear shared state and emit an info event.
+        tracker
+            .observe(
+                &context,
+                "/dev/usb/hiddev0",
+                Vec::new(),
+                None,
+                t0 + Duration::from_secs(90),
+            )
+            .unwrap();
+        assert!(shared_state.device_conflicts().is_empty());
+        let events = history.recent(10);
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[2].kind, EventKind::Info);
+        assert!(events[2].message.contains("no longer shared"));
+
+        // Reappearing conflict should emit a fresh warning event.
+        tracker
+            .observe(
+                &context,
+                "/dev/usb/hiddev0",
+                vec![upower],
+                None,
+                t0 + Duration::from_secs(120),
+            )
+            .unwrap();
+        assert_eq!(history.recent(10).len(), 4);
+        assert_eq!(history.recent(10)[3].kind, EventKind::DeviceConflict);
+    }
+
+    #[test]
+    fn run_agent_records_device_conflict_and_preserves_state_across_comm_loss() {
+        #[derive(Debug)]
+        struct ConflictTestDriver {
+            step: usize,
+            conflicts: Vec<crate::ups::DeviceConflictProcess>,
+        }
+
+        impl UpsDriver for ConflictTestDriver {
+            fn name(&self) -> &str {
+                "conflict-test"
+            }
+
+            fn device_path(&self) -> Option<&std::path::Path> {
+                Some(std::path::Path::new("/dev/usb/hiddev0"))
+            }
+
+            fn device_conflicts(&self) -> Vec<crate::ups::DeviceConflictProcess> {
+                self.conflicts.clone()
+            }
+
+            fn snapshot(&mut self) -> AppResult<UpsSnapshot> {
+                self.step += 1;
+                if self.step == 2 {
+                    Err(crate::app_error("transient comm loss"))
+                } else {
+                    Ok(UpsSnapshot {
+                        line_state: LineState::Online,
+                        ..UpsSnapshot::default()
+                    })
+                }
+            }
+        }
+
+        let config = AgentConfig {
+            poll_interval_secs: 5,
+            ..AgentConfig::default()
+        };
+        let shared_state = SharedAgentState::new(config.clone());
+        let logger = EventLogger::new(None).with_history(shared_state.event_history());
+        let conflict = crate::ups::DeviceConflictProcess {
+            pid: 777,
+            process_name: "upowerd".to_string(),
+            device_path: "/dev/usb/hiddev0".to_string(),
+        };
+
+        run_agent_with_state(
+            config,
+            ConflictTestDriver {
+                step: 0,
+                conflicts: vec![conflict.clone()],
+            },
+            logger,
+            Notifier::disabled(),
+            NotifyTarget::Users(Vec::new()),
+            true,
+            Some(shared_state.clone()),
+            NotificationDispatcher::disabled(),
+        )
+        .expect("single iteration with conflict succeeds");
+
+        assert_eq!(shared_state.device_conflicts(), vec![conflict]);
+        let events = shared_state.event_history().recent(10);
+        assert!(events
+            .iter()
+            .any(|event| event.kind == EventKind::DeviceConflict
+                && event.message.contains("upowerd (pid 777)")));
+
+        // Verify a comm-loss iteration via --once does not clear existing conflicts.
+        let logger2 = EventLogger::new(None).with_history(shared_state.event_history());
+        let err = run_agent_with_state(
+            AgentConfig::default(),
+            ConflictTestDriver {
+                step: 1,
+                conflicts: Vec::new(),
+            },
+            logger2,
+            Notifier::disabled(),
+            NotifyTarget::Users(Vec::new()),
+            true,
+            Some(shared_state.clone()),
+            NotificationDispatcher::disabled(),
+        )
+        .expect_err("step 2 triggers comm loss");
+        assert!(err.to_string().contains("transient comm loss"));
+        assert_eq!(shared_state.device_conflicts().len(), 1);
     }
 }

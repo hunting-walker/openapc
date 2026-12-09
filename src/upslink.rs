@@ -1,4 +1,5 @@
 use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,6 +27,7 @@ pub struct UpsLinkDriver<T> {
     write_delay_ms: u64,
     response_timeout_ms: u64,
     smart_mode_checked: bool,
+    device_path: Option<PathBuf>,
 }
 
 impl<T: Read + Write> UpsLinkDriver<T> {
@@ -36,7 +38,13 @@ impl<T: Read + Write> UpsLinkDriver<T> {
             write_delay_ms: UPSLINK_WRITE_DELAY_MS,
             response_timeout_ms: UPSLINK_READ_TIMEOUT_MS,
             smart_mode_checked: false,
+            device_path: None,
         }
+    }
+
+    pub fn with_device_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.device_path = Some(path.into());
+        self
     }
 
     pub fn with_timing(mut self, write_delay_ms: u64, response_timeout_ms: u64) -> Self {
@@ -107,6 +115,10 @@ impl<T: Read + Write> UpsLinkDriver<T> {
 impl<T: Read + Write> UpsDriver for UpsLinkDriver<T> {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn device_path(&self) -> Option<&Path> {
+        self.device_path.as_deref()
     }
 
     fn snapshot(&mut self) -> AppResult<UpsSnapshot> {

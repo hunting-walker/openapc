@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::io::{Read, Write};
+use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
@@ -28,6 +29,9 @@ pub trait DeviceTranslator {
     fn write_single_byte_command(&mut self, command: u8) -> AppResult<bool>;
     fn write_multi_byte_message(&mut self, message: &MultiByteMessage) -> AppResult<bool>;
     fn delay_between_write_and_read_ms(&self) -> u64;
+    fn device_path(&self) -> Option<&Path> {
+        None
+    }
 }
 
 impl<T: DeviceTranslator + ?Sized> DeviceTranslator for Box<T> {
@@ -61,6 +65,10 @@ impl<T: DeviceTranslator + ?Sized> DeviceTranslator for Box<T> {
 
     fn delay_between_write_and_read_ms(&self) -> u64 {
         (**self).delay_between_write_and_read_ms()
+    }
+
+    fn device_path(&self) -> Option<&Path> {
+        (**self).device_path()
     }
 }
 
@@ -129,6 +137,10 @@ impl<T: DeviceTranslator> DeviceTranslator for BufferedDeviceTranslator<T> {
 
     fn delay_between_write_and_read_ms(&self) -> u64 {
         self.inner.delay_between_write_and_read_ms()
+    }
+
+    fn device_path(&self) -> Option<&Path> {
+        self.inner.device_path()
     }
 }
 

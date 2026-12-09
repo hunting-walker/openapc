@@ -1,7 +1,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::raw::{c_int, c_short, c_uint, c_ulong, c_void};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -12,7 +12,10 @@ use crate::microlink::{
     SerialStreamTranslator, DEFAULT_SERIAL_DELAY_MS, HIGH_SERIAL_BAUD_RATE, LOW_SERIAL_BAUD_RATE,
     NAK,
 };
-use crate::ups::{LineState, UpsDriver, UpsSnapshot};
+use crate::ups::{
+    normalize_device_conflicts, should_ignore_conflict_process, DeviceConflictProcess, LineState,
+    UpsDriver, UpsSnapshot,
+};
 use crate::upslink::{UpsLinkDriver, UPSLINK_SERIAL_BAUD_RATE};
 use crate::{app_error, AppResult};
 
@@ -301,9 +304,10 @@ pub fn open_microlink_serial_auto(
 }
 
 pub fn open_upslink_serial(path: impl AsRef<Path>) -> AppResult<UpsLinkDriver<LinuxSerialPort>> {
+    let path = path.as_ref();
     let stream = LinuxSerialPort::open(path, UPSLINK_SERIAL_BAUD_RATE, 100)?;
     stream.flush_input_output()?;
-    let mut driver = UpsLinkDriver::new("upslink-serial", stream);
+    let mut driver = UpsLinkDriver::new("upslink-serial", stream).with_device_path(path);
     driver.probe_smart_mode()?;
     Ok(driver)
 }
@@ -359,6 +363,7 @@ fn sleep_after_link_write(delay_ms: u64) {
 #[derive(Debug)]
 pub struct HidrawMicroLinkTranslator {
     file: File,
+    device_path: PathBuf,
     row_length: usize,
     report_id: u8,
     report_size: usize,
@@ -374,6 +379,7 @@ impl HidrawMicroLinkTranslator {
             ));
         }
 
+        let path = path.as_ref();
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -382,6 +388,7 @@ impl HidrawMicroLinkTranslator {
 
         Ok(Self {
             file,
+            device_path: path.to_path_buf(),
             row_length: crate::microlink::DEFAULT_ROW_SIZE,
             report_id,
             report_size,
@@ -473,11 +480,16 @@ impl DeviceTranslator for HidrawMicroLinkTranslator {
     fn delay_between_write_and_read_ms(&self) -> u64 {
         0
     }
+
+    fn device_path(&self) -> Option<&Path> {
+        Some(&self.device_path)
+    }
 }
 
 #[derive(Debug)]
 pub struct HiddevMicroLinkTranslator {
     file: File,
+    device_path: PathBuf,
     row_length: usize,
     input_report_id: u8,
     output_report_id: u8,
@@ -498,6 +510,7 @@ impl HiddevMicroLinkTranslator {
             ));
         }
 
+        let path = path.as_ref();
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -506,6 +519,7 @@ impl HiddevMicroLinkTranslator {
 
         Ok(Self {
             file,
+            device_path: path.to_path_buf(),
             row_length: crate::microlink::DEFAULT_ROW_SIZE,
             input_report_id: APC_HIDDEV_DEFAULT_INPUT_REPORT_ID,
             output_report_id,
@@ -657,6 +671,10 @@ impl DeviceTranslator for HiddevMicroLinkTranslator {
     fn delay_between_write_and_read_ms(&self) -> u64 {
         0
     }
+
+    fn device_path(&self) -> Option<&Path> {
+        Some(&self.device_path)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -750,6 +768,7 @@ impl HiddevUsageLocation {
 #[derive(Debug)]
 pub struct HiddevStandardUpsDriver {
     file: File,
+    device_path: PathBuf,
     usages: Vec<HiddevUsageLocation>,
     model: Option<String>,
     serial: Option<String>,
@@ -783,6 +802,7 @@ impl HiddevStandardUpsDriver {
 
         Ok(Self {
             file,
+            device_path: path.to_path_buf(),
             usages,
             model: hiddev_usb_sysfs_value(path, "product"),
             serial: hiddev_usb_sysfs_value(path, "serial"),
@@ -1030,6 +1050,10 @@ impl HiddevStandardUpsDriver {
 impl UpsDriver for HiddevStandardUpsDriver {
     fn name(&self) -> &str {
         "hiddev-usb"
+    }
+
+    fn device_path(&self) -> Option<&Path> {
+        Some(&self.device_path)
     }
 
     fn schedule_power_off(&mut self, delay_secs: u64) -> AppResult<()> {
@@ -1432,8 +1456,195 @@ fn first_hiddev_state_read_error<'a>(
 fn is_hiddev_path(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
-        .map(|name| name.starts_with("hiddev"))
-        .unwrap_or(false)
+        .is_some_and(|name| name.starts_with("hiddev"))
+}
+
+fn is_hidraw_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("hidraw"))
+}
+
+pub fn find_device_conflicts(device_path: &Path) -> Vec<DeviceConflictProcess> {
+    find_device_conflicts_in_proc(Path::new("/proc"), device_path, std::process::id())
+}
+
+#[derive(Debug)]
+struct TargetDeviceId {
+    display_path: String,
+    raw_path: PathBuf,
+    canonical_path: Option<PathBuf>,
+    char_rdev: Option<u64>,
+}
+
+fn related_ups_device_paths(device_path: &Path) -> Vec<PathBuf> {
+    let mut paths = vec![device_path.to_path_buf()];
+    if is_hiddev_path(device_path) {
+        if let Some(device) = device_path.file_name().and_then(|name| name.to_str()) {
+            if let Ok(interface_path) =
+                fs::canonicalize(Path::new("/sys/class/usbmisc").join(device).join("device"))
+            {
+                if let Ok(entries) = fs::read_dir("/sys/class/hidraw") {
+                    for entry in entries.flatten() {
+                        let Ok(hid_device) = fs::canonicalize(entry.path().join("device")) else {
+                            continue;
+                        };
+                        if hid_device.parent() == Some(interface_path.as_path()) {
+                            let candidate = Path::new("/dev").join(entry.file_name());
+                            if !paths.contains(&candidate) {
+                                paths.push(candidate);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if is_hidraw_path(device_path) {
+        if let Some(device) = device_path.file_name().and_then(|name| name.to_str()) {
+            if let Ok(hid_device) =
+                fs::canonicalize(Path::new("/sys/class/hidraw").join(device).join("device"))
+            {
+                if let Some(interface_path) = hid_device.parent() {
+                    if let Ok(entries) = fs::read_dir("/sys/class/usbmisc") {
+                        for entry in entries.flatten() {
+                            let file_name = entry.file_name();
+                            if !file_name.to_string_lossy().starts_with("hiddev") {
+                                continue;
+                            }
+                            let Ok(usbmisc_device) = fs::canonicalize(entry.path().join("device"))
+                            else {
+                                continue;
+                            };
+                            if usbmisc_device == interface_path {
+                                for root in [Path::new("/dev/usb"), Path::new("/dev")] {
+                                    let candidate = root.join(&file_name);
+                                    if candidate.exists() && !paths.contains(&candidate) {
+                                        paths.push(candidate);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    paths
+}
+
+fn char_device_rdev(path: &Path) -> Option<u64> {
+    let metadata = fs::metadata(path).ok()?;
+    if metadata.file_type().is_char_device() {
+        Some(metadata.rdev())
+    } else {
+        None
+    }
+}
+
+fn is_candidate_device_link(path: &Path) -> bool {
+    let Some(text) = path.to_str() else {
+        return false;
+    };
+    if !text.starts_with("/dev/") || text.ends_with(" (deleted)") {
+        return false;
+    }
+    if matches!(
+        text,
+        "/dev/null" | "/dev/zero" | "/dev/full" | "/dev/random" | "/dev/urandom" | "/dev/tty"
+    ) {
+        return false;
+    }
+    !text.starts_with("/dev/pts/")
+        && !text.starts_with("/dev/shm/")
+        && !text.starts_with("/dev/mqueue/")
+        && !text.starts_with("/dev/dri/")
+        && !text.starts_with("/dev/snd/")
+}
+
+fn find_device_conflicts_in_proc(
+    proc_root: &Path,
+    device_path: &Path,
+    self_pid: u32,
+) -> Vec<DeviceConflictProcess> {
+    let targets: Vec<TargetDeviceId> = related_ups_device_paths(device_path)
+        .into_iter()
+        .map(|raw_path| {
+            let display_path = raw_path.to_string_lossy().into_owned();
+            let canonical_path = fs::canonicalize(&raw_path).ok();
+            let char_rdev = char_device_rdev(&raw_path);
+            TargetDeviceId {
+                display_path,
+                raw_path,
+                canonical_path,
+                char_rdev,
+            }
+        })
+        .collect();
+    let any_target_rdev = targets.iter().any(|target| target.char_rdev.is_some());
+
+    let Ok(proc_entries) = fs::read_dir(proc_root) else {
+        return Vec::new();
+    };
+
+    let mut conflicts = Vec::new();
+    for entry in proc_entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == self_pid {
+            continue;
+        }
+
+        let pid_dir = entry.path();
+        let process_name = fs::read_to_string(pid_dir.join("comm"))
+            .ok()
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| "unknown".to_string());
+        if should_ignore_conflict_process(pid, &process_name, self_pid) {
+            continue;
+        }
+
+        let Ok(fd_entries) = fs::read_dir(pid_dir.join("fd")) else {
+            continue;
+        };
+        for fd_entry in fd_entries.flatten() {
+            let Ok(link_target) = fs::read_link(fd_entry.path()) else {
+                continue;
+            };
+            let mut matched_target = targets.iter().find(|target| {
+                link_target == target.raw_path
+                    || target
+                        .canonical_path
+                        .as_ref()
+                        .is_some_and(|canonical| link_target == *canonical)
+            });
+
+            if matched_target.is_none() && any_target_rdev && is_candidate_device_link(&link_target)
+            {
+                if let Some(link_rdev) = char_device_rdev(&link_target) {
+                    matched_target = targets
+                        .iter()
+                        .find(|target| target.char_rdev == Some(link_rdev));
+                }
+            }
+
+            if let Some(target) = matched_target {
+                conflicts.push(DeviceConflictProcess {
+                    pid,
+                    process_name: process_name.clone(),
+                    device_path: target.display_path.clone(),
+                });
+                break;
+            }
+        }
+    }
+
+    normalize_device_conflicts(conflicts)
 }
 
 fn build_hiddev_output_usages(report_id: u8, payload: &[u8]) -> AppResult<HiddevUsageRefMulti> {
@@ -1654,5 +1865,57 @@ mod tests {
             first_hiddev_state_read_error(&err, &ok).to_string(),
             "stale hiddev fd"
         );
+    }
+
+    #[test]
+    fn finds_device_conflicts_in_proc_and_skips_self_and_upsctl() {
+        let root =
+            std::env::temp_dir().join(format!("openapc-proc-conflicts-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let proc_root = root.join("proc");
+        let dev_dir = root.join("dev");
+        fs::create_dir_all(&dev_dir).unwrap();
+        let target_dev = dev_dir.join("hiddev0");
+        fs::write(&target_dev, b"").unwrap();
+        let other_dev = dev_dir.join("null");
+        fs::write(&other_dev, b"").unwrap();
+
+        let create_proc = |pid: u32, comm: &str, fd_targets: &[&Path]| {
+            let fd_dir = proc_root.join(pid.to_string()).join("fd");
+            fs::create_dir_all(&fd_dir).unwrap();
+            fs::write(
+                proc_root.join(pid.to_string()).join("comm"),
+                format!("{comm}\n"),
+            )
+            .unwrap();
+            for (index, target) in fd_targets.iter().enumerate() {
+                std::os::unix::fs::symlink(target, fd_dir.join(index.to_string())).unwrap();
+            }
+        };
+
+        create_proc(100, "openapc-agent", &[&target_dev]);
+        create_proc(101, "openapc-upsctl", &[&target_dev]);
+        create_proc(102, "upowerd", &[&other_dev, &target_dev]);
+        create_proc(103, "apcupsd", &[&target_dev]);
+        create_proc(104, "systemd-journal", &[&other_dev]);
+
+        let conflicts = find_device_conflicts_in_proc(&proc_root, &target_dev, 100);
+        assert_eq!(
+            conflicts,
+            vec![
+                DeviceConflictProcess {
+                    pid: 103,
+                    process_name: "apcupsd".to_string(),
+                    device_path: target_dev.to_string_lossy().into_owned(),
+                },
+                DeviceConflictProcess {
+                    pid: 102,
+                    process_name: "upowerd".to_string(),
+                    device_path: target_dev.to_string_lossy().into_owned(),
+                },
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

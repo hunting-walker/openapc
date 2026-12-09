@@ -1,6 +1,6 @@
 use std::fmt;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
@@ -72,9 +72,99 @@ impl Default for UpsSnapshot {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+pub struct DeviceConflictProcess {
+    pub pid: u32,
+    pub process_name: String,
+    pub device_path: String,
+}
+
+pub fn should_ignore_conflict_process(pid: u32, process_name: &str, self_pid: u32) -> bool {
+    pid == self_pid || process_name.trim() == "openapc-upsctl"
+}
+
+pub fn normalize_device_conflicts(
+    mut conflicts: Vec<DeviceConflictProcess>,
+) -> Vec<DeviceConflictProcess> {
+    conflicts.sort_by(|left, right| {
+        left.pid
+            .cmp(&right.pid)
+            .then_with(|| left.device_path.cmp(&right.device_path))
+            .then_with(|| left.process_name.cmp(&right.process_name))
+    });
+    conflicts.dedup_by_key(|conflict| conflict.pid);
+    conflicts.sort_by(|left, right| {
+        left.process_name
+            .cmp(&right.process_name)
+            .then_with(|| left.pid.cmp(&right.pid))
+            .then_with(|| left.device_path.cmp(&right.device_path))
+    });
+    conflicts
+}
+
+pub fn format_device_conflict_message(
+    device_path: &str,
+    conflicts: &[DeviceConflictProcess],
+) -> String {
+    let list = conflicts
+        .iter()
+        .map(|conflict| {
+            if conflict.device_path == device_path {
+                format!("{} (pid {})", conflict.process_name, conflict.pid)
+            } else {
+                format!(
+                    "{} (pid {}) on {}",
+                    conflict.process_name, conflict.pid, conflict.device_path
+                )
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    if conflicts
+        .iter()
+        .any(|conflict| conflict.process_name.eq_ignore_ascii_case("upowerd"))
+    {
+        format!(
+            "UPS device {device_path} is also open in another process: {list}. UPower can treat this UPS as a system battery and trigger automatic desktop suspend/hibernate or leave HID status stale; disable UPower handling for this UPS or mask system sleep targets."
+        )
+    } else {
+        format!(
+            "UPS device {device_path} is also open in another process: {list}. Concurrent UPS access can cause stale status or conflicting power actions."
+        )
+    }
+}
+
+pub fn format_device_conflict_resolved_message(device_path: &str) -> String {
+    format!("UPS device {device_path} is no longer shared with other processes")
+}
+
+pub fn detect_device_conflicts(device_path: &Path) -> Vec<DeviceConflictProcess> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::find_device_conflicts(device_path)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = device_path;
+        Vec::new()
+    }
+}
+
 pub trait UpsDriver {
     fn name(&self) -> &str;
     fn snapshot(&mut self) -> AppResult<UpsSnapshot>;
+
+    fn device_path(&self) -> Option<&Path> {
+        None
+    }
+
+    fn device_conflicts(&self) -> Vec<DeviceConflictProcess> {
+        let Some(path) = self.device_path() else {
+            return Vec::new();
+        };
+        detect_device_conflicts(path)
+    }
 
     fn schedule_power_off(&mut self, _delay_secs: u64) -> AppResult<()> {
         Err(app_error(format!(
@@ -91,6 +181,14 @@ impl<T: UpsDriver + ?Sized> UpsDriver for Box<T> {
 
     fn snapshot(&mut self) -> AppResult<UpsSnapshot> {
         (**self).snapshot()
+    }
+
+    fn device_path(&self) -> Option<&Path> {
+        (**self).device_path()
+    }
+
+    fn device_conflicts(&self) -> Vec<DeviceConflictProcess> {
+        (**self).device_conflicts()
     }
 
     fn schedule_power_off(&mut self, delay_secs: u64) -> AppResult<()> {
@@ -134,6 +232,7 @@ pub struct MicroLinkUpsDriver<T> {
     reader: MicroLinkBlobReader<T>,
     request_blob_each_snapshot: bool,
     pending_blob: bool,
+    device_path: Option<PathBuf>,
 }
 
 impl<T: DeviceTranslator> MicroLinkUpsDriver<T> {
@@ -143,7 +242,13 @@ impl<T: DeviceTranslator> MicroLinkUpsDriver<T> {
             reader: MicroLinkBlobReader::new(translator),
             request_blob_each_snapshot: true,
             pending_blob: false,
+            device_path: None,
         }
+    }
+
+    pub fn with_device_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.device_path = Some(path.into());
+        self
     }
 
     pub fn without_blob_request(mut self) -> Self {
@@ -185,6 +290,12 @@ fn sleep_after_link_write(delay_ms: u64) {
 impl<T: DeviceTranslator> UpsDriver for MicroLinkUpsDriver<T> {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn device_path(&self) -> Option<&Path> {
+        self.device_path
+            .as_deref()
+            .or_else(|| self.reader.translator().device_path())
     }
 
     fn snapshot(&mut self) -> AppResult<UpsSnapshot> {
@@ -404,6 +515,53 @@ mod tests {
         assert_eq!(line_state_from_status(0x0004), LineState::OnBattery);
         assert_eq!(line_state_from_status(0x0010), LineState::OnBattery);
         assert_eq!(line_state_from_status(0x0000), LineState::Unknown);
+    }
+
+    #[test]
+    fn ignores_self_and_short_lived_upsctl_but_keeps_duplicate_agent() {
+        assert!(should_ignore_conflict_process(42, "openapc-agent", 42));
+        assert!(should_ignore_conflict_process(99, "openapc-upsctl", 42));
+        assert!(!should_ignore_conflict_process(99, "openapc-agent", 42));
+        assert!(!should_ignore_conflict_process(100, "upowerd", 42));
+    }
+
+    #[test]
+    fn normalizes_and_formats_device_conflict_messages() {
+        let normalized = normalize_device_conflicts(vec![
+            DeviceConflictProcess {
+                pid: 200,
+                process_name: "upowerd".to_string(),
+                device_path: "/dev/usb/hiddev0".to_string(),
+            },
+            DeviceConflictProcess {
+                pid: 200,
+                process_name: "upowerd".to_string(),
+                device_path: "/dev/hidraw0".to_string(),
+            },
+            DeviceConflictProcess {
+                pid: 150,
+                process_name: "apcupsd".to_string(),
+                device_path: "/dev/hidraw0".to_string(),
+            },
+        ]);
+        assert_eq!(normalized.len(), 2);
+        assert_eq!(normalized[0].process_name, "apcupsd");
+        assert_eq!(normalized[1].process_name, "upowerd");
+
+        let upower_msg = format_device_conflict_message("/dev/usb/hiddev0", &normalized);
+        assert!(upower_msg.contains("apcupsd (pid 150) on /dev/hidraw0"));
+        assert!(upower_msg.contains("upowerd (pid 200)"));
+        assert!(upower_msg.contains("UPower can treat this UPS as a system battery"));
+        assert!(upower_msg.contains("suspend/hibernate"));
+
+        let generic_msg = format_device_conflict_message("/dev/usb/hiddev0", &normalized[..1]);
+        assert!(generic_msg.contains("apcupsd (pid 150) on /dev/hidraw0"));
+        assert!(generic_msg.contains("Concurrent UPS access"));
+
+        assert_eq!(
+            format_device_conflict_resolved_message("/dev/usb/hiddev0"),
+            "UPS device /dev/usb/hiddev0 is no longer shared with other processes"
+        );
     }
 
     fn snapshot_blob(status: u16) -> Blob {

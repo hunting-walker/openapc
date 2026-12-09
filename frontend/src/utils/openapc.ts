@@ -71,6 +71,7 @@ export function eventIcon(event: EventResponse): string {
     runtime_low: 'i-lucide-clock-alert',
     output_load_high: 'i-lucide-gauge',
     communication_lost: 'i-lucide-wifi-off',
+    device_conflict: 'i-lucide-triangle-alert',
     shutdown_scheduled: 'i-lucide-calendar-clock',
     shutdown_started: 'i-lucide-power',
     runtime_calibration_started: 'i-lucide-battery-charging',
@@ -94,7 +95,7 @@ export function eventKindMatchesFilter(event: EventResponse, filter: EventKindFi
     case 'shutdown':
       return event.kind === 'shutdown_scheduled' || event.kind === 'shutdown_started'
     case 'communication':
-      return event.kind === 'communication_lost'
+      return event.kind === 'communication_lost' || event.kind === 'device_conflict'
     case 'info':
       return event.kind === 'info'
     default:

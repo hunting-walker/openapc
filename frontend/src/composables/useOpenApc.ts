@@ -564,6 +564,25 @@ const _useOpenApc = () => {
       })
     }
 
+    const deviceConflicts = health.value?.device_conflicts ?? []
+    if (deviceConflicts.length > 0) {
+      const processList = deviceConflicts
+        .map(item => `${item.process_name} (pid ${item.pid}) on ${item.device_path}`)
+        .join(', ')
+      const hasUpower = deviceConflicts.some(
+        item => item.process_name.toLowerCase() === 'upowerd'
+      )
+      banners.push({
+        key: 'device-conflict',
+        title: 'UPS device shared with another process',
+        detail: hasUpower
+          ? `${processList}. UPower can treat this UPS as a system battery and trigger automatic desktop suspend/hibernate or stale HID status; disable UPower handling for this UPS or mask system sleep targets.`
+          : `${processList}. Concurrent UPS access can cause stale status or conflicting power actions.`,
+        icon: 'i-lucide-triangle-alert',
+        tone: 'warning'
+      })
+    }
+
     if (snapshotLineState.value === 'unknown' && snapshot.value) {
       banners.push({
         key: 'ups-communication',

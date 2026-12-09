@@ -106,6 +106,12 @@ View logs:
 journalctl -u openapc-agent -f
 ```
 
+### Shared UPS Device Warning (`upowerd` / Desktop Suspend)
+
+On Linux systems, `openapc-agent` and `--probe` check `/proc` to detect if another process (such as `upowerd`, `apcupsd`, or a duplicate `openapc-agent`) has the same UPS device open. When a conflict is found, OpenAPC emits a `device_conflict` warning event, exposes `device_conflicts` on `/api/v1/health`, shows a dashboard warning banner, and prints a `warning=` line in `--probe` output.
+
+On Ubuntu Desktop, `upowerd` often claims USB HID UPS devices by default and can treat them as a system battery, causing GNOME/GDM to trigger automatic suspend on battery idle or leaving UPower's HID status stale. If you see a `upowerd` conflict on a headless or always-on host, mask systemd sleep targets (`sudo systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target`) or exclude the UPS from UPower via a udev override rule.
+
 ## Built-in Frontend & Optional nginx Proxy
 
 The dashboard in `frontend/` can now be served directly by `openapc-agent` on
