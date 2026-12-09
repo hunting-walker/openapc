@@ -4,15 +4,64 @@ umask 022
 
 PACKAGE="${PACKAGE:-openapc}"
 VERSION="${VERSION:-$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n 1 | tr -d '\r')}"
-ARCH="${ARCH:-$(dpkg --print-architecture)}"
+TARGET="${TARGET:-}"
+HOST_ARCH="$(dpkg --print-architecture 2>/dev/null || true)"
+if [ -n "$TARGET" ]; then
+    if [ -z "${ARCH:-}" ]; then
+        case "$TARGET" in
+            x86_64-unknown-linux-gnu) ARCH="amd64" ;;
+            aarch64-unknown-linux-gnu) ARCH="arm64" ;;
+            armv7-unknown-linux-gnueabihf) ARCH="armhf" ;;
+            *)
+                echo "unknown TARGET $TARGET; set ARCH explicitly (for example amd64, arm64, armhf)" >&2
+                exit 1
+                ;;
+        esac
+    fi
+    BUILD_DIR="${BUILD_DIR:-target/$TARGET/release}"
+else
+    ARCH="${ARCH:-${HOST_ARCH:-$(dpkg --print-architecture)}}"
+    BUILD_DIR="${BUILD_DIR:-target/release}"
+fi
 OUT_DIR="${OUT_DIR:-target/deb}"
-BUILD_DIR="${BUILD_DIR:-target/release}"
 BUILD_RELEASE="${BUILD_RELEASE:-1}"
 EMBED_UI="${EMBED_UI:-1}"
 BUILD_FRONTEND="${BUILD_FRONTEND:-1}"
 STRIP_BINARIES="${STRIP_BINARIES:-1}"
 DEPENDS="${DEPENDS:-libc6 (>= 2.34), libgcc-s1 (>= 4.2), init-system-helpers (>= 1.54)}"
 MAINTAINER="${MAINTAINER:-OpenAPC Maintainers <openapc@example.invalid>}"
+
+CROSS_PREFIX="${CROSS_PREFIX:-}"
+REQUIRED_LINKER=""
+INSTALL_HINT=""
+if [ -n "$TARGET" ] && [ -n "$HOST_ARCH" ] && [ "$ARCH" != "$HOST_ARCH" ]; then
+    case "$TARGET" in
+        aarch64-unknown-linux-gnu)
+            CROSS_PREFIX="${CROSS_PREFIX:-aarch64-linux-gnu-}"
+            REQUIRED_LINKER="${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER:-${CROSS_PREFIX}gcc}"
+            INSTALL_HINT="gcc-aarch64-linux-gnu"
+            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="$REQUIRED_LINKER"
+            export CC_aarch64_unknown_linux_gnu="${CC_aarch64_unknown_linux_gnu:-${CROSS_PREFIX}gcc}"
+            export AR_aarch64_unknown_linux_gnu="${AR_aarch64_unknown_linux_gnu:-${CROSS_PREFIX}ar}"
+            ;;
+        armv7-unknown-linux-gnueabihf)
+            CROSS_PREFIX="${CROSS_PREFIX:-arm-linux-gnueabihf-}"
+            REQUIRED_LINKER="${CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER:-${CROSS_PREFIX}gcc}"
+            INSTALL_HINT="gcc-arm-linux-gnueabihf"
+            export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER="$REQUIRED_LINKER"
+            export CC_armv7_unknown_linux_gnueabihf="${CC_armv7_unknown_linux_gnueabihf:-${CROSS_PREFIX}gcc}"
+            export AR_armv7_unknown_linux_gnueabihf="${AR_armv7_unknown_linux_gnueabihf:-${CROSS_PREFIX}ar}"
+            ;;
+        x86_64-unknown-linux-gnu)
+            CROSS_PREFIX="${CROSS_PREFIX:-x86_64-linux-gnu-}"
+            REQUIRED_LINKER="${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER:-${CROSS_PREFIX}gcc}"
+            INSTALL_HINT="gcc-x86-64-linux-gnu"
+            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$REQUIRED_LINKER"
+            export CC_x86_64_unknown_linux_gnu="${CC_x86_64_unknown_linux_gnu:-${CROSS_PREFIX}gcc}"
+            export AR_x86_64_unknown_linux_gnu="${AR_x86_64_unknown_linux_gnu:-${CROSS_PREFIX}ar}"
+            ;;
+    esac
+fi
 
 if [ -n "${SOURCE_DATE_EPOCH:-}" ]; then
     CHANGELOG_DATE="$(date -u -d "@$SOURCE_DATE_EPOCH" -R)"
@@ -38,7 +87,17 @@ if [ "$EMBED_UI" = "1" ] && [ "$BUILD_FRONTEND" = "1" ]; then
 fi
 
 if [ "$BUILD_RELEASE" = "1" ]; then
-    if [ "$EMBED_UI" = "1" ]; then
+    if [ -n "$REQUIRED_LINKER" ] && ! command -v "$REQUIRED_LINKER" >/dev/null 2>&1; then
+        echo "missing cross linker $REQUIRED_LINKER for TARGET=$TARGET; install $INSTALL_HINT (or set CARGO_TARGET_*_LINKER)" >&2
+        exit 1
+    fi
+    if [ -n "$TARGET" ]; then
+        if [ "$EMBED_UI" = "1" ]; then
+            cargo build --release --locked --bins --target "$TARGET" --features embedded-ui
+        else
+            cargo build --release --locked --bins --target "$TARGET"
+        fi
+    elif [ "$EMBED_UI" = "1" ]; then
         cargo build --release --locked --bins --features embedded-ui
     else
         cargo build --release --locked --bins
@@ -68,10 +127,24 @@ install -Dm755 "$BUILD_DIR/openapc-notify" "$PKG_ROOT/usr/bin/openapc-notify"
 install -Dm755 "$BUILD_DIR/openapc-shutdown" "$PKG_ROOT/usr/bin/openapc-shutdown"
 install -Dm755 "$BUILD_DIR/openapc-upsctl" "$PKG_ROOT/usr/bin/openapc-upsctl"
 
-if [ "$STRIP_BINARIES" = "1" ] && command -v strip >/dev/null 2>&1; then
-    for binary in "$PKG_ROOT"/usr/bin/openapc*; do
-        strip --strip-unneeded "$binary" 2>/dev/null || true
-    done
+if [ "$STRIP_BINARIES" = "1" ]; then
+    STRIP_TOOL="${STRIP:-}"
+    if [ -z "$STRIP_TOOL" ]; then
+        if [ -n "$CROSS_PREFIX" ]; then
+            if command -v "${CROSS_PREFIX}strip" >/dev/null 2>&1; then
+                STRIP_TOOL="${CROSS_PREFIX}strip"
+            elif command -v llvm-strip >/dev/null 2>&1; then
+                STRIP_TOOL="llvm-strip"
+            fi
+        elif command -v strip >/dev/null 2>&1; then
+            STRIP_TOOL="strip"
+        fi
+    fi
+    if [ -n "$STRIP_TOOL" ] && command -v "$STRIP_TOOL" >/dev/null 2>&1; then
+        for binary in "$PKG_ROOT"/usr/bin/openapc*; do
+            "$STRIP_TOOL" --strip-unneeded "$binary" 2>/dev/null || true
+        done
+    fi
 fi
 
 install -Dm644 packaging/openapc.toml.example "$PKG_ROOT/etc/openapc/openapc.toml"

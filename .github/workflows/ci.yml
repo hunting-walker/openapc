@@ -9,8 +9,8 @@ permissions:
   contents: read
 
 jobs:
-  verify:
-    name: Build & Test (Frontend, Rust, Packaging)
+  frontend:
+    name: Frontend Lint, Typecheck, Test & Build
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -45,6 +45,27 @@ jobs:
             exit 1
           fi
 
+      - name: Upload built frontend artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+          retention-days: 1
+
+  rust-verify:
+    name: Rust Verify & Native Packaging (amd64)
+    needs: frontend
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built frontend artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -52,6 +73,8 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          key: amd64
 
       - name: Rust formatting, clippy, and tests
         run: |
@@ -64,8 +87,70 @@ jobs:
           sh -n packaging/install.sh packaging/uninstall.sh scripts/build-deb.sh
           bash -n scripts/real-ups-test.sh scripts/ups-restart-test.sh frontend/deploy.sh
 
-      - name: Build and inspect Debian package
+      - name: Build and inspect Debian package (amd64)
         run: |
           BUILD_FRONTEND=0 ./scripts/build-deb.sh
-          dpkg-deb --info target/deb/openapc_*_*.deb
-          dpkg-deb --contents target/deb/openapc_*_*.deb
+          dpkg-deb --info target/deb/openapc_*_amd64.deb
+          dpkg-deb --contents target/deb/openapc_*_amd64.deb
+          readelf -h target/release/openapc-agent | grep -q "X86-64"
+
+  cross-verify:
+    name: Cross-Compile & Packaging (${{ matrix.arch }})
+    needs: frontend
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-unknown-linux-gnu
+            gcc_pkg: gcc-aarch64-linux-gnu
+            elf_machine: AArch64
+          - arch: armhf
+            target: armv7-unknown-linux-gnueabihf
+            gcc_pkg: gcc-arm-linux-gnueabihf
+            elf_machine: ARM
+    env:
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+      CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+      AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+      CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
+      CC_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-gcc
+      AR_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-ar
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built frontend artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+
+      - name: Install cross-compiler toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ${{ matrix.gcc_pkg }}
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.arch }}
+
+      - name: Cross-check with clippy
+        run: cargo clippy --target ${{ matrix.target }} --all-targets --all-features -- -D warnings
+
+      - name: Build and inspect Debian package (${{ matrix.arch }})
+        run: |
+          BUILD_FRONTEND=0 TARGET=${{ matrix.target }} ./scripts/build-deb.sh
+          deb_file="$(ls target/deb/openapc_*_${{ matrix.arch }}.deb | head -n 1)"
+          dpkg-deb --info "$deb_file"
+          arch_field="$(dpkg-deb --field "$deb_file" Architecture)"
+          test "$arch_field" = "${{ matrix.arch }}"
+          readelf -h target/${{ matrix.target }}/release/openapc-agent | grep -q "${{ matrix.elf_machine }}"

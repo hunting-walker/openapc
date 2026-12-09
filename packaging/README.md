@@ -33,6 +33,18 @@ The script builds release binaries, stages a complete package tree in `/tmp`,
 dynamically writes Debian control metadata and maintainer scripts, and writes
 the final release artifact to `target/deb/`.
 
+OpenAPC release packages target Linux `amd64`, `arm64`, and `armhf`. To
+cross-compile a `.deb` package from an `x86_64` Debian/Ubuntu host:
+
+```bash
+sudo apt install gcc-aarch64-linux-gnu   # or gcc-arm-linux-gnueabihf for armhf
+rustup target add aarch64-unknown-linux-gnu
+TARGET=aarch64-unknown-linux-gnu scripts/build-deb.sh
+# or for 32-bit ARM (armhf):
+# rustup target add armv7-unknown-linux-gnueabihf
+# TARGET=armv7-unknown-linux-gnueabihf scripts/build-deb.sh
+```
+
 ## Install
 
 ```bash
@@ -218,10 +230,11 @@ sudo packaging/uninstall.sh --purge
 
 ## Debian Package
 
-After `scripts/build-deb.sh`, install the generated package with:
+After `scripts/build-deb.sh`, install the generated package for your architecture
+(`amd64`, `arm64`, or `armhf`) with:
 
 ```bash
-sudo apt install ./target/deb/openapc_0.1.0_amd64.deb
+sudo apt install ./target/deb/openapc_0.1.0_<arch>.deb
 ```
 
 The `.deb` installs binaries to `/usr/bin`, the config file to

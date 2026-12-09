@@ -504,10 +504,13 @@ Packaging examples are provided under `packaging/`:
   PowerChute's familiar `127.0.0.1:6547` and uses systemd `LoadCredential` for
   the bearer token.
 
-Build a local release artifact `.deb` with:
+Build a local release artifact `.deb` (supports native builds as well as Linux
+`amd64`, `arm64`, and `armhf` cross-builds via `TARGET=...`):
 
 ```bash
 scripts/build-deb.sh
+# TARGET=aarch64-unknown-linux-gnu scripts/build-deb.sh
+# TARGET=armv7-unknown-linux-gnueabihf scripts/build-deb.sh
 ```
 
 ## Next Work

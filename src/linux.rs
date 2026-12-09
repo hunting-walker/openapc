@@ -1918,4 +1918,50 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn c_abi_struct_sizes_match_linux_ioctl_definitions() {
+        assert_eq!(std::mem::size_of::<Termios>(), 60);
+        assert_eq!(std::mem::size_of::<PollFd>(), 8);
+        assert_eq!(std::mem::size_of::<HiddevEvent>(), 8);
+        assert_eq!(std::mem::size_of::<HiddevDevInfo>(), 0x1c);
+        assert_eq!(std::mem::size_of::<HiddevReportInfo>(), 0x0c);
+        assert_eq!(std::mem::size_of::<HiddevFieldInfo>(), 0x38);
+        assert_eq!(std::mem::size_of::<HiddevUsageRef>(), 0x18);
+        assert_eq!(std::mem::size_of::<HiddevUsageRefMulti>(), 0x101c);
+
+        let ioctl_size = |request: c_ulong| ((request >> 16) & 0x3fff) as usize;
+        assert_eq!(
+            ioctl_size(HIDIOCGDEVINFO),
+            std::mem::size_of::<HiddevDevInfo>()
+        );
+        assert_eq!(
+            ioctl_size(HIDIOCSREPORT),
+            std::mem::size_of::<HiddevReportInfo>()
+        );
+        assert_eq!(
+            ioctl_size(HIDIOCGREPORTINFO),
+            std::mem::size_of::<HiddevReportInfo>()
+        );
+        assert_eq!(
+            ioctl_size(HIDIOCGFIELDINFO),
+            std::mem::size_of::<HiddevFieldInfo>()
+        );
+        assert_eq!(
+            ioctl_size(HIDIOCGUSAGE),
+            std::mem::size_of::<HiddevUsageRef>()
+        );
+        assert_eq!(
+            ioctl_size(HIDIOCSUSAGE),
+            std::mem::size_of::<HiddevUsageRef>()
+        );
+        assert_eq!(
+            ioctl_size(HIDIOCGUCODE),
+            std::mem::size_of::<HiddevUsageRef>()
+        );
+        assert_eq!(
+            ioctl_size(HIDIOCSUSAGES),
+            std::mem::size_of::<HiddevUsageRefMulti>()
+        );
+    }
 }
