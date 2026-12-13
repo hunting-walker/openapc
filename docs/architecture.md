@@ -66,6 +66,7 @@ src/
 ├── notify/
 │   ├── command.rs            Timeout-enforced command hooks (concurrent stderr drain, PGID kill)
 │   ├── email.rs              SMTP / STARTTLS / SMTPS delivery via `lettre` (`rustls`)
+│   ├── proxy.rs              SOCKS5 (`socks5://` / `socks5h://`) client builder, TCP dialer & SMTP bridge
 │   ├── webhook.rs            HTTP webhook delivery and non-WeCom platform presets
 │   ├── wecom.rs              Shared WeCom payload builders and API response validation
 │   └── wecom_app.rs          WeCom self-built app `gettoken` cache + `message/send` client

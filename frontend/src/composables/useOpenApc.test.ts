@@ -209,9 +209,28 @@ describe('useOpenApc', () => {
     store.authSession.value.can_write = true
     store.notifyDefaultsDraft.hostname = 'nas-02'
     store.notifyDefaultsDraft.timeout_secs = '12'
+    store.notifyDefaultsDraft.proxy = 'http://invalid-proxy:8080'
+    const invalidProxySave = await store.saveNotifySettings()
+    expect(invalidProxySave).toBe(false)
+    expect(store.error.value).toContain('socks5://')
+
+    store.notifyDefaultsDraft.proxy = 'socks5h://u1:p1@127.0.0.1:1080'
     const savedDefaults = await store.saveNotifySettings()
     expect(savedDefaults).toBe(true)
     expect(countRequests(fetchMock, '/api/v1/notify/settings')).toBe(1)
+    const settingsCall = fetchMock.mock.calls.find(call => String(call[0]) === '/api/v1/notify/settings')
+    const settingsBody = JSON.parse(String((settingsCall?.[1] as RequestInit | undefined)?.body ?? '{}'))
+    expect(settingsBody.proxy).toBe('socks5h://u1:p1@127.0.0.1:1080')
+    expect(store.notifyDefaultsDraft.proxy).toBe('')
+
+    store.notifyDefaultsDraft.clear_proxy = true
+    const clearedDefaults = await store.saveNotifySettings()
+    expect(clearedDefaults).toBe(true)
+    const settingsCalls = fetchMock.mock.calls
+      .filter(call => String(call[0]) === '/api/v1/notify/settings')
+    const clearSettingsCall = settingsCalls[settingsCalls.length - 1]
+    const clearSettingsBody = JSON.parse(String((clearSettingsCall?.[1] as RequestInit | undefined)?.body ?? '{}'))
+    expect(clearSettingsBody.clear_proxy).toBe(true)
 
     const added = await store.createNotifyChannel({
       name: 'feishu',
@@ -220,6 +239,7 @@ describe('useOpenApc', () => {
       events: ['on_battery', 'online'],
       timeout_secs: null,
       cooldown_secs: 30,
+      proxy: 'direct',
       webhook: {
         preset: 'feishu',
         url: 'https://open.feishu.cn/open-apis/bot/v2/hook/test'
@@ -235,6 +255,7 @@ describe('useOpenApc', () => {
       events: ['on_battery', 'online'],
       timeout_secs: 10,
       cooldown_secs: 60,
+      proxy: 'socks5://127.0.0.1:1080',
       wecom_app: {
         corpid: 'ww123456',
         corpsecret: 'app-secret',
@@ -257,6 +278,10 @@ describe('useOpenApc', () => {
       timeout_secs: 10,
       cooldown_secs: 60,
       effective_cooldown_secs: 60,
+      proxy_configured: true,
+      proxy_source: 'inline',
+      proxy_file: null,
+      proxy_preview: 'socks5://127.0.0.1:1080',
       webhook: null,
       wecom_app: {
         corpid: 'ww123456',
@@ -285,6 +310,8 @@ describe('useOpenApc', () => {
     expect(toggleBody.wecom_app.corpid).toBe('ww123456')
     expect(toggleBody.wecom_app.corpsecret).toBeUndefined()
     expect(toggleBody.wecom_app.card_url).toBe('https://nas.example.com/ups')
+    expect(toggleBody.proxy).toBeUndefined()
+    expect(toggleBody.clear_proxy).toBeUndefined()
 
     const toggledWeComCardWebhook = await store.toggleNotifyChannel({
       name: 'wecom-card',
@@ -941,6 +968,10 @@ function mockNotifyManagementResponse() {
     effective_hostname: 'nas-01',
     timeout_secs: 8,
     cooldown_secs: 60,
+    proxy_configured: false,
+    proxy_source: 'none',
+    proxy_file: null,
+    proxy_preview: null,
     persisted: true,
     available_events: ['online', 'on_battery', 'low_battery'],
     default_events: ['online', 'on_battery', 'low_battery'],
@@ -957,6 +988,10 @@ function mockNotifyManagementResponse() {
       timeout_secs: null,
       cooldown_secs: 60,
       effective_cooldown_secs: 60,
+      proxy_configured: false,
+      proxy_source: 'none',
+      proxy_file: null,
+      proxy_preview: null,
       webhook: {
         preset: 'feishu',
         url_configured: true,

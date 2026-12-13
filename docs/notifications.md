@@ -23,7 +23,7 @@ config_file = "/etc/openapc/notifications.toml"
 
 - Changes made in the Web UI (**Settings → Notifications**) or via `/api/v1/notify/*` are persisted atomically to `notifications.toml` with mode `0600` and take effect immediately without restarting `openapc-agent`.
 - If `config_file` is omitted, inline `[[notify.*]]` tables in `openapc.toml` remain supported for backward compatibility (but cannot be mixed with `config_file`).
-- For security, `url_file`, `bearer_token_file`, `corpsecret_file`, `password_file`, and `[[commands]]` hooks can only be created or modified directly in local host TOML files (rejected with `403 Forbidden` over HTTP).
+- For security, `url_file`, `bearer_token_file`, `corpsecret_file`, `password_file`, `proxy_file`, and `[[commands]]` hooks can only be created or modified directly in local host TOML files (rejected with `403 Forbidden` over HTTP).
 
 ---
 
@@ -40,7 +40,25 @@ timeout_secs = 8
 
 # Default per-(channel, event) cooldown in seconds (0 disables)
 cooldown_secs = 60
+
+# Optional default SOCKS5 proxy for external network channels
+# proxy = "socks5h://127.0.0.1:1080"
+# proxy_file = "/etc/openapc/notify/socks5.proxy"
 ```
+
+### SOCKS5 Proxy Support
+
+External network channels (`[[webhooks]]`, `[[wecom_apps]]`, and `[[emails]]`) support routing through a SOCKS5 proxy. Local `[[commands]]` hooks run directly on the host without proxy injection.
+
+- **Schemes**:
+  - `socks5://[user:pass@]host[:port]` — resolves target hostnames locally, then tunnels through SOCKS5.
+  - `socks5h://[user:pass@]host[:port]` — sends target hostnames to the SOCKS5 proxy for remote DNS resolution.
+  - Default port is `1080` when omitted. Optional RFC 1929 `user:pass` authentication is supported (each up to 255 bytes; percent-encoded characters in URLs are decoded).
+- **Precedence & Direct Bypass**:
+  - Per-channel `proxy_file` > per-channel `proxy` > global `proxy_file` > global `proxy`.
+  - Any `[[webhooks]]`, `[[wecom_apps]]`, or `[[emails]]` channel can set `proxy = "direct"` (or `"none"`) to bypass the global default proxy (and system proxy env vars for HTTP channels). `"direct"` is not valid for the global `proxy` setting.
+- **SMTP TLS via SOCKS5**: `[[emails]]` tunnels TCP through SOCKS5 while continuing to verify TLS/STARTTLS certificates against the configured SMTP `host`.
+- **Credential Privacy**: Raw proxy URLs and passwords are never returned by `/api/v1/config` or `/api/v1/notify/config` (only masked previews such as `socks5h://***@host:1080` or `"direct"` are exposed), and `proxy_file` paths are locked to host TOML files (`403 Forbidden` over HTTP).
 
 When `events` is omitted on a channel, it subscribes to the **8 default events**:
 

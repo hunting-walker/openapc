@@ -1,25 +1,23 @@
 use std::time::Duration;
 
-use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde_json::{json, Value};
 
 use crate::config::{WebhookNotifyConfig, WebhookPreset};
 use crate::{app_error, AppResult};
 
+use super::proxy::{self, EffectiveNotifyProxy};
 use super::{read_secret_file, wecom, NotificationPayload};
 
 pub(super) fn send_webhook(
     config: &WebhookNotifyConfig,
     payload: &NotificationPayload,
     timeout: Duration,
+    proxy: &EffectiveNotifyProxy,
 ) -> AppResult<()> {
     let url = resolve_webhook_url(config)?;
     let bearer_token = resolve_bearer_token(config)?;
-    let client = Client::builder()
-        .timeout(timeout)
-        .build()
-        .map_err(|err| app_error(format!("failed to create webhook HTTP client: {err}")))?;
+    let client = proxy::build_http_client(timeout, proxy, "webhook")?;
 
     let mut headers = HeaderMap::new();
     for (name, value) in &config.headers {
@@ -64,9 +62,10 @@ pub(super) fn send_webhook(
         }
     };
 
-    let response = request
-        .send()
-        .map_err(|err| app_error(format!("webhook request failed: {}", err.without_url())))?;
+    let response = request.send().map_err(|err| {
+        let sanitized = proxy::sanitize_proxy_error(&err.without_url().to_string(), proxy);
+        app_error(format!("webhook request failed: {sanitized}"))
+    })?;
 
     let status = response.status();
     let text = response.text().unwrap_or_default();
@@ -300,6 +299,8 @@ mod tests {
             chat_id: Some("12345".to_string()),
             card_url: None,
             headers: BTreeMap::new(),
+            proxy: None,
+            proxy_file: None,
             events: vec![EventKind::OnBattery],
             timeout_secs: Some(5),
             cooldown_secs: Some(0),
@@ -375,7 +376,13 @@ mod tests {
 
         let cfg = sample_config(WebhookPreset::Generic, format!("http://{addr}/notify"));
         let payload = sample_payload();
-        send_webhook(&cfg, &payload, Duration::from_secs(3)).expect("first webhook succeeds");
+        send_webhook(
+            &cfg,
+            &payload,
+            Duration::from_secs(3),
+            &EffectiveNotifyProxy::Default,
+        )
+        .expect("first webhook succeeds");
         let captured = rx.recv().expect("captured request");
         assert!(captured
             .to_ascii_lowercase()
@@ -383,8 +390,13 @@ mod tests {
         assert!(captured.contains("\"event\":\"on_battery\""));
         assert!(captured.contains("\"battery_capacity_percent\":82"));
 
-        let err = send_webhook(&cfg, &payload, Duration::from_secs(3))
-            .expect_err("second webhook should fail with 500");
+        let err = send_webhook(
+            &cfg,
+            &payload,
+            Duration::from_secs(3),
+            &EffectiveNotifyProxy::Default,
+        )
+        .expect_err("second webhook should fail with 500");
         assert!(err.to_string().contains("500"));
         let _ = rx.recv();
         handle.join().expect("join mock webhook server");
@@ -480,10 +492,75 @@ mod tests {
         });
 
         let cfg = sample_config(WebhookPreset::WeCom, format!("http://{addr}/webhook/send"));
-        let err = send_webhook(&cfg, &sample_payload(), Duration::from_secs(3))
-            .expect_err("nonzero errcode must fail");
+        let err = send_webhook(
+            &cfg,
+            &sample_payload(),
+            Duration::from_secs(3),
+            &EffectiveNotifyProxy::Default,
+        )
+        .expect_err("nonzero errcode must fail");
         assert!(err.to_string().contains("93000"));
         handle.join().expect("join mock wecom server");
+    }
+
+    #[test]
+    fn delivers_webhook_through_socks5_proxy_and_masks_auth_errors() {
+        let http_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock webhook");
+        let http_addr = http_listener.local_addr().expect("mock webhook addr");
+        let (tx, rx) = mpsc::channel();
+
+        let http_handle = thread::spawn(move || {
+            let (mut stream, _) = http_listener.accept().expect("accept webhook via socks5");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .expect("set read timeout");
+            let req = read_full_http_request(&mut stream);
+            tx.send(req).expect("send captured request");
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+            stream.write_all(resp.as_bytes()).expect("write response");
+        });
+
+        let socks = super::proxy::test_socks5::MockSocks5Server::start(
+            Some(("hookuser", "hook-secret-pw")),
+            Some(http_addr),
+            2,
+        );
+
+        let cfg = sample_config(
+            WebhookPreset::Generic,
+            "http://hook.example.test/notify".to_string(),
+        );
+        let good_proxy = EffectiveNotifyProxy::Socks5(
+            crate::config::parse_socks5_proxy_url(
+                "proxy",
+                &format!("socks5h://hookuser:hook-secret-pw@{}", socks.addr),
+            )
+            .expect("parse good proxy"),
+        );
+        send_webhook(&cfg, &sample_payload(), Duration::from_secs(4), &good_proxy)
+            .expect("webhook delivery via socks5 succeeds");
+        let captured = rx.recv().expect("captured proxied webhook request");
+        assert!(captured.contains("\"event\":\"on_battery\""));
+
+        let bad_proxy = EffectiveNotifyProxy::Socks5(
+            crate::config::parse_socks5_proxy_url(
+                "proxy",
+                &format!("socks5h://hookuser:wrong-secret-pw@{}", socks.addr),
+            )
+            .expect("parse bad proxy"),
+        );
+        let err = send_webhook(&cfg, &sample_payload(), Duration::from_secs(4), &bad_proxy)
+            .expect_err("bad socks5 auth must fail");
+        assert!(!err.to_string().contains("wrong-secret-pw"));
+
+        let recorded = socks.connects.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].atyp, 0x03);
+        assert_eq!(recorded[0].host, "hook.example.test");
+        assert_eq!(recorded[0].port, 80);
+
+        socks.join();
+        http_handle.join().expect("join mock webhook");
     }
 
     fn read_full_http_request(stream: &mut std::net::TcpStream) -> String {

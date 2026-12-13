@@ -7,7 +7,7 @@ use axum::http::StatusCode;
 use axum::Json;
 use serde::Serialize;
 
-use crate::config::AgentConfig;
+use crate::config::{mask_proxy_url, AgentConfig};
 use crate::AppResult;
 
 use super::{require_api_writes, ApiError, ApiState, AuthenticatedKey, WriteSettingRequest};
@@ -679,6 +679,11 @@ impl ConfigResponse {
                 hostname: config.notify_hostname.clone(),
                 timeout_secs: config.notify_timeout_secs,
                 cooldown_secs: config.notify_cooldown_secs,
+                proxy: config
+                    .notify_proxy_file
+                    .as_ref()
+                    .map(|path| format!("file:{}", path.display()))
+                    .or_else(|| config.notify_proxy.as_deref().map(mask_proxy_url)),
                 channels: notify_channels_from_config(config),
             },
             web: WebConfigResponse {
@@ -738,6 +743,7 @@ pub(super) struct NotifyConfigResponse {
     hostname: Option<String>,
     timeout_secs: u64,
     cooldown_secs: u64,
+    proxy: Option<String>,
     channels: Vec<NotifyChannelConfigResponse>,
 }
 

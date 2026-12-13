@@ -10,9 +10,9 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    default_external_notify_events, AgentConfig, CommandNotifyConfig, EmailNotifyConfig,
-    EmailSecurity, NotificationsFileConfig, WeComAppMsgType, WeComAppNotifyConfig,
-    WebhookNotifyConfig, WebhookPreset,
+    default_external_notify_events, is_direct_proxy, mask_proxy_url, normalize_channel_proxy_value,
+    AgentConfig, CommandNotifyConfig, EmailNotifyConfig, EmailSecurity, NotificationsFileConfig,
+    WeComAppMsgType, WeComAppNotifyConfig, WebhookNotifyConfig, WebhookPreset, NOTIFY_PROXY_DIRECT,
 };
 use crate::events::EventKind;
 use crate::notify::{resolve_hostname, send_test_notifications, ChannelDeliveryResult};
@@ -79,6 +79,10 @@ pub(super) struct NotifySettingsUpdateRequest {
     hostname: Option<String>,
     timeout_secs: u64,
     cooldown_secs: u64,
+    proxy: Option<String>,
+    proxy_file: Option<String>,
+    #[serde(default)]
+    clear_proxy: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -90,6 +94,10 @@ pub(super) struct NotifyChannelUpsertRequest {
     events: Option<Vec<String>>,
     timeout_secs: Option<u64>,
     cooldown_secs: Option<u64>,
+    proxy: Option<String>,
+    proxy_file: Option<String>,
+    #[serde(default)]
+    clear_proxy: bool,
     webhook: Option<WebhookChannelInput>,
     wecom_app: Option<WeComAppChannelInput>,
     email: Option<EmailChannelInput>,
@@ -156,6 +164,10 @@ pub(super) struct NotifyManagementResponse {
     effective_hostname: String,
     timeout_secs: u64,
     cooldown_secs: u64,
+    proxy_configured: bool,
+    proxy_source: &'static str,
+    proxy_file: Option<String>,
+    proxy_preview: Option<String>,
     persisted: bool,
     available_events: &'static [&'static str],
     default_events: Vec<String>,
@@ -176,6 +188,10 @@ pub(super) struct NotifyChannelDetailResponse {
     timeout_secs: Option<u64>,
     cooldown_secs: Option<u64>,
     effective_cooldown_secs: u64,
+    proxy_configured: bool,
+    proxy_source: &'static str,
+    proxy_file: Option<String>,
+    proxy_preview: Option<String>,
     webhook: Option<WebhookChannelDetailResponse>,
     wecom_app: Option<WeComAppChannelDetailResponse>,
     command: Option<CommandChannelDetailResponse>,
@@ -264,6 +280,17 @@ pub(super) async fn update_notify_settings(
     next_config.notify_hostname = normalize_optional_string(body.hostname);
     next_config.notify_timeout_secs = body.timeout_secs;
     next_config.notify_cooldown_secs = body.cooldown_secs;
+    let (next_proxy, next_proxy_file) = resolve_proxy_update(
+        "notify",
+        body.proxy,
+        body.proxy_file,
+        body.clear_proxy,
+        next_config.notify_proxy.as_deref(),
+        next_config.notify_proxy_file.as_deref(),
+        false,
+    )?;
+    next_config.notify_proxy = next_proxy;
+    next_config.notify_proxy_file = next_proxy_file;
     next_config
         .validate()
         .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err.to_string()))?;
@@ -275,11 +302,19 @@ pub(super) async fn update_notify_settings(
         .replace_config(next_config.clone())
         .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
 
+    let proxy_audit = if next_config.notify_proxy_file.is_some() {
+        "file"
+    } else if next_config.notify_proxy.is_some() {
+        "configured"
+    } else {
+        "none"
+    };
+
     super::record_audit_event(
         &state,
         &key,
         format!(
-            "updated notification defaults (all={}, timeout_secs={}, cooldown_secs={})",
+            "updated notification defaults (all={}, timeout_secs={}, cooldown_secs={}, proxy={proxy_audit})",
             next_config.notify_all,
             next_config.notify_timeout_secs,
             next_config.notify_cooldown_secs
@@ -612,6 +647,19 @@ impl NotifyManagementResponse {
             ));
         }
 
+        let proxy_source = if config.notify_proxy_file.is_some() {
+            "file"
+        } else if config.notify_proxy.is_some() {
+            "inline"
+        } else {
+            "none"
+        };
+        let proxy_file = config
+            .notify_proxy_file
+            .as_ref()
+            .map(|path| path.display().to_string());
+        let proxy_preview = config.notify_proxy.as_deref().map(mask_proxy_url);
+
         Self {
             all: config.notify_all,
             config_file: display_path(config.notify_config_file.as_ref()),
@@ -619,6 +667,10 @@ impl NotifyManagementResponse {
             effective_hostname: resolve_hostname(config.notify_hostname.as_deref()),
             timeout_secs: config.notify_timeout_secs,
             cooldown_secs: config.notify_cooldown_secs,
+            proxy_configured: config.notify_proxy.is_some() || config.notify_proxy_file.is_some(),
+            proxy_source,
+            proxy_file,
+            proxy_preview,
             persisted: config.notify_config_file.is_some() || main_config_path.is_some(),
             available_events: ALL_NOTIFY_EVENTS,
             default_events: default_external_notify_events()
@@ -655,6 +707,9 @@ fn webhook_detail_response(
         (None, None) => format!("preset={}", webhook.preset.as_str()),
     };
 
+    let (proxy_configured, proxy_source, proxy_file, proxy_preview) =
+        channel_proxy_metadata(webhook.proxy.as_deref(), webhook.proxy_file.as_deref());
+
     NotifyChannelDetailResponse {
         name: webhook.name.clone(),
         kind: "webhook",
@@ -665,6 +720,10 @@ fn webhook_detail_response(
         timeout_secs: webhook.timeout_secs,
         cooldown_secs: webhook.cooldown_secs,
         effective_cooldown_secs: webhook.cooldown_secs.unwrap_or(default_cooldown_secs),
+        proxy_configured,
+        proxy_source,
+        proxy_file,
+        proxy_preview,
         webhook: Some(WebhookChannelDetailResponse {
             preset: webhook.preset.as_str(),
             url_configured: webhook.url.is_some() || webhook.url_file.is_some(),
@@ -703,6 +762,9 @@ fn wecom_app_detail_response(
         .as_ref()
         .map(|path| path.display().to_string());
 
+    let (proxy_configured, proxy_source, proxy_file, proxy_preview) =
+        channel_proxy_metadata(app.proxy.as_deref(), app.proxy_file.as_deref());
+
     NotifyChannelDetailResponse {
         name: app.name.clone(),
         kind: "wecom_app",
@@ -713,6 +775,10 @@ fn wecom_app_detail_response(
         timeout_secs: app.timeout_secs,
         cooldown_secs: app.cooldown_secs,
         effective_cooldown_secs: app.cooldown_secs.unwrap_or(default_cooldown_secs),
+        proxy_configured,
+        proxy_source,
+        proxy_file,
+        proxy_preview,
         webhook: None,
         wecom_app: Some(WeComAppChannelDetailResponse {
             corpid: app.corpid.clone(),
@@ -750,6 +816,10 @@ fn command_detail_response(
         timeout_secs: command.timeout_secs,
         cooldown_secs: command.cooldown_secs,
         effective_cooldown_secs: command.cooldown_secs.unwrap_or(default_cooldown_secs),
+        proxy_configured: false,
+        proxy_source: "none",
+        proxy_file: None,
+        proxy_preview: None,
         webhook: None,
         wecom_app: None,
         command: Some(CommandChannelDetailResponse {
@@ -764,6 +834,9 @@ fn email_detail_response(
     email: &EmailNotifyConfig,
     default_cooldown_secs: u64,
 ) -> NotifyChannelDetailResponse {
+    let (proxy_configured, proxy_source, proxy_file, proxy_preview) =
+        channel_proxy_metadata(email.proxy.as_deref(), email.proxy_file.as_deref());
+
     NotifyChannelDetailResponse {
         name: email.name.clone(),
         kind: "email",
@@ -780,6 +853,10 @@ fn email_detail_response(
         timeout_secs: email.timeout_secs,
         cooldown_secs: email.cooldown_secs,
         effective_cooldown_secs: email.cooldown_secs.unwrap_or(default_cooldown_secs),
+        proxy_configured,
+        proxy_source,
+        proxy_file,
+        proxy_preview,
         webhook: None,
         wecom_app: None,
         command: None,
@@ -874,6 +951,16 @@ fn build_webhook_config(
         }
     };
 
+    let (proxy, proxy_file) = resolve_proxy_update(
+        "webhook",
+        body.proxy.clone(),
+        body.proxy_file.clone(),
+        body.clear_proxy,
+        existing.and_then(|item| item.proxy.as_deref()),
+        existing.and_then(|item| item.proxy_file.as_deref()),
+        true,
+    )?;
+
     Ok(WebhookNotifyConfig {
         name: name.to_string(),
         enabled: body.enabled,
@@ -887,6 +974,8 @@ fn build_webhook_config(
         headers: existing
             .map(|item| item.headers.clone())
             .unwrap_or_default(),
+        proxy,
+        proxy_file,
         events,
         timeout_secs: body.timeout_secs,
         cooldown_secs: body.cooldown_secs,
@@ -936,6 +1025,16 @@ fn build_wecom_app_config(
         }
     };
 
+    let (proxy, proxy_file) = resolve_proxy_update(
+        "wecom_app",
+        body.proxy.clone(),
+        body.proxy_file.clone(),
+        body.clear_proxy,
+        existing.and_then(|item| item.proxy.as_deref()),
+        existing.and_then(|item| item.proxy_file.as_deref()),
+        true,
+    )?;
+
     Ok(WeComAppNotifyConfig {
         name: name.to_string(),
         enabled: body.enabled,
@@ -952,6 +1051,8 @@ fn build_wecom_app_config(
         duplicate_check_interval: input.duplicate_check_interval,
         card_url: normalize_optional_string(input.card_url.clone()),
         api_base_url: normalize_optional_string(input.api_base_url.clone()),
+        proxy,
+        proxy_file,
         events,
         timeout_secs: body.timeout_secs,
         cooldown_secs: body.cooldown_secs,
@@ -1008,6 +1109,16 @@ fn build_email_config(
         .filter(|recipient| !recipient.is_empty())
         .collect::<Vec<_>>();
 
+    let (proxy, proxy_file) = resolve_proxy_update(
+        "email",
+        body.proxy.clone(),
+        body.proxy_file.clone(),
+        body.clear_proxy,
+        existing.and_then(|item| item.proxy.as_deref()),
+        existing.and_then(|item| item.proxy_file.as_deref()),
+        true,
+    )?;
+
     Ok(EmailNotifyConfig {
         name: name.to_string(),
         enabled: body.enabled,
@@ -1020,10 +1131,70 @@ fn build_email_config(
         from: input.from.trim().to_string(),
         to,
         subject_prefix: normalize_optional_string(input.subject_prefix.clone()),
+        proxy,
+        proxy_file,
         events,
         timeout_secs: body.timeout_secs,
         cooldown_secs: body.cooldown_secs,
     })
+}
+
+fn channel_proxy_metadata(
+    proxy: Option<&str>,
+    proxy_file: Option<&FsPath>,
+) -> (bool, &'static str, Option<String>, Option<String>) {
+    if let Some(path) = proxy_file {
+        return (true, "file", Some(path.display().to_string()), None);
+    }
+    if let Some(raw) = proxy {
+        if is_direct_proxy(raw) {
+            return (true, "direct", None, Some(NOTIFY_PROXY_DIRECT.to_string()));
+        }
+        return (true, "inline", None, Some(mask_proxy_url(raw)));
+    }
+    (false, "none", None, None)
+}
+
+fn resolve_proxy_update(
+    field_label: &str,
+    input_proxy: Option<String>,
+    input_proxy_file: Option<String>,
+    clear_proxy: bool,
+    existing_proxy: Option<&str>,
+    existing_proxy_file: Option<&FsPath>,
+    allow_direct: bool,
+) -> Result<(Option<String>, Option<PathBuf>), ApiError> {
+    let req_proxy = normalize_optional_string(input_proxy);
+    let req_proxy_file = normalize_optional_string(input_proxy_file).map(PathBuf::from);
+    if let Some(req_file) = &req_proxy_file {
+        let matches_existing = existing_proxy_file == Some(req_file.as_path());
+        if !matches_existing {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "{field_label} proxy_file must be configured directly in notifications.toml or openapc.toml"
+                ),
+            ));
+        }
+    }
+    if clear_proxy {
+        return Ok((None, None));
+    }
+    match (req_proxy, req_proxy_file) {
+        (Some(raw), _) => {
+            let normalized = if allow_direct {
+                normalize_channel_proxy_value(&raw)
+            } else {
+                raw
+            };
+            Ok((Some(normalized), None))
+        }
+        (None, Some(path)) => Ok((None, Some(path))),
+        (None, None) => Ok((
+            existing_proxy.map(str::to_string),
+            existing_proxy_file.map(FsPath::to_path_buf),
+        )),
+    }
 }
 
 fn parse_event_list(events: Option<&[String]>) -> Result<Vec<EventKind>, ApiError> {
@@ -1201,12 +1372,27 @@ fn rewrite_notify_settings(contents: &str, config: &AgentConfig) -> String {
         "timeout_secs",
         &config.notify_timeout_secs.to_string(),
     );
-    rewrite_section_setting(
+    next = rewrite_section_setting(
         &next,
         "notify",
         "cooldown_secs",
         &config.notify_cooldown_secs.to_string(),
-    )
+    );
+    next = remove_section_setting(&next, "notify", "socks5_proxy");
+    next = match &config.notify_proxy {
+        Some(proxy) => rewrite_section_setting(&next, "notify", "proxy", &toml_string(proxy)),
+        None => remove_section_setting(&next, "notify", "proxy"),
+    };
+    next = remove_section_setting(&next, "notify", "socks5_proxy_file");
+    match &config.notify_proxy_file {
+        Some(path) => rewrite_section_setting(
+            &next,
+            "notify",
+            "proxy_file",
+            &toml_string(&path.display().to_string()),
+        ),
+        None => remove_section_setting(&next, "notify", "proxy_file"),
+    }
 }
 
 fn rewrite_notifications_file_settings(contents: &str, config: &AgentConfig) -> String {
@@ -1215,6 +1401,10 @@ fn rewrite_notifications_file_settings(contents: &str, config: &AgentConfig) -> 
     next = remove_section_setting(&next, "notify", "timeout");
     next = remove_section_setting(&next, "notify", "cooldown_secs");
     next = remove_section_setting(&next, "notify", "cooldown");
+    next = remove_section_setting(&next, "notify", "proxy");
+    next = remove_section_setting(&next, "notify", "socks5_proxy");
+    next = remove_section_setting(&next, "notify", "proxy_file");
+    next = remove_section_setting(&next, "notify", "socks5_proxy_file");
 
     next = match &config.notify_hostname {
         Some(hostname) => rewrite_top_level_setting(&next, "hostname", &toml_string(hostname)),
@@ -1227,11 +1417,25 @@ fn rewrite_notifications_file_settings(contents: &str, config: &AgentConfig) -> 
         &config.notify_timeout_secs.to_string(),
     );
     next = remove_top_level_setting(&next, "cooldown");
-    rewrite_top_level_setting(
+    next = rewrite_top_level_setting(
         &next,
         "cooldown_secs",
         &config.notify_cooldown_secs.to_string(),
-    )
+    );
+    next = remove_top_level_setting(&next, "socks5_proxy");
+    next = match &config.notify_proxy {
+        Some(proxy) => rewrite_top_level_setting(&next, "proxy", &toml_string(proxy)),
+        None => remove_top_level_setting(&next, "proxy"),
+    };
+    next = remove_top_level_setting(&next, "socks5_proxy_file");
+    match &config.notify_proxy_file {
+        Some(path) => rewrite_top_level_setting(
+            &next,
+            "proxy_file",
+            &toml_string(&path.display().to_string()),
+        ),
+        None => remove_top_level_setting(&next, "proxy_file"),
+    }
 }
 
 fn rewrite_top_level_setting(contents: &str, key: &str, value: &str) -> String {
@@ -1472,6 +1676,15 @@ fn render_webhook_toml(webhook: &WebhookNotifyConfig, header: &str) -> String {
             .join(", ");
         lines.push(format!("headers = {{ {entries} }}"));
     }
+    if let Some(proxy) = &webhook.proxy {
+        lines.push(format!("proxy = {}", toml_string(proxy)));
+    }
+    if let Some(proxy_file) = &webhook.proxy_file {
+        lines.push(format!(
+            "proxy_file = {}",
+            toml_string(&proxy_file.display().to_string())
+        ));
+    }
     lines.push(format!("events = {}", render_events_array(&webhook.events)));
     if let Some(timeout) = webhook.timeout_secs {
         lines.push(format!("timeout_secs = {timeout}"));
@@ -1524,6 +1737,15 @@ fn render_wecom_app_toml(app: &WeComAppNotifyConfig, header: &str) -> String {
     if let Some(api_base_url) = &app.api_base_url {
         lines.push(format!("api_base_url = {}", toml_string(api_base_url)));
     }
+    if let Some(proxy) = &app.proxy {
+        lines.push(format!("proxy = {}", toml_string(proxy)));
+    }
+    if let Some(proxy_file) = &app.proxy_file {
+        lines.push(format!(
+            "proxy_file = {}",
+            toml_string(&proxy_file.display().to_string())
+        ));
+    }
     lines.push(format!("events = {}", render_events_array(&app.events)));
     if let Some(timeout) = app.timeout_secs {
         lines.push(format!("timeout_secs = {timeout}"));
@@ -1570,6 +1792,15 @@ fn render_email_toml(email: &EmailNotifyConfig, header: &str) -> String {
     lines.push(format!("to = [{recipients}]"));
     if let Some(prefix) = &email.subject_prefix {
         lines.push(format!("subject_prefix = {}", toml_string(prefix)));
+    }
+    if let Some(proxy) = &email.proxy {
+        lines.push(format!("proxy = {}", toml_string(proxy)));
+    }
+    if let Some(proxy_file) = &email.proxy_file {
+        lines.push(format!(
+            "proxy_file = {}",
+            toml_string(&proxy_file.display().to_string())
+        ));
     }
     lines.push(format!("events = {}", render_events_array(&email.events)));
     if let Some(timeout) = email.timeout_secs {
@@ -1647,6 +1878,8 @@ bind = "127.0.0.1:6547"
             chat_id: None,
             card_url: None,
             headers: BTreeMap::new(),
+            proxy: None,
+            proxy_file: None,
             events: vec![EventKind::OnBattery, EventKind::Online],
             timeout_secs: None,
             cooldown_secs: Some(30),
@@ -1717,6 +1950,8 @@ program = "/bin/true"
                 chat_id: None,
                 card_url: None,
                 headers: BTreeMap::new(),
+                proxy: None,
+                proxy_file: None,
                 events: vec![EventKind::OnBattery, EventKind::Online],
                 timeout_secs: None,
                 cooldown_secs: None,
@@ -1765,6 +2000,9 @@ program = "/bin/true"
             events: None,
             timeout_secs: None,
             cooldown_secs: None,
+            proxy: None,
+            proxy_file: None,
+            clear_proxy: false,
             webhook: Some(WebhookChannelInput {
                 preset: Some("generic".to_string()),
                 url_file: Some("/etc/openapc/api.token".to_string()),
@@ -1787,6 +2025,9 @@ program = "/bin/true"
             events: None,
             timeout_secs: None,
             cooldown_secs: None,
+            proxy: None,
+            proxy_file: None,
+            clear_proxy: false,
             webhook: Some(WebhookChannelInput {
                 preset: Some("generic".to_string()),
                 url: Some("https://example.com/hook".to_string()),
@@ -1810,6 +2051,9 @@ program = "/bin/true"
             events: None,
             timeout_secs: None,
             cooldown_secs: None,
+            proxy: None,
+            proxy_file: None,
+            clear_proxy: false,
             webhook: None,
             wecom_app: None,
             email: Some(EmailChannelInput {
@@ -1839,6 +2083,8 @@ program = "/bin/true"
             chat_id: None,
             card_url: None,
             headers: BTreeMap::new(),
+            proxy: None,
+            proxy_file: None,
             events: default_external_notify_events(),
             timeout_secs: None,
             cooldown_secs: None,
@@ -1851,6 +2097,9 @@ program = "/bin/true"
             events: Some(vec!["on_battery".to_string()]),
             timeout_secs: None,
             cooldown_secs: Some(30),
+            proxy: None,
+            proxy_file: None,
+            clear_proxy: false,
             webhook: Some(WebhookChannelInput {
                 preset: Some("generic".to_string()),
                 ..WebhookChannelInput::default()
@@ -1871,6 +2120,9 @@ program = "/bin/true"
             events: None,
             timeout_secs: None,
             cooldown_secs: None,
+            proxy: None,
+            proxy_file: None,
+            clear_proxy: false,
             webhook: Some(WebhookChannelInput {
                 preset: Some("generic".to_string()),
                 url_file: Some("/etc/openapc/api.token".to_string()),
@@ -1893,6 +2145,9 @@ program = "/bin/true"
             events: None,
             timeout_secs: None,
             cooldown_secs: None,
+            proxy: None,
+            proxy_file: None,
+            clear_proxy: false,
             webhook: None,
             wecom_app: Some(WeComAppChannelInput {
                 corpid: "ww123".to_string(),
@@ -1925,6 +2180,8 @@ program = "/bin/true"
             duplicate_check_interval: Some(300),
             card_url: Some("https://nas.example.com/ups".to_string()),
             api_base_url: None,
+            proxy: None,
+            proxy_file: None,
             events: default_external_notify_events(),
             timeout_secs: None,
             cooldown_secs: None,
@@ -1936,6 +2193,9 @@ program = "/bin/true"
             events: Some(vec!["on_battery".to_string()]),
             timeout_secs: None,
             cooldown_secs: Some(45),
+            proxy: None,
+            proxy_file: None,
+            clear_proxy: false,
             webhook: None,
             wecom_app: Some(WeComAppChannelInput {
                 corpid: "ww123".to_string(),
@@ -1963,6 +2223,9 @@ program = "/bin/true"
             events: None,
             timeout_secs: None,
             cooldown_secs: None,
+            proxy: None,
+            proxy_file: None,
+            clear_proxy: false,
             webhook: None,
             wecom_app: Some(WeComAppChannelInput {
                 corpid: "ww123".to_string(),
@@ -2006,6 +2269,8 @@ X-Old = "1"
                 chat_id: None,
                 card_url: None,
                 headers: BTreeMap::new(),
+                proxy: None,
+                proxy_file: None,
                 events: vec![EventKind::OnBattery],
                 timeout_secs: None,
                 cooldown_secs: None,
@@ -2037,6 +2302,8 @@ X-Old = "1"
                 chat_id: None,
                 card_url: Some("https://nas.example.com/ups".to_string()),
                 headers: BTreeMap::new(),
+                proxy: None,
+                proxy_file: None,
                 events: vec![EventKind::OnBattery],
                 timeout_secs: None,
                 cooldown_secs: None,
@@ -2057,6 +2324,8 @@ X-Old = "1"
                 duplicate_check_interval: Some(300),
                 card_url: Some("https://nas.example.com/ups".to_string()),
                 api_base_url: Some("https://wecom-proxy.example.com".to_string()),
+                proxy: None,
+                proxy_file: None,
                 events: vec![EventKind::OnBattery, EventKind::Online],
                 timeout_secs: Some(10),
                 cooldown_secs: Some(30),
@@ -2090,6 +2359,139 @@ X-Old = "1"
         assert_eq!(
             reparsed_standalone.wecom_apps[0].duplicate_check_interval,
             Some(300)
+        );
+    }
+
+    #[test]
+    fn rewrites_and_preserves_proxy_settings_and_rejects_proxy_file_via_api() {
+        let forbidden = resolve_proxy_update(
+            "notify",
+            None,
+            Some("/etc/openapc/notify/socks5.proxy".to_string()),
+            false,
+            None,
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(forbidden.status, StatusCode::FORBIDDEN);
+
+        let preserved = resolve_proxy_update(
+            "webhook",
+            None,
+            Some("/etc/openapc/notify/hook.proxy".to_string()),
+            false,
+            None,
+            Some(FsPath::new("/etc/openapc/notify/hook.proxy")),
+            true,
+        )
+        .expect("matching existing proxy_file is allowed");
+        assert_eq!(
+            preserved.1.as_deref(),
+            Some(FsPath::new("/etc/openapc/notify/hook.proxy"))
+        );
+
+        let direct = resolve_proxy_update(
+            "webhook",
+            Some("none".to_string()),
+            None,
+            false,
+            Some("socks5h://127.0.0.1:1080"),
+            None,
+            true,
+        )
+        .expect("channel direct proxy");
+        assert_eq!(direct.0.as_deref(), Some("direct"));
+        assert_eq!(direct.1, None);
+
+        let cleared = resolve_proxy_update(
+            "notify",
+            None,
+            None,
+            true,
+            Some("socks5h://u:p@127.0.0.1:1080"),
+            None,
+            false,
+        )
+        .expect("clear proxy");
+        assert_eq!(cleared, (None, None));
+
+        let config = AgentConfig {
+            notify_proxy: Some("socks5h://u1:secret-pw@127.0.0.1:1080".to_string()),
+            notify_webhooks: vec![WebhookNotifyConfig {
+                name: "feishu".to_string(),
+                enabled: true,
+                preset: WebhookPreset::Feishu,
+                url: Some("https://open.feishu.cn/open-apis/bot/v2/hook/abc".to_string()),
+                url_file: None,
+                bearer_token: None,
+                bearer_token_file: None,
+                chat_id: None,
+                card_url: None,
+                headers: BTreeMap::new(),
+                proxy: Some("direct".to_string()),
+                proxy_file: None,
+                events: vec![EventKind::OnBattery],
+                timeout_secs: None,
+                cooldown_secs: None,
+            }],
+            notify_emails: vec![EmailNotifyConfig {
+                name: "ops".to_string(),
+                enabled: true,
+                host: "smtp.example.com".to_string(),
+                port: Some(587),
+                security: EmailSecurity::StartTls,
+                username: None,
+                password: None,
+                password_file: None,
+                from: "OpenAPC <alerts@example.com>".to_string(),
+                to: vec!["admin@example.com".to_string()],
+                subject_prefix: None,
+                proxy: None,
+                proxy_file: Some(PathBuf::from("/etc/openapc/notify/mail.proxy")),
+                events: vec![EventKind::OnBattery],
+                timeout_secs: None,
+                cooldown_secs: None,
+            }],
+            ..AgentConfig::default()
+        };
+
+        let mgmt = NotifyManagementResponse::from_config(&config, None);
+        assert!(mgmt.proxy_configured);
+        assert_eq!(mgmt.proxy_source, "inline");
+        assert_eq!(
+            mgmt.proxy_preview.as_deref(),
+            Some("socks5h://***@127.0.0.1:1080")
+        );
+        let serialized = serde_json::to_string(&mgmt).expect("serialize mgmt");
+        assert!(!serialized.contains("secret-pw"));
+        assert!(!serialized.contains("u1:secret-pw"));
+        assert_eq!(mgmt.channels[0].proxy_source, "direct");
+        assert_eq!(mgmt.channels[1].proxy_source, "file");
+
+        let standalone = rewrite_notifications_file_settings("timeout_secs = 8\n", &config);
+        let standalone = rewrite_notifications_file_channels_toml(&standalone, &config);
+        let parsed = NotificationsFileConfig::from_toml_str(&standalone).expect("parse standalone");
+        assert_eq!(
+            parsed.proxy.as_deref(),
+            Some("socks5h://u1:secret-pw@127.0.0.1:1080")
+        );
+        assert_eq!(parsed.webhooks[0].proxy.as_deref(), Some("direct"));
+        assert_eq!(
+            parsed.emails[0].proxy_file.as_deref(),
+            Some(FsPath::new("/etc/openapc/notify/mail.proxy"))
+        );
+
+        let inline = rewrite_notify_settings("[notify]\nall = false\n", &config);
+        let inline = rewrite_notify_channels_toml(&inline, &config);
+        let reparsed_inline = AgentConfig::from_toml_str(&inline).expect("parse inline");
+        assert_eq!(
+            reparsed_inline.notify_proxy.as_deref(),
+            Some("socks5h://u1:secret-pw@127.0.0.1:1080")
+        );
+        assert_eq!(
+            reparsed_inline.notify_webhooks[0].proxy.as_deref(),
+            Some("direct")
         );
     }
 }

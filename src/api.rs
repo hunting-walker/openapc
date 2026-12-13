@@ -1449,6 +1449,8 @@ mod tests {
                 chat_id: None,
                 card_url: None,
                 headers: std::collections::BTreeMap::new(),
+                proxy: None,
+                proxy_file: None,
                 events: crate::config::default_external_notify_events(),
                 timeout_secs: Some(5),
                 cooldown_secs: Some(60),
@@ -1469,6 +1471,8 @@ mod tests {
                 duplicate_check_interval: None,
                 card_url: None,
                 api_base_url: None,
+                proxy: None,
+                proxy_file: None,
                 events: crate::config::default_external_notify_events(),
                 timeout_secs: Some(5),
                 cooldown_secs: Some(60),
@@ -1673,6 +1677,103 @@ mod tests {
         assert_eq!(status, 200);
         assert!(body.contains("\"channels\":[]"));
         assert!(shared_state.config().notify_wecom_apps.is_empty());
+
+        let _ = std::fs::remove_file(config_path);
+        let _ = std::fs::remove_file(backup_path);
+    }
+
+    #[tokio::test]
+    async fn notify_management_endpoints_mask_and_preserve_socks5_proxy() {
+        let config_path = temp_path("notify-proxy", "toml");
+        let backup_path = config_backup_path(&config_path);
+        let initial_toml = "[ups]\ndriver = \"mock\"\n\n[notify]\nall = false\n\n[web]\nenabled = true\nallow_writes = true\n";
+        std::fs::write(&config_path, initial_toml).expect("write initial toml");
+        let config = AgentConfig::from_file(&config_path).expect("parse initial config");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let shared_state = SharedAgentState::new(config);
+        let state = Arc::new(ApiState {
+            config_path: Some(config_path.clone()),
+            shared_state: shared_state.clone(),
+            api_keys: test_api_keys(),
+            frontend: FrontendAssets::None,
+        });
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, api_router(state)).await;
+        });
+
+        let settings_with_proxy = r#"{"all":false,"hostname":null,"timeout_secs":8,"cooldown_secs":60,"proxy":"socks5h://u1:super-proxy-pass@127.0.0.1:1080"}"#;
+        let (status, _, body) = send_http_request(
+            addr,
+            &format!(
+                "PUT /api/v1/notify/settings HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                settings_with_proxy.len(),
+                settings_with_proxy
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(body.contains("\"proxy_configured\":true"));
+        assert!(body.contains("\"proxy_preview\":\"socks5h://***@127.0.0.1:1080\""));
+        assert!(!body.contains("super-proxy-pass"));
+
+        let (status, _, cfg_body) = send_http_request(
+            addr,
+            "GET /api/v1/config HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(cfg_body.contains("\"proxy\":\"socks5h://***@127.0.0.1:1080\""));
+        assert!(!cfg_body.contains("super-proxy-pass"));
+
+        // Updating timeout without proxy preserves existing proxy.
+        let preserve_proxy =
+            r#"{"all":false,"hostname":null,"timeout_secs":10,"cooldown_secs":60}"#;
+        let (status, _, body) = send_http_request(
+            addr,
+            &format!(
+                "PUT /api/v1/notify/settings HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                preserve_proxy.len(),
+                preserve_proxy
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(body.contains("\"proxy_configured\":true"));
+        assert_eq!(
+            shared_state.config().notify_proxy.as_deref(),
+            Some("socks5h://u1:super-proxy-pass@127.0.0.1:1080")
+        );
+
+        let create_direct_channel = r#"{"name":"feishu-direct","kind":"webhook","enabled":true,"proxy":"direct","webhook":{"preset":"feishu","url":"https://open.feishu.cn/open-apis/bot/v2/hook/abc"}}"#;
+        let (status, _, body) = send_http_request(
+            addr,
+            &format!(
+                "POST /api/v1/notify/channels HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                create_direct_channel.len(),
+                create_direct_channel
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(body.contains("\"proxy_source\":\"direct\""));
+
+        let clear_global = r#"{"all":false,"hostname":null,"timeout_secs":10,"cooldown_secs":60,"clear_proxy":true}"#;
+        let (status, _, body) = send_http_request(
+            addr,
+            &format!(
+                "PUT /api/v1/notify/settings HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                clear_global.len(),
+                clear_global
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(body.contains("\"proxy_configured\":false"));
+        assert_eq!(shared_state.config().notify_proxy, None);
 
         let _ = std::fs::remove_file(config_path);
         let _ = std::fs::remove_file(backup_path);

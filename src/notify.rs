@@ -19,6 +19,7 @@ use crate::{app_error, AppResult};
 
 mod command;
 mod email;
+mod proxy;
 mod webhook;
 mod wecom;
 mod wecom_app;
@@ -252,14 +253,37 @@ impl ExternalChannel {
         &self,
         payload: &NotificationPayload,
         default_timeout_secs: u64,
+        global_proxy: Option<&str>,
+        global_proxy_file: Option<&Path>,
     ) -> ChannelDeliveryResult {
         let started = Instant::now();
         let timeout = self.timeout(default_timeout_secs);
         let outcome = match self {
-            Self::Webhook(cfg) => webhook::send_webhook(cfg, payload, timeout),
-            Self::WeComApp(cfg) => wecom_app::send_wecom_app(cfg, payload, timeout),
+            Self::Webhook(cfg) => proxy::resolve_effective_proxy(
+                &cfg.name,
+                cfg.proxy.as_deref(),
+                cfg.proxy_file.as_deref(),
+                global_proxy,
+                global_proxy_file,
+            )
+            .and_then(|effective| webhook::send_webhook(cfg, payload, timeout, &effective)),
+            Self::WeComApp(cfg) => proxy::resolve_effective_proxy(
+                &cfg.name,
+                cfg.proxy.as_deref(),
+                cfg.proxy_file.as_deref(),
+                global_proxy,
+                global_proxy_file,
+            )
+            .and_then(|effective| wecom_app::send_wecom_app(cfg, payload, timeout, &effective)),
             Self::Command(cfg) => command::send_command(cfg, payload, timeout),
-            Self::Email(cfg) => email::send_email(cfg, payload, timeout),
+            Self::Email(cfg) => proxy::resolve_effective_proxy(
+                &cfg.name,
+                cfg.proxy.as_deref(),
+                cfg.proxy_file.as_deref(),
+                global_proxy,
+                global_proxy_file,
+            )
+            .and_then(|effective| email::send_email(cfg, payload, timeout, &effective)),
         };
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         match outcome {
@@ -364,7 +388,12 @@ impl NotificationDispatcher {
                             continue;
                         }
 
-                        let result = channel.deliver(&payload, config.notify_timeout_secs);
+                        let result = channel.deliver(
+                            &payload,
+                            config.notify_timeout_secs,
+                            config.notify_proxy.as_deref(),
+                            config.notify_proxy_file.as_deref(),
+                        );
                         if let Some(err) = result.error {
                             eprintln!(
                                 "openapc-notify: {} channel {:?} failed for {}: {err}",
@@ -434,7 +463,14 @@ pub fn send_test_notifications(
     let payload = NotificationPayload::for_test(hostname, snapshot);
     Ok(selected
         .iter()
-        .map(|channel| channel.deliver(&payload, config.notify_timeout_secs))
+        .map(|channel| {
+            channel.deliver(
+                &payload,
+                config.notify_timeout_secs,
+                config.notify_proxy.as_deref(),
+                config.notify_proxy_file.as_deref(),
+            )
+        })
         .collect())
 }
 

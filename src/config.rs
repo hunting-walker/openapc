@@ -8,11 +8,13 @@ use crate::{app_error, AppResult};
 mod notify;
 
 pub use notify::{
-    default_external_notify_events, CommandNotifyConfig, EmailNotifyConfig, EmailSecurity,
+    default_external_notify_events, is_direct_proxy, mask_proxy_url, normalize_channel_proxy_value,
+    validate_socks5_proxy_url, CommandNotifyConfig, EmailNotifyConfig, EmailSecurity,
     NotificationsFileConfig, WeComAppMsgType, WeComAppNotifyConfig, WebhookNotifyConfig,
-    WebhookPreset, DEFAULT_NOTIFY_COOLDOWN_SECS, DEFAULT_NOTIFY_TIMEOUT_SECS,
-    DEFAULT_WECOM_API_BASE_URL, DEFAULT_WECOM_TOUSER,
+    WebhookPreset, DEFAULT_NOTIFY_COOLDOWN_SECS, DEFAULT_NOTIFY_TIMEOUT_SECS, DEFAULT_SOCKS5_PORT,
+    DEFAULT_WECOM_API_BASE_URL, DEFAULT_WECOM_TOUSER, NOTIFY_PROXY_DIRECT,
 };
+pub(crate) use notify::{parse_socks5_proxy_url, ParsedSocks5Proxy};
 
 pub const DEFAULT_HISTORY_RETENTION_HOURS: u64 = 24;
 
@@ -110,6 +112,8 @@ pub struct AgentConfig {
     pub notify_hostname: Option<String>,
     pub notify_timeout_secs: u64,
     pub notify_cooldown_secs: u64,
+    pub notify_proxy: Option<String>,
+    pub notify_proxy_file: Option<PathBuf>,
     pub notify_webhooks: Vec<WebhookNotifyConfig>,
     pub notify_wecom_apps: Vec<WeComAppNotifyConfig>,
     pub notify_commands: Vec<CommandNotifyConfig>,
@@ -151,6 +155,8 @@ impl Default for AgentConfig {
             notify_hostname: None,
             notify_timeout_secs: DEFAULT_NOTIFY_TIMEOUT_SECS,
             notify_cooldown_secs: DEFAULT_NOTIFY_COOLDOWN_SECS,
+            notify_proxy: None,
+            notify_proxy_file: None,
             notify_webhooks: Vec::new(),
             notify_wecom_apps: Vec::new(),
             notify_commands: Vec::new(),
@@ -434,6 +440,12 @@ impl AgentConfig {
             "notify.cooldown_secs" | "notify.cooldown" | "notify_cooldown_secs" => {
                 self.notify_cooldown_secs = parse_u64(value)?
             }
+            "notify.proxy" | "notify.socks5_proxy" | "notify_proxy" => {
+                self.notify_proxy = non_empty_string_option(value)
+            }
+            "notify.proxy_file" | "notify.socks5_proxy_file" | "notify_proxy_file" => {
+                self.notify_proxy_file = non_empty_path(value)
+            }
             "web.enabled" | "web_enable" | "web_enabled" => self.web_enabled = parse_bool(value)?,
             "web.bind" | "web_bind" | "web.binds" | "web_binds" => {
                 self.web_bind = parse_web_bind_list(value)?
@@ -634,6 +646,12 @@ fn is_inline_external_notify_key(key: &str) -> bool {
             | "notify.cooldown_secs"
             | "notify.cooldown"
             | "notify_cooldown_secs"
+            | "notify.proxy"
+            | "notify.socks5_proxy"
+            | "notify_proxy"
+            | "notify.proxy_file"
+            | "notify.socks5_proxy_file"
+            | "notify_proxy_file"
     )
 }
 
@@ -1591,5 +1609,89 @@ url = "https://example.invalid/hook"
         assert!(bad_interval
             .to_string()
             .contains("duplicate_check_interval must be between 1 and 14400"));
+    }
+
+    #[test]
+    fn parses_and_validates_socks5_proxy_configs() {
+        let inline = AgentConfig::from_toml_str(
+            r#"
+            [notify]
+            proxy = "socks5h://user%40lab:p%40ss@127.0.0.1"
+
+            [[notify.webhooks]]
+            name = "feishu"
+            url = "https://open.feishu.cn/open-apis/bot/v2/hook/abc"
+            proxy = "none"
+
+            [[notify.wecom_apps]]
+            name = "ops-app"
+            corpid = "ww123"
+            corpsecret = "sec"
+            agentid = 1000002
+            proxy = "socks5://[::1]:10808"
+
+            [[notify.emails]]
+            name = "ops-mail"
+            host = "smtp.example.com"
+            from = "alerts@example.com"
+            to = ["admin@example.com"]
+            proxy_file = "/etc/openapc/notify/mail.proxy"
+            "#,
+        )
+        .expect("parse inline socks5 proxy config");
+        assert_eq!(
+            inline.notify_proxy.as_deref(),
+            Some("socks5h://user%40lab:p%40ss@127.0.0.1")
+        );
+        assert_eq!(inline.notify_webhooks[0].proxy.as_deref(), Some("direct"));
+        assert_eq!(
+            inline.notify_wecom_apps[0].proxy.as_deref(),
+            Some("socks5://[::1]:10808")
+        );
+        assert_eq!(
+            inline.notify_emails[0].proxy_file.as_deref(),
+            Some(Path::new("/etc/openapc/notify/mail.proxy"))
+        );
+
+        let standalone = NotificationsFileConfig::from_toml_str(
+            r#"
+            proxy = "socks5://127.0.0.1:1080"
+
+            [[webhooks]]
+            name = "tg"
+            preset = "telegram"
+            url = "https://api.telegram.org/bot123/sendMessage"
+            chat_id = "12345"
+            proxy = "direct"
+            "#,
+        )
+        .expect("parse standalone socks5 proxy");
+        assert_eq!(standalone.proxy.as_deref(), Some("socks5://127.0.0.1:1080"));
+        assert_eq!(standalone.webhooks[0].proxy.as_deref(), Some("direct"));
+
+        assert!(AgentConfig::from_toml_str(
+            r#"
+            [notify]
+            config_file = "/etc/openapc/notifications.toml"
+            proxy = "socks5h://127.0.0.1:1080"
+            "#,
+        )
+        .is_err());
+
+        assert!(NotificationsFileConfig::from_toml_str("proxy = \"direct\"\n").is_err());
+        assert!(
+            NotificationsFileConfig::from_toml_str("proxy = \"http://127.0.0.1:8080\"\n").is_err()
+        );
+        assert!(
+            NotificationsFileConfig::from_toml_str("proxy = \"socks5://127.0.0.1:0\"\n").is_err()
+        );
+        assert!(NotificationsFileConfig::from_toml_str(
+            "proxy = \"socks5://127.0.0.1:1080/path\"\n"
+        )
+        .is_err());
+
+        let too_long_user = "a".repeat(256);
+        let too_long_cfg = format!("proxy = \"socks5://{too_long_user}:pw@127.0.0.1:1080\"\n");
+        assert!(NotificationsFileConfig::from_toml_str(&too_long_cfg).is_err());
     }
 }

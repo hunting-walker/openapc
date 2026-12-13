@@ -108,16 +108,16 @@ Error responses return JSON:
 
 | Method & Path | Access | Description |
 | --- | --- | --- |
-| `GET /api/v1/notify/config` | Read | Returns notification defaults, secret-source metadata (without exposing raw secrets), supported event names, webhook presets, WeCom app message types, email security modes, and channel details. |
-| `PUT /api/v1/notify/settings` | Write | Updates `{ all, hostname, timeout_secs, cooldown_secs }`. |
-| `POST /api/v1/notify/channels` | Write | Creates a `webhook`, `wecom_app`, or `email` channel (`409` on duplicate name). |
-| `PUT /api/v1/notify/channels/{name}` | Write | Updates an existing `webhook`, `wecom_app`, or `email` channel. |
+| `GET /api/v1/notify/config` | Read | Returns notification defaults (including masked SOCKS5 proxy status), secret-source metadata (without exposing raw secrets), supported event names, webhook presets, WeCom app message types, email security modes, and channel details. |
+| `PUT /api/v1/notify/settings` | Write | Updates `{ all, hostname, timeout_secs, cooldown_secs, proxy?, clear_proxy? }`. |
+| `POST /api/v1/notify/channels` | Write | Creates a `webhook`, `wecom_app`, or `email` channel (`409` on duplicate name; supports optional `proxy` / `clear_proxy`). |
+| `PUT /api/v1/notify/channels/{name}` | Write | Updates an existing `webhook`, `wecom_app`, or `email` channel (omitting `proxy` with `clear_proxy` unset preserves existing proxy config). |
 | `DELETE /api/v1/notify/channels/{name}` | Write | Deletes an existing `webhook`, `wecom_app`, or `email` channel. |
 | `POST /api/v1/notify/test` | Write | Body `{}` or `{"channel": "<name>"}`. Dispatches a synchronous test notification to all enabled channels or the named channel and returns per-channel delivery results. |
 
 > **Security Guards (`403 Forbidden`)**:
 > - `command` channels execute local binaries and are read-only over HTTP (`POST`/`PUT`/`DELETE` rejected).
-> - Creating or modifying `url_file`, `bearer_token_file`, `corpsecret_file`, or `password_file` paths is rejected over HTTP; configure `*_file` paths directly in host TOML files. Updating non-secret fields on a channel that already uses a `*_file` path is allowed if the path is unchanged.
+> - Creating or modifying `url_file`, `bearer_token_file`, `corpsecret_file`, `password_file`, or `proxy_file` paths is rejected over HTTP; configure `*_file` paths directly in host TOML files. Updating non-secret fields on a channel that already uses a `*_file` path is allowed if the path is unchanged.
 
 ### PowerChute HID Settings & UPS Controls (USB `hiddev` Only)
 

@@ -28,7 +28,9 @@ export function useOpenApcNotifications(context: OpenApcNotificationsContext) {
     all: false,
     hostname: '',
     timeout_secs: '8' as string | number | undefined,
-    cooldown_secs: '60' as string | number | undefined
+    cooldown_secs: '60' as string | number | undefined,
+    proxy: '',
+    clear_proxy: false
   })
 
   const notifyChannels = computed<NotifyChannelDetailResponse[]>(() =>
@@ -41,6 +43,8 @@ export function useOpenApcNotifications(context: OpenApcNotificationsContext) {
     notifyDefaultsDraft.hostname = next.hostname ?? ''
     notifyDefaultsDraft.timeout_secs = String(next.timeout_secs)
     notifyDefaultsDraft.cooldown_secs = String(next.cooldown_secs)
+    notifyDefaultsDraft.proxy = ''
+    notifyDefaultsDraft.clear_proxy = false
   }
 
   function clearNotifyConfig() {
@@ -78,6 +82,7 @@ export function useOpenApcNotifications(context: OpenApcNotificationsContext) {
     }
     const timeoutText = String(notifyDefaultsDraft.timeout_secs ?? '').trim()
     const cooldownText = String(notifyDefaultsDraft.cooldown_secs ?? '').trim()
+    const proxyText = String(notifyDefaultsDraft.proxy ?? '').trim()
     const timeoutSecs = timeoutText ? Number(timeoutText) : Number.NaN
     const cooldownSecs = cooldownText ? Number(cooldownText) : Number.NaN
     if (!Number.isInteger(timeoutSecs) || timeoutSecs < 1) {
@@ -86,6 +91,14 @@ export function useOpenApcNotifications(context: OpenApcNotificationsContext) {
     }
     if (!Number.isInteger(cooldownSecs) || cooldownSecs < 0) {
       context.error.value = 'Cooldown must be a non-negative integer.'
+      return false
+    }
+    if (
+      !notifyDefaultsDraft.clear_proxy
+      && proxyText
+      && !/^socks5h?:\/\//i.test(proxyText)
+    ) {
+      context.error.value = 'Default SOCKS5 proxy must start with socks5:// or socks5h://.'
       return false
     }
 
@@ -98,7 +111,12 @@ export function useOpenApcNotifications(context: OpenApcNotificationsContext) {
           all: notifyDefaultsDraft.all,
           hostname: String(notifyDefaultsDraft.hostname ?? '').trim() || null,
           timeout_secs: timeoutSecs,
-          cooldown_secs: cooldownSecs
+          cooldown_secs: cooldownSecs,
+          ...(notifyDefaultsDraft.clear_proxy
+            ? { clear_proxy: true }
+            : proxyText
+              ? { proxy: proxyText }
+              : {})
         }
         const response = await requestClient.put<NotifyManagementResponse>(
           '/api/v1/notify/settings',

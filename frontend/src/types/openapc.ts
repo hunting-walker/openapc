@@ -164,6 +164,7 @@ export interface ConfigResponse {
     hostname?: string | null
     timeout_secs?: number
     cooldown_secs?: number
+    proxy?: string | null
     channels?: NotifyChannelConfigResponse[]
   }
   web: {
@@ -339,6 +340,10 @@ export interface NotifyChannelDetailResponse {
   timeout_secs: number | null
   cooldown_secs: number | null
   effective_cooldown_secs: number
+  proxy_configured?: boolean
+  proxy_source?: 'inline' | 'file' | 'direct' | 'none'
+  proxy_file?: string | null
+  proxy_preview?: string | null
   webhook: WebhookChannelDetailResponse | null
   wecom_app: WeComAppChannelDetailResponse | null
   command: CommandChannelDetailResponse | null
@@ -352,6 +357,10 @@ export interface NotifyManagementResponse {
   effective_hostname: string
   timeout_secs: number
   cooldown_secs: number
+  proxy_configured?: boolean
+  proxy_source?: 'inline' | 'file' | 'none'
+  proxy_file?: string | null
+  proxy_preview?: string | null
   persisted: boolean
   available_events: string[]
   default_events: string[]
@@ -366,6 +375,8 @@ export interface NotifySettingsUpdateRequest {
   hostname: string | null
   timeout_secs: number
   cooldown_secs: number
+  proxy?: string
+  clear_proxy?: boolean
 }
 
 export interface NotifyChannelUpsertRequest {
@@ -375,6 +386,8 @@ export interface NotifyChannelUpsertRequest {
   events: string[]
   timeout_secs: number | null
   cooldown_secs: number | null
+  proxy?: string
+  clear_proxy?: boolean
   webhook?: {
     preset: string
     url?: string

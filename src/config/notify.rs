@@ -10,6 +10,183 @@ pub const DEFAULT_NOTIFY_TIMEOUT_SECS: u64 = 8;
 pub const DEFAULT_NOTIFY_COOLDOWN_SECS: u64 = 60;
 pub const DEFAULT_WECOM_API_BASE_URL: &str = "https://qyapi.weixin.qq.com";
 pub const DEFAULT_WECOM_TOUSER: &str = "@all";
+pub const DEFAULT_SOCKS5_PORT: u16 = 1080;
+pub const NOTIFY_PROXY_DIRECT: &str = "direct";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedSocks5Proxy {
+    pub raw_url: String,
+    pub masked: String,
+    pub host: String,
+    pub port: u16,
+    pub remote_dns: bool,
+    pub auth: Option<(String, String)>,
+}
+
+pub fn is_direct_proxy(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "direct" | "none"
+    )
+}
+
+pub fn normalize_channel_proxy_value(value: &str) -> String {
+    if is_direct_proxy(value) {
+        NOTIFY_PROXY_DIRECT.to_string()
+    } else {
+        value.trim().to_string()
+    }
+}
+
+pub(crate) fn parse_socks5_proxy_url(field: &str, raw: &str) -> AppResult<ParsedSocks5Proxy> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(app_error(format!("{field} cannot be empty")));
+    }
+
+    let url = reqwest::Url::parse(trimmed).map_err(|_| {
+        app_error(format!(
+            "{field} must be a valid socks5:// or socks5h:// URL"
+        ))
+    })?;
+
+    let remote_dns = match url.scheme() {
+        "socks5" => false,
+        "socks5h" => true,
+        _ => {
+            return Err(app_error(format!(
+                "{field} must use socks5:// or socks5h:// scheme"
+            )));
+        }
+    };
+
+    let host_display = url
+        .host_str()
+        .filter(|host| !host.is_empty())
+        .ok_or_else(|| app_error(format!("{field} must include a proxy host")))?;
+    let host = host_display
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host_display)
+        .to_string();
+
+    let port = match url.port() {
+        Some(0) => {
+            return Err(app_error(format!(
+                "{field} port must be between 1 and 65535"
+            )));
+        }
+        Some(port) => port,
+        None => DEFAULT_SOCKS5_PORT,
+    };
+
+    if (!url.path().is_empty() && url.path() != "/")
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(app_error(format!(
+            "{field} must not include a path, query, or fragment"
+        )));
+    }
+
+    let auth = if !url.username().is_empty() || url.password().is_some() {
+        let username = percent_decode_utf8(url.username(), field)?;
+        let password = match url.password() {
+            Some(password) => percent_decode_utf8(password, field)?,
+            None => String::new(),
+        };
+        if username.len() > 255 || password.len() > 255 {
+            return Err(app_error(format!(
+                "{field} username and password must each be at most 255 bytes"
+            )));
+        }
+        Some((username, password))
+    } else {
+        None
+    };
+
+    let mut canonical = url.clone();
+    if canonical.port().is_none() {
+        let _ = canonical.set_port(Some(port));
+    }
+    let raw_url = canonical.to_string();
+    let masked = if auth.is_some() {
+        format!("{}://***@{host_display}:{port}", url.scheme())
+    } else {
+        format!("{}://{host_display}:{port}", url.scheme())
+    };
+
+    Ok(ParsedSocks5Proxy {
+        raw_url,
+        masked,
+        host,
+        port,
+        remote_dns,
+        auth,
+    })
+}
+
+pub fn validate_socks5_proxy_url(field: &str, raw: &str, allow_direct: bool) -> AppResult<()> {
+    if is_direct_proxy(raw) {
+        if allow_direct {
+            return Ok(());
+        }
+        return Err(app_error(format!(
+            "{field} cannot be \"direct\"; omit proxy to connect directly"
+        )));
+    }
+    parse_socks5_proxy_url(field, raw).map(|_| ())
+}
+
+pub fn mask_proxy_url(raw: &str) -> String {
+    if is_direct_proxy(raw) {
+        return NOTIFY_PROXY_DIRECT.to_string();
+    }
+    parse_socks5_proxy_url("proxy", raw)
+        .map(|parsed| parsed.masked)
+        .unwrap_or_else(|_| "configured".to_string())
+}
+
+fn percent_decode_utf8(input: &str, field: &str) -> AppResult<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%' {
+            if idx + 2 >= bytes.len() {
+                return Err(app_error(format!(
+                    "{field} contains malformed percent-encoded credentials"
+                )));
+            }
+            let hi = hex_nibble(bytes[idx + 1]).ok_or_else(|| {
+                app_error(format!(
+                    "{field} contains malformed percent-encoded credentials"
+                ))
+            })?;
+            let lo = hex_nibble(bytes[idx + 2]).ok_or_else(|| {
+                app_error(format!(
+                    "{field} contains malformed percent-encoded credentials"
+                ))
+            })?;
+            out.push((hi << 4) | lo);
+            idx += 3;
+        } else {
+            out.push(bytes[idx]);
+            idx += 1;
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|_| app_error(format!("{field} credentials must be valid UTF-8")))
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
 
 pub fn default_external_notify_events() -> Vec<EventKind> {
     vec![
@@ -193,6 +370,8 @@ pub struct WebhookNotifyConfig {
     pub chat_id: Option<String>,
     pub card_url: Option<String>,
     pub headers: BTreeMap<String, String>,
+    pub proxy: Option<String>,
+    pub proxy_file: Option<PathBuf>,
     pub events: Vec<EventKind>,
     pub timeout_secs: Option<u64>,
     pub cooldown_secs: Option<u64>,
@@ -215,6 +394,8 @@ pub struct WeComAppNotifyConfig {
     pub duplicate_check_interval: Option<u64>,
     pub card_url: Option<String>,
     pub api_base_url: Option<String>,
+    pub proxy: Option<String>,
+    pub proxy_file: Option<PathBuf>,
     pub events: Vec<EventKind>,
     pub timeout_secs: Option<u64>,
     pub cooldown_secs: Option<u64>,
@@ -280,6 +461,8 @@ pub struct EmailNotifyConfig {
     pub from: String,
     pub to: Vec<String>,
     pub subject_prefix: Option<String>,
+    pub proxy: Option<String>,
+    pub proxy_file: Option<PathBuf>,
     pub events: Vec<EventKind>,
     pub timeout_secs: Option<u64>,
     pub cooldown_secs: Option<u64>,
@@ -296,6 +479,8 @@ pub struct NotificationsFileConfig {
     pub hostname: Option<String>,
     pub timeout_secs: u64,
     pub cooldown_secs: u64,
+    pub proxy: Option<String>,
+    pub proxy_file: Option<PathBuf>,
     pub webhooks: Vec<WebhookNotifyConfig>,
     pub wecom_apps: Vec<WeComAppNotifyConfig>,
     pub commands: Vec<CommandNotifyConfig>,
@@ -308,6 +493,8 @@ impl Default for NotificationsFileConfig {
             hostname: None,
             timeout_secs: DEFAULT_NOTIFY_TIMEOUT_SECS,
             cooldown_secs: DEFAULT_NOTIFY_COOLDOWN_SECS,
+            proxy: None,
+            proxy_file: None,
             webhooks: Vec::new(),
             wecom_apps: Vec::new(),
             commands: Vec::new(),
@@ -333,6 +520,7 @@ impl NotificationsFileConfig {
     pub fn validate(&self) -> AppResult<()> {
         validate_notify_fields(
             self.timeout_secs,
+            self.proxy.as_deref(),
             &self.webhooks,
             &self.wecom_apps,
             &self.commands,
@@ -344,6 +532,8 @@ impl NotificationsFileConfig {
         config.notify_hostname = self.hostname.clone();
         config.notify_timeout_secs = self.timeout_secs;
         config.notify_cooldown_secs = self.cooldown_secs;
+        config.notify_proxy = self.proxy.clone();
+        config.notify_proxy_file = self.proxy_file.clone();
         config.notify_webhooks = self.webhooks.clone();
         config.notify_wecom_apps = self.wecom_apps.clone();
         config.notify_commands = self.commands.clone();
@@ -367,6 +557,13 @@ fn apply_notifications_table(
             }
             "cooldown_secs" | "cooldown" => {
                 target.cooldown_secs = expect_u64("notifications", &key, value)?;
+            }
+            "proxy" | "socks5_proxy" => {
+                target.proxy = optional_non_empty_string("notifications", &key, value)?;
+            }
+            "proxy_file" | "socks5_proxy_file" => {
+                target.proxy_file =
+                    optional_non_empty_string("notifications", &key, value)?.map(PathBuf::from);
             }
             "webhooks" => {
                 let items = value.as_array().ok_or_else(|| {
@@ -436,6 +633,8 @@ pub(super) fn parse_webhooks_toml(items: &[toml::Value]) -> AppResult<Vec<Webhoo
             chat_id: None,
             card_url: None,
             headers: BTreeMap::new(),
+            proxy: None,
+            proxy_file: None,
             events: default_external_notify_events(),
             timeout_secs: None,
             cooldown_secs: None,
@@ -478,6 +677,14 @@ pub(super) fn parse_webhooks_toml(items: &[toml::Value]) -> AppResult<Vec<Webhoo
                         webhook.headers.insert(header_name.clone(), header_str);
                     }
                 }
+                "proxy" | "socks5_proxy" => {
+                    webhook.proxy = optional_non_empty_string(&context, &key, value)?
+                        .map(|raw| normalize_channel_proxy_value(&raw));
+                }
+                "proxy_file" | "socks5_proxy_file" => {
+                    webhook.proxy_file =
+                        optional_non_empty_string(&context, &key, value)?.map(PathBuf::from)
+                }
                 "events" => webhook.events = expect_events(&context, value)?,
                 "timeout_secs" | "timeout" => {
                     webhook.timeout_secs = Some(expect_u64(&context, &key, value)?)
@@ -517,6 +724,8 @@ pub(super) fn parse_wecom_apps_toml(items: &[toml::Value]) -> AppResult<Vec<WeCo
             duplicate_check_interval: None,
             card_url: None,
             api_base_url: None,
+            proxy: None,
+            proxy_file: None,
             events: default_external_notify_events(),
             timeout_secs: None,
             cooldown_secs: None,
@@ -558,6 +767,14 @@ pub(super) fn parse_wecom_apps_toml(items: &[toml::Value]) -> AppResult<Vec<WeCo
                 }
                 "api_base_url" | "base_url" => {
                     app.api_base_url = optional_non_empty_string(&context, &key, value)?
+                }
+                "proxy" | "socks5_proxy" => {
+                    app.proxy = optional_non_empty_string(&context, &key, value)?
+                        .map(|raw| normalize_channel_proxy_value(&raw));
+                }
+                "proxy_file" | "socks5_proxy_file" => {
+                    app.proxy_file =
+                        optional_non_empty_string(&context, &key, value)?.map(PathBuf::from)
                 }
                 "events" => app.events = expect_events(&context, value)?,
                 "timeout_secs" | "timeout" => {
@@ -636,6 +853,8 @@ pub(super) fn parse_emails_toml(items: &[toml::Value]) -> AppResult<Vec<EmailNot
             from: String::new(),
             to: Vec::new(),
             subject_prefix: None,
+            proxy: None,
+            proxy_file: None,
             events: default_external_notify_events(),
             timeout_secs: None,
             cooldown_secs: None,
@@ -682,6 +901,14 @@ pub(super) fn parse_emails_toml(items: &[toml::Value]) -> AppResult<Vec<EmailNot
                 "subject_prefix" => {
                     email.subject_prefix = optional_non_empty_string(&context, &key, value)?
                 }
+                "proxy" | "socks5_proxy" => {
+                    email.proxy = optional_non_empty_string(&context, &key, value)?
+                        .map(|raw| normalize_channel_proxy_value(&raw));
+                }
+                "proxy_file" | "socks5_proxy_file" => {
+                    email.proxy_file =
+                        optional_non_empty_string(&context, &key, value)?.map(PathBuf::from)
+                }
                 "events" => email.events = expect_events(&context, value)?,
                 "timeout_secs" | "timeout" => {
                     email.timeout_secs = Some(expect_u64(&context, &key, value)?)
@@ -701,6 +928,7 @@ pub(super) fn parse_emails_toml(items: &[toml::Value]) -> AppResult<Vec<EmailNot
 pub(super) fn validate_notify_config(config: &AgentConfig) -> AppResult<()> {
     validate_notify_fields(
         config.notify_timeout_secs,
+        config.notify_proxy.as_deref(),
         &config.notify_webhooks,
         &config.notify_wecom_apps,
         &config.notify_commands,
@@ -710,6 +938,7 @@ pub(super) fn validate_notify_config(config: &AgentConfig) -> AppResult<()> {
 
 fn validate_notify_fields(
     timeout_secs: u64,
+    global_proxy: Option<&str>,
     webhooks: &[WebhookNotifyConfig],
     wecom_apps: &[WeComAppNotifyConfig],
     commands: &[CommandNotifyConfig],
@@ -718,6 +947,9 @@ fn validate_notify_fields(
     if timeout_secs == 0 {
         return Err(app_error("notify.timeout_secs must be greater than zero"));
     }
+    if let Some(proxy) = global_proxy {
+        validate_socks5_proxy_url("notify.proxy", proxy, false)?;
+    }
 
     let mut seen_names = HashSet::new();
 
@@ -725,6 +957,9 @@ fn validate_notify_fields(
         let context = format!("notify.webhooks[{index}]");
         validate_channel_name(&context, &webhook.name, &mut seen_names)?;
         validate_optional_timeout(&context, webhook.timeout_secs)?;
+        if let Some(proxy) = &webhook.proxy {
+            validate_socks5_proxy_url(&format!("{context}.proxy"), proxy, true)?;
+        }
         if webhook.url.is_none() && webhook.url_file.is_none() {
             return Err(app_error(format!("{context} requires url or url_file")));
         }
@@ -778,6 +1013,9 @@ fn validate_notify_fields(
         if let Some(api_base_url) = &app.api_base_url {
             validate_http_url(&format!("{context}.api_base_url"), api_base_url)?;
         }
+        if let Some(proxy) = &app.proxy {
+            validate_socks5_proxy_url(&format!("{context}.proxy"), proxy, true)?;
+        }
     }
 
     for (index, command) in commands.iter().enumerate() {
@@ -813,6 +1051,9 @@ fn validate_notify_fields(
             return Err(app_error(format!(
                 "{context}.username is required when password or password_file is set"
             )));
+        }
+        if let Some(proxy) = &email.proxy {
+            validate_socks5_proxy_url(&format!("{context}.proxy"), proxy, true)?;
         }
     }
 

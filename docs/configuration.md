@@ -89,7 +89,7 @@ Energy consumption (`energy_kwh`) is integrated in memory using monotonic `Insta
 | `all` | `false` | `true` / `false` | Sends local terminal broadcasts via `wall` when power events occur. Live-editable via Web UI/API. |
 | `config_file` | `None` (in code) / `"/etc/openapc/notifications.toml"` (packaged) | File path | Dedicated mode `0600` file for external notification defaults and channels. Relative paths resolve relative to `openapc.toml`. |
 
-> **Important**: `[notify] config_file` cannot be combined with inline external notification keys (`hostname`, `timeout_secs`, `cooldown_secs`) or inline `[[notify.webhooks]]` / `[[notify.wecom_apps]]` / `[[notify.commands]]` / `[[notify.emails]]` tables in `openapc.toml`. Keep external notification config in `notifications.toml` when `config_file` is set.
+> **Important**: `[notify] config_file` cannot be combined with inline external notification keys (`hostname`, `timeout_secs`, `cooldown_secs`, `proxy`, `proxy_file`) or inline `[[notify.webhooks]]` / `[[notify.wecom_apps]]` / `[[notify.commands]]` / `[[notify.emails]]` tables in `openapc.toml`. Keep external notification config in `notifications.toml` when `config_file` is set.
 
 See [Notification Channels](notifications.md) for the complete `notifications.toml` schema.
 
@@ -175,7 +175,7 @@ Changes to the following settings must be edited directly on the host and applie
 - `[events] event_log`, `[history] log_file`
 - `[notify] config_file` and `[[commands]]` hook definitions
 - `[web]` enablement, `bind`, `static_dir`, `allow_writes`, `allow_power_off`, and `[web.auth*]` keys
-- Secret file paths (`url_file`, `bearer_token_file`, `corpsecret_file`, `password_file`) — creating or changing these paths is explicitly blocked (`403 Forbidden`) over HTTP.
+- Secret file paths (`url_file`, `bearer_token_file`, `corpsecret_file`, `password_file`, `proxy_file`) — creating or changing these paths is explicitly blocked (`403 Forbidden`) over HTTP.
 
 ---
 

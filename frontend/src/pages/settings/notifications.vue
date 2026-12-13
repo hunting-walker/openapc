@@ -40,6 +40,12 @@ const channelForm = reactive({
   events: [] as string[],
   timeout_secs: '' as string | number | undefined,
   cooldown_secs: '' as string | number | undefined,
+  proxy_mode: 'inherit' as 'inherit' | 'direct' | 'custom',
+  proxy: '',
+  proxy_source: 'none' as 'inline' | 'file' | 'direct' | 'none',
+  proxy_file: '',
+  proxy_preview: '',
+  proxy_configured: false,
   preset: 'feishu',
   url_source: 'none' as 'inline' | 'file' | 'none',
   url: '',
@@ -116,6 +122,12 @@ const channelKindItems = [
   { label: 'SMTP Email', value: 'email' }
 ]
 
+const proxyModeItems = [
+  { label: 'Inherit default', value: 'inherit' },
+  { label: 'Direct (bypass default proxy)', value: 'direct' },
+  { label: 'Custom SOCKS5 proxy', value: 'custom' }
+]
+
 const presetItems = computed(() =>
   (notifyConfig.value?.webhook_presets ?? Object.keys(presetLabels)).map(value => ({
     label: presetLabels[value] ?? value,
@@ -182,6 +194,19 @@ const hasEnabledChannel = computed(() =>
 
 const isEditing = computed(() => editingChannelName.value !== null)
 const notifyConfigFileLabel = computed(() => notifyConfig.value?.config_file ?? 'openapc.toml')
+const notifyDefaultProxyDescription = computed(() => {
+  const cfg = notifyConfig.value
+  if (cfg?.proxy_source === 'file' && cfg.proxy_file) {
+    return `Loaded from host file ${cfg.proxy_file}. Leave blank to keep, enter a socks5:// or socks5h:// URL to replace, or remove it.`
+  }
+  if (cfg?.proxy_configured) {
+    return `Current: ${cfg.proxy_preview ?? 'configured'}. Leave blank to keep, or enter a new socks5:// or socks5h:// URL.`
+  }
+  return 'Optional default socks5:// or socks5h:// proxy for webhooks, WeCom apps, and SMTP email (e.g. socks5h://127.0.0.1:1080).'
+})
+const channelCustomProxyRequired = computed(() =>
+  !isEditing.value || (channelForm.proxy_source !== 'inline' && channelForm.proxy_source !== 'file')
+)
 
 onMounted(() => {
   if (!notifyConfig.value) {
@@ -190,7 +215,19 @@ onMounted(() => {
 })
 
 function channelDescription(channel: NotifyChannelDetailResponse): string {
-  return `${channel.detail} · ${channel.events.length} events · ${channel.effective_cooldown_secs}s cooldown`
+  const parts = [
+    channel.detail,
+    `${channel.events.length} events`,
+    `${channel.effective_cooldown_secs}s cooldown`
+  ]
+  if (channel.proxy_source === 'direct') {
+    parts.push('proxy: direct')
+  } else if (channel.proxy_source === 'file') {
+    parts.push('proxy: file')
+  } else if (channel.proxy_source === 'inline') {
+    parts.push(`proxy: ${channel.proxy_preview ?? 'socks5'}`)
+  }
+  return parts.join(' · ')
 }
 
 function resetForm() {
@@ -202,6 +239,12 @@ function resetForm() {
   channelForm.events = [...defaultEvents.value]
   channelForm.timeout_secs = ''
   channelForm.cooldown_secs = ''
+  channelForm.proxy_mode = 'inherit'
+  channelForm.proxy = ''
+  channelForm.proxy_source = 'none'
+  channelForm.proxy_file = ''
+  channelForm.proxy_preview = ''
+  channelForm.proxy_configured = false
   channelForm.preset = 'feishu'
   channelForm.url_source = 'none'
   channelForm.url = ''
@@ -261,6 +304,16 @@ function openEditModal(channel: NotifyChannelDetailResponse) {
   channelForm.events = [...channel.events]
   channelForm.timeout_secs = channel.timeout_secs != null ? String(channel.timeout_secs) : ''
   channelForm.cooldown_secs = channel.cooldown_secs != null ? String(channel.cooldown_secs) : ''
+  const proxySource = channel.proxy_source ?? 'none'
+  channelForm.proxy_source = proxySource
+  channelForm.proxy_file = channel.proxy_file ?? ''
+  channelForm.proxy_preview = channel.proxy_preview ?? ''
+  channelForm.proxy_configured = channel.proxy_configured ?? false
+  channelForm.proxy_mode = proxySource === 'direct'
+    ? 'direct'
+    : (proxySource === 'inline' || proxySource === 'file')
+        ? 'custom'
+        : 'inherit'
 
   if (channel.kind === 'webhook' && channel.webhook) {
     channelForm.preset = channel.webhook.preset
@@ -358,6 +411,31 @@ async function submitChannelForm() {
     return
   }
 
+  const trimmedProxy = channelForm.proxy.trim()
+  let proxyPayload: { proxy?: string, clear_proxy?: boolean } = {}
+  if (channelForm.proxy_mode === 'inherit') {
+    if (isEditing.value && channelForm.proxy_configured) {
+      proxyPayload = { clear_proxy: true }
+    }
+  } else if (channelForm.proxy_mode === 'direct') {
+    proxyPayload = { proxy: 'direct' }
+  } else {
+    if (!trimmedProxy && channelCustomProxyRequired.value) {
+      formValidationError.value = 'SOCKS5 proxy URL is required when custom proxy mode is selected.'
+      return
+    }
+    if (
+      trimmedProxy
+      && !/^socks5h?:\/\//i.test(trimmedProxy)
+    ) {
+      formValidationError.value = 'SOCKS5 proxy URL must start with socks5:// or socks5h://.'
+      return
+    }
+    if (trimmedProxy) {
+      proxyPayload = { proxy: trimmedProxy }
+    }
+  }
+
   let payload: NotifyChannelUpsertRequest
   if (channelForm.kind === 'webhook') {
     const url = channelForm.url.trim()
@@ -372,6 +450,7 @@ async function submitChannelForm() {
       events: [...channelForm.events],
       timeout_secs: timeoutSecs,
       cooldown_secs: cooldownSecs,
+      ...proxyPayload,
       webhook: {
         preset: channelForm.preset,
         url: url || undefined,
@@ -399,6 +478,7 @@ async function submitChannelForm() {
       events: [...channelForm.events],
       timeout_secs: timeoutSecs,
       cooldown_secs: cooldownSecs,
+      ...proxyPayload,
       wecom_app: {
         corpid,
         corpsecret: corpsecret || undefined,
@@ -433,6 +513,7 @@ async function submitChannelForm() {
       events: [...channelForm.events],
       timeout_secs: timeoutSecs,
       cooldown_secs: cooldownSecs,
+      ...proxyPayload,
       email: {
         host,
         port,
@@ -606,6 +687,29 @@ async function confirmDeleteChannel() {
           <UBadge color="neutral" variant="subtle">
             s
           </UBadge>
+        </div>
+      </UFormField>
+
+      <UFormField
+        name="notify.proxy"
+        label="Default SOCKS5 proxy"
+        :description="notifyDefaultProxyDescription"
+        class="flex max-sm:flex-col justify-between items-start gap-4"
+      >
+        <div class="flex flex-col items-end gap-2 max-sm:items-start">
+          <UInput
+            v-model="notifyDefaultsDraft.proxy"
+            type="password"
+            :placeholder="notifyConfig?.proxy_configured ? (notifyConfig.proxy_preview ?? 'Configured (leave blank to keep)') : 'socks5h://127.0.0.1:1080'"
+            class="w-64"
+            :disabled="!canWrite || notifyDefaultsDraft.clear_proxy"
+          />
+          <UCheckbox
+            v-if="notifyConfig?.proxy_configured"
+            v-model="notifyDefaultsDraft.clear_proxy"
+            label="Remove saved proxy"
+            :disabled="!canWrite"
+          />
         </div>
       </UFormField>
 
@@ -1045,6 +1149,40 @@ async function confirmDeleteChannel() {
               v-model="channelForm.clear_password"
               label="Remove saved password"
             />
+          </template>
+
+          <UFormField label="SOCKS5 proxy">
+            <USelect
+              v-model="channelForm.proxy_mode"
+              :items="proxyModeItems"
+              value-key="value"
+              label-key="label"
+              class="w-full"
+            />
+          </UFormField>
+
+          <template v-if="channelForm.proxy_mode === 'custom'">
+            <UAlert
+              v-if="isEditing && channelForm.proxy_source === 'file' && channelForm.proxy_file"
+              color="neutral"
+              variant="soft"
+              icon="i-lucide-info"
+              :title="`Local proxy file configured in ${notifyConfigFileLabel}`"
+              :description="`Proxy file: ${channelForm.proxy_file} · Leave SOCKS5 proxy URL blank to keep it, or enter an inline URL to replace it.`"
+            />
+
+            <UFormField
+              label="SOCKS5 proxy URL"
+              :required="channelCustomProxyRequired"
+              :description="isEditing && channelForm.proxy_source === 'inline' ? `Current: ${channelForm.proxy_preview || 'configured'}. Leave blank to keep.` : 'Use socks5:// (local DNS) or socks5h:// (proxy DNS), optionally with user:pass@host:port.'"
+            >
+              <UInput
+                v-model="channelForm.proxy"
+                type="password"
+                :placeholder="isEditing && !channelCustomProxyRequired ? 'Configured (leave blank to keep)' : 'socks5h://127.0.0.1:1080'"
+                class="w-full"
+              />
+            </UFormField>
           </template>
 
           <div class="grid gap-4 sm:grid-cols-2">

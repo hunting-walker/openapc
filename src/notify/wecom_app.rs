@@ -8,6 +8,7 @@ use serde_json::{json, Map, Value};
 use crate::config::{WeComAppMsgType, WeComAppNotifyConfig};
 use crate::{app_error, AppResult};
 
+use super::proxy::{self, EffectiveNotifyProxy};
 use super::{read_secret_file, wecom, NotificationPayload};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -33,6 +34,7 @@ pub(super) fn send_wecom_app(
     config: &WeComAppNotifyConfig,
     payload: &NotificationPayload,
     timeout: Duration,
+    proxy: &EffectiveNotifyProxy,
 ) -> AppResult<()> {
     let corpsecret = resolve_corpsecret(config)?;
     let api_base_url = config.effective_api_base_url().to_string();
@@ -42,20 +44,17 @@ pub(super) fn send_wecom_app(
         corpsecret: corpsecret.clone(),
     };
 
-    let client = Client::builder()
-        .timeout(timeout)
-        .build()
-        .map_err(|err| app_error(format!("failed to create WeCom HTTP client: {err}")))?;
+    let client = proxy::build_http_client(timeout, proxy, "WeCom")?;
 
     let body = build_app_message_body(config, payload);
-    let (mut token, mut from_cache) = get_or_fetch_token(&client, &cache_key)?;
+    let (mut token, mut from_cache) = get_or_fetch_token(&client, &cache_key, proxy)?;
 
     for attempt in 0..2 {
-        match post_app_message(&client, &api_base_url, &token, &body) {
+        match post_app_message(&client, &api_base_url, &token, &body, proxy) {
             Ok(()) => return Ok(()),
             Err(SendError::TokenExpired) if from_cache && attempt == 0 => {
                 invalidate_token(&cache_key);
-                token = fetch_and_cache_token(&client, &cache_key)?;
+                token = fetch_and_cache_token(&client, &cache_key, proxy)?;
                 from_cache = false;
             }
             Err(SendError::TokenExpired) => {
@@ -176,7 +175,11 @@ fn resolve_corpsecret(config: &WeComAppNotifyConfig) -> AppResult<String> {
     }
 }
 
-fn get_or_fetch_token(client: &Client, key: &TokenCacheKey) -> AppResult<(String, bool)> {
+fn get_or_fetch_token(
+    client: &Client,
+    key: &TokenCacheKey,
+    proxy: &EffectiveNotifyProxy,
+) -> AppResult<(String, bool)> {
     let now = Instant::now();
     if let Ok(guard) = token_cache().lock() {
         if let Some(entry) = guard.get(key) {
@@ -185,7 +188,7 @@ fn get_or_fetch_token(client: &Client, key: &TokenCacheKey) -> AppResult<(String
             }
         }
     }
-    let token = fetch_and_cache_token(client, key)?;
+    let token = fetch_and_cache_token(client, key, proxy)?;
     Ok((token, false))
 }
 
@@ -195,8 +198,12 @@ fn invalidate_token(key: &TokenCacheKey) {
     }
 }
 
-fn fetch_and_cache_token(client: &Client, key: &TokenCacheKey) -> AppResult<String> {
-    let (token, expires_in) = fetch_access_token(client, key)?;
+fn fetch_and_cache_token(
+    client: &Client,
+    key: &TokenCacheKey,
+    proxy: &EffectiveNotifyProxy,
+) -> AppResult<String> {
+    let (token, expires_in) = fetch_access_token(client, key, proxy)?;
     let now = Instant::now();
     if expires_in > 1 {
         let margin = if expires_in > 240 {
@@ -219,7 +226,11 @@ fn fetch_and_cache_token(client: &Client, key: &TokenCacheKey) -> AppResult<Stri
     Ok(token)
 }
 
-fn fetch_access_token(client: &Client, key: &TokenCacheKey) -> AppResult<(String, u64)> {
+fn fetch_access_token(
+    client: &Client,
+    key: &TokenCacheKey,
+    proxy: &EffectiveNotifyProxy,
+) -> AppResult<(String, u64)> {
     let url = format!("{}/cgi-bin/gettoken", key.api_base_url);
     let response = client
         .get(&url)
@@ -229,10 +240,8 @@ fn fetch_access_token(client: &Client, key: &TokenCacheKey) -> AppResult<(String
         ])
         .send()
         .map_err(|err| {
-            app_error(format!(
-                "wecom gettoken request failed: {}",
-                err.without_url()
-            ))
+            let sanitized = proxy::sanitize_proxy_error(&err.without_url().to_string(), proxy);
+            app_error(format!("wecom gettoken request failed: {sanitized}"))
         })?;
 
     let status = response.status();
@@ -290,6 +299,7 @@ fn post_app_message(
     api_base_url: &str,
     access_token: &str,
     body: &Value,
+    proxy: &EffectiveNotifyProxy,
 ) -> Result<(), SendError> {
     let url = format!("{api_base_url}/cgi-bin/message/send");
     let response = client
@@ -298,9 +308,9 @@ fn post_app_message(
         .json(body)
         .send()
         .map_err(|err| {
+            let sanitized = proxy::sanitize_proxy_error(&err.without_url().to_string(), proxy);
             SendError::Other(app_error(format!(
-                "wecom message/send request failed: {}",
-                err.without_url()
+                "wecom message/send request failed: {sanitized}"
             )))
         })?;
 
@@ -385,6 +395,8 @@ mod tests {
             duplicate_check_interval: None,
             card_url: None,
             api_base_url: Some(base_url),
+            proxy: None,
+            proxy_file: None,
             events: vec![EventKind::OnBattery],
             timeout_secs: Some(5),
             cooldown_secs: Some(0),
@@ -509,9 +521,21 @@ mod tests {
         let payload = sample_payload();
 
         // First send: fetches tok-1 and sends message (send_calls=1)
-        send_wecom_app(&cfg, &payload, Duration::from_secs(3)).expect("first send ok");
+        send_wecom_app(
+            &cfg,
+            &payload,
+            Duration::from_secs(3),
+            &EffectiveNotifyProxy::Default,
+        )
+        .expect("first send ok");
         // Second send: reuses cached tok-1 -> gets 42001 (send_calls=2) -> fetches tok-2 -> retries (send_calls=3)
-        send_wecom_app(&cfg, &payload, Duration::from_secs(3)).expect("retry send ok");
+        send_wecom_app(
+            &cfg,
+            &payload,
+            Duration::from_secs(3),
+            &EffectiveNotifyProxy::Default,
+        )
+        .expect("retry send ok");
 
         handle.join().expect("join mock wecom api");
         let calls = recorded.lock().unwrap();
@@ -563,18 +587,91 @@ mod tests {
         cfg.corpsecret = Some(format!("super-secret-leak-check-{addr}"));
         let payload = sample_payload();
 
-        let err1 = send_wecom_app(&cfg, &payload, Duration::from_secs(3)).unwrap_err();
+        let err1 = send_wecom_app(
+            &cfg,
+            &payload,
+            Duration::from_secs(3),
+            &EffectiveNotifyProxy::Default,
+        )
+        .unwrap_err();
         let msg1 = err1.to_string();
         assert!(msg1.contains("40001"));
         assert!(!msg1.contains("super-secret-leak-check"));
 
-        let err2 = send_wecom_app(&cfg, &payload, Duration::from_secs(3)).unwrap_err();
+        let err2 = send_wecom_app(
+            &cfg,
+            &payload,
+            Duration::from_secs(3),
+            &EffectiveNotifyProxy::Default,
+        )
+        .unwrap_err();
         let msg2 = err2.to_string();
         assert!(msg2.contains("60020"));
         assert!(!msg2.contains("super-secret-leak-check"));
         assert!(!msg2.contains("secret-access-token"));
 
         handle.join().expect("join mock wecom err");
+    }
+
+    #[test]
+    fn delivers_wecom_app_through_socks5_proxy() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock wecom api");
+        let addr = listener.local_addr().expect("mock addr");
+
+        let handle = thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept proxied wecom request");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .expect("set timeout");
+                let req = read_full_http_request(&mut stream);
+                let first_line = req.lines().next().unwrap_or("");
+                let body = if idx == 0 {
+                    assert!(first_line.starts_with("GET /cgi-bin/gettoken"));
+                    r#"{"errcode":0,"errmsg":"ok","access_token":"proxied-tok","expires_in":7200}"#
+                } else {
+                    assert!(first_line
+                        .starts_with("POST /cgi-bin/message/send?access_token=proxied-tok"));
+                    r#"{"errcode":0,"errmsg":"ok","msgid":"msg-proxy"}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).expect("write response");
+            }
+        });
+
+        let socks = super::proxy::test_socks5::MockSocks5Server::start(
+            Some(("wecom", "wecom-pass")),
+            Some(addr),
+            4,
+        );
+        let proxy = EffectiveNotifyProxy::Socks5(
+            crate::config::parse_socks5_proxy_url(
+                "proxy",
+                &format!("socks5h://wecom:wecom-pass@{}", socks.addr),
+            )
+            .expect("parse socks5 proxy"),
+        );
+
+        let mut cfg = sample_app_config(
+            WeComAppMsgType::Text,
+            "http://qyapi.example.test".to_string(),
+        );
+        cfg.corpsecret = Some(format!("proxied-secret-{}", socks.addr));
+        send_wecom_app(&cfg, &sample_payload(), Duration::from_secs(4), &proxy)
+            .expect("wecom app delivery via socks5 succeeds");
+
+        let recorded = socks.connects.lock().unwrap().clone();
+        assert!(!recorded.is_empty());
+        assert_eq!(recorded[0].atyp, 0x03);
+        assert_eq!(recorded[0].host, "qyapi.example.test");
+        assert_eq!(recorded[0].port, 80);
+
+        drop(socks);
+        handle.join().expect("join mock wecom api");
     }
 
     fn read_full_http_request(stream: &mut std::net::TcpStream) -> String {

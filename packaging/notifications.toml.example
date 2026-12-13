@@ -16,6 +16,13 @@ timeout_secs = 8
 # Set 0 to disable cooldown. `shutdown_started` always bypasses cooldown.
 cooldown_secs = 60
 
+# Optional default SOCKS5 proxy for external network channels (webhooks,
+# wecom_apps, and emails). Supports `socks5://` (local DNS) and `socks5h://`
+# (DNS resolved by the proxy), with optional `user:pass@` and default port
+# 1080. Keep proxy credentials in `proxy_file` (mode 0600) or this file.
+# proxy = "socks5h://127.0.0.1:1080"
+# proxy_file = "/etc/openapc/notify/socks5.proxy"
+
 # When `events` is omitted on a channel, it subscribes to the 8 default power
 # events shown in the examples below. Additional subscribable event kinds:
 # "device_conflict", "runtime_calibration_started",
@@ -44,6 +51,8 @@ cooldown_secs = 60
 # # chat_id = "123456789" # required for preset = "telegram" unless in URL
 # # card_url = "https://ups.example.com" # optional jump link for wecom_news / wecom_template_card
 # # headers = { X-OpenAPC-Env = "prod" }
+# # proxy = "socks5h://127.0.0.1:1080" # or "direct" to bypass default proxy
+# # proxy_file = "/etc/openapc/notify/feishu.proxy"
 # # events = ["online", "on_battery", "low_battery", "runtime_low", "output_load_high", "communication_lost", "shutdown_scheduled", "shutdown_started"]
 # # timeout_secs = 8
 # # cooldown_secs = 60
@@ -71,6 +80,8 @@ cooldown_secs = 60
 # # duplicate_check_interval = 1800 # 1..=14400 seconds
 # # card_url = "https://ups.example.com" # used by textcard / news / template_card
 # # api_base_url = "https://qyapi.weixin.qq.com" # or reverse proxy for trusted IP allowlist
+# # proxy = "direct" # or "socks5h://127.0.0.1:1080"
+# # proxy_file = "/etc/openapc/notify/wecom.proxy"
 # # events = ["online", "on_battery", "low_battery", "runtime_low", "output_load_high", "communication_lost", "shutdown_scheduled", "shutdown_started"]
 # # timeout_secs = 8
 # # cooldown_secs = 60
@@ -106,6 +117,8 @@ cooldown_secs = 60
 # from = "OpenAPC <alerts@example.com>"
 # to = ["admin@example.com"]
 # # subject_prefix = "[OpenAPC]"
+# # proxy = "socks5h://127.0.0.1:1080" # or "direct" to bypass default proxy
+# # proxy_file = "/etc/openapc/notify/smtp.proxy"
 # # events = ["online", "on_battery", "low_battery", "runtime_low", "output_load_high", "communication_lost", "shutdown_scheduled", "shutdown_started"]
 # # timeout_secs = 10
 # # cooldown_secs = 60

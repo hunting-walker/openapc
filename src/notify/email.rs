@@ -1,22 +1,72 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lettre::message::header::ContentType;
 use lettre::message::Mailbox;
 use lettre::transport::smtp::authentication::Credentials;
+use lettre::transport::smtp::client::{Tls, TlsParameters};
 use lettre::{Message, SmtpTransport, Transport};
 
 use crate::config::{EmailNotifyConfig, EmailSecurity};
 use crate::{app_error, AppResult};
 
+use super::proxy::{self, EffectiveNotifyProxy};
 use super::{read_secret_file, NotificationPayload};
 
 pub(super) fn send_email(
     config: &EmailNotifyConfig,
     payload: &NotificationPayload,
     timeout: Duration,
+    proxy: &EffectiveNotifyProxy,
 ) -> AppResult<()> {
     let message = build_email_message(config, payload)?;
     let password = resolve_password(config)?;
+
+    if let EffectiveNotifyProxy::Socks5(socks) = proxy {
+        let tls = match config.security {
+            EmailSecurity::StartTls => {
+                Tls::Required(TlsParameters::new(config.host.clone()).map_err(|err| {
+                    app_error(format!("invalid SMTP host {}: {err}", config.host))
+                })?)
+            }
+            EmailSecurity::Tls => {
+                Tls::Wrapper(TlsParameters::new(config.host.clone()).map_err(|err| {
+                    app_error(format!("invalid SMTP host {}: {err}", config.host))
+                })?)
+            }
+            EmailSecurity::None => Tls::None,
+        };
+
+        let started = Instant::now();
+        let upstream =
+            proxy::connect_socks5_tcp(socks, &config.host, config.effective_port(), timeout)?;
+        let remaining = timeout
+            .saturating_sub(started.elapsed())
+            .max(Duration::from_millis(100));
+        let bridge = proxy::Socks5LoopbackBridge::start(upstream, remaining)?;
+
+        let mut builder = SmtpTransport::builder_dangerous("127.0.0.1")
+            .port(bridge.port())
+            .tls(tls)
+            .timeout(Some(remaining));
+
+        if let Some(username) = &config.username {
+            builder = builder.credentials(Credentials::new(
+                username.clone(),
+                password.unwrap_or_default(),
+            ));
+        }
+
+        let transport = builder.build();
+        let send_result = transport.send(&message);
+        drop(transport);
+        drop(bridge);
+
+        send_result.map_err(|err| {
+            let sanitized = proxy::sanitize_proxy_error(&err.to_string(), proxy);
+            app_error(format!("SMTP send failed: {sanitized}"))
+        })?;
+        return Ok(());
+    }
 
     let mut builder = match config.security {
         EmailSecurity::StartTls => SmtpTransport::starttls_relay(&config.host)
@@ -114,6 +164,8 @@ mod tests {
                 "ops@example.com".to_string(),
             ],
             subject_prefix: Some("[UPS]".to_string()),
+            proxy: None,
+            proxy_file: None,
             events: vec![EventKind::OnBattery],
             timeout_secs: Some(5),
             cooldown_secs: Some(0),
@@ -186,12 +238,106 @@ mod tests {
         let payload = NotificationPayload::from_event(&event, "nas-01", Some(&snapshot));
         let cfg = sample_email_config(port);
 
-        send_email(&cfg, &payload, Duration::from_secs(5)).expect("send mock smtp email");
+        send_email(
+            &cfg,
+            &payload,
+            Duration::from_secs(5),
+            &EffectiveNotifyProxy::Default,
+        )
+        .expect("send mock smtp email");
         let data = rx.recv().expect("captured email body");
         assert!(data.contains("Subject: [UPS] nas-01: On Battery"));
         assert!(data.contains("admin@example.com"));
         assert!(data.contains("ops@example.com"));
         assert!(data.contains("Battery: 77%"));
+        server.join().expect("join mock smtp server");
+    }
+
+    #[test]
+    fn delivers_email_through_socks5_proxy_with_auth() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock smtp server");
+        let smtp_addr = listener.local_addr().expect("mock smtp addr");
+        let (tx, rx) = mpsc::channel();
+
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept proxied smtp connection");
+            let mut writer = stream.try_clone().expect("clone smtp stream");
+            let mut reader = BufReader::new(stream);
+            writer
+                .write_all(b"220 smtp.example.test ESMTP OpenAPC-Mock\r\n")
+                .expect("write greeting");
+
+            let mut captured = String::new();
+            let mut in_data = false;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).expect("read smtp line") == 0 {
+                    break;
+                }
+                if in_data {
+                    if line == ".\r\n" {
+                        in_data = false;
+                        writer.write_all(b"250 OK queued\r\n").expect("ack data");
+                    } else {
+                        captured.push_str(&line);
+                    }
+                    continue;
+                }
+
+                let upper = line.to_ascii_uppercase();
+                if upper.starts_with("EHLO") || upper.starts_with("HELO") {
+                    writer
+                        .write_all(b"250-smtp.example.test\r\n250 SIZE 1048576\r\n")
+                        .expect("ack ehlo");
+                } else if upper.starts_with("MAIL FROM") || upper.starts_with("RCPT TO") {
+                    writer.write_all(b"250 OK\r\n").expect("ack envelope");
+                } else if upper.starts_with("DATA") {
+                    in_data = true;
+                    writer
+                        .write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                        .expect("ack data start");
+                } else if upper.starts_with("QUIT") {
+                    writer.write_all(b"221 Bye\r\n").expect("ack quit");
+                    break;
+                } else {
+                    writer.write_all(b"250 OK\r\n").expect("ack misc");
+                }
+            }
+            tx.send(captured).expect("send captured email data");
+        });
+
+        let socks = super::proxy::test_socks5::MockSocks5Server::start(
+            Some(("mailuser", "mailpass-99")),
+            Some(smtp_addr),
+            1,
+        );
+        let proxy = EffectiveNotifyProxy::Socks5(
+            crate::config::parse_socks5_proxy_url(
+                "proxy",
+                &format!("socks5h://mailuser:mailpass-99@{}", socks.addr),
+            )
+            .expect("parse smtp socks5 proxy"),
+        );
+
+        let event = Event::with_timestamp(1_760_000_000, EventKind::OnBattery, "UPS on battery");
+        let payload = NotificationPayload::from_event(&event, "nas-01", None);
+        let mut cfg = sample_email_config(2525);
+        cfg.host = "smtp.example.test".to_string();
+
+        send_email(&cfg, &payload, Duration::from_secs(5), &proxy)
+            .expect("send mock smtp email through socks5");
+        let data = rx.recv().expect("captured proxied email body");
+        assert!(data.contains("Subject: [UPS] nas-01: On Battery"));
+        assert!(data.contains("admin@example.com"));
+
+        let recorded = socks.connects.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].atyp, 0x03);
+        assert_eq!(recorded[0].host, "smtp.example.test");
+        assert_eq!(recorded[0].port, 2525);
+
+        socks.join();
         server.join().expect("join mock smtp server");
     }
 }
