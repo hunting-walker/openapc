@@ -16,6 +16,12 @@ timeout_secs = 8
 # Set 0 to disable cooldown. `shutdown_started` always bypasses cooldown.
 cooldown_secs = 60
 
+# When `events` is omitted on a channel, it subscribes to the 8 default power
+# events shown in the examples below. Additional subscribable event kinds:
+# "device_conflict", "runtime_calibration_started",
+# "runtime_calibration_finished", "runtime_calibration_aborted",
+# "runtime_calibration_failed", and "info".
+
 # Optional external webhook channels (repeat `[[webhooks]]` for multiple
 # targets). Because this file is mode 0600, inline `url` / `bearer_token`
 # values are kept private to root; you can also load secrets from separate

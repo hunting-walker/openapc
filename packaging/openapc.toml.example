@@ -78,8 +78,8 @@ retention_hours = 24
 # logged-in users through the system wall command. Event logging is unaffected.
 all = false
 # Dedicated mode 0600 file for external notification defaults and channels
-# (webhooks, SMTP email, command hooks). Changes made in the Web UI are written
-# here instead of openapc.toml so secrets stay out of this file.
+# (webhooks, WeCom apps, SMTP email, command hooks). Changes made in the Web UI
+# are written here instead of openapc.toml so secrets stay out of this file.
 # See notifications.toml.example for full channel syntax.
 config_file = "/etc/openapc/notifications.toml"
 

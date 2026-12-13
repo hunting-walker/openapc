@@ -201,7 +201,7 @@ MAN_DIR="$PKG_ROOT/usr/share/man/man1"
 install -d -m755 "$MAN_DIR"
 
 cat >"$WORK_DIR/openapc.1" <<EOF
-.TH OPENAPC 1 "June 2026" "OpenAPC $VERSION" "OpenAPC User Commands"
+.TH OPENAPC 1 "December 2026" "OpenAPC $VERSION" "OpenAPC User Commands"
 .SH NAME
 openapc \- list OpenAPC Rust command line tools
 .SH SYNOPSIS
@@ -222,7 +222,7 @@ EOF
 gzip -9n <"$WORK_DIR/openapc.1" >"$MAN_DIR/openapc.1.gz"
 
 cat >"$WORK_DIR/openapc-agent.1" <<EOF
-.TH OPENAPC-AGENT 1 "June 2026" "OpenAPC $VERSION" "OpenAPC User Commands"
+.TH OPENAPC-AGENT 1 "December 2026" "OpenAPC $VERSION" "OpenAPC User Commands"
 .SH NAME
 openapc-agent \- monitor an APC UPS and schedule local shutdown
 .SH SYNOPSIS
@@ -232,6 +232,7 @@ openapc-agent \- monitor an APC UPS and schedule local shutdown
 [\fB--serial-port\fR \fIPATH\fR]
 [\fB--serial-baud\fR \fIN\fR]
 [\fB--usb-device\fR \fIPATH\fR]
+[\fB--mock-state\fR \fIPATH\fR]
 [\fB--web-static-dir\fR \fIPATH\fR]
 [\fB--probe\fR]
 [\fB--once\fR]
@@ -240,8 +241,11 @@ openapc-agent \- monitor an APC UPS and schedule local shutdown
 [\fB--execute-shutdown\fR]
 .SH DESCRIPTION
 .B openapc-agent
-polls a configured APC UPS through USB HID or serial protocols and applies the
-local shutdown policy from its TOML configuration.
+polls a configured APC UPS through USB HID or serial protocols, checks for
+shared UPS device conflicts via /proc, and applies the local shutdown policy
+from its TOML configuration. In daemon mode, if no UPS is connected at startup,
+it starts the REST API and Web UI in \fBdegraded\fR health state and retries
+reconnection on each poll interval.
 .PP
 \fB--probe\fR reads one UPS snapshot and exits. It does not start the event loop
 or write UPS settings. \fB--once\fR runs one polling iteration with normal policy
@@ -265,6 +269,9 @@ credentials.
 .TP
 .I /var/log/openapc/events.log
 Persistent agent event log used to restore recent REST API event history.
+.TP
+.I /var/log/openapc/history.jsonl
+Persistent dashboard telemetry history restored on startup.
 .SH SEE ALSO
 .BR openapc-upsctl (1),
 .BR openapc-shutdown (1)
@@ -272,7 +279,7 @@ EOF
 gzip -9n <"$WORK_DIR/openapc-agent.1" >"$MAN_DIR/openapc-agent.1.gz"
 
 cat >"$WORK_DIR/openapc-upsctl.1" <<EOF
-.TH OPENAPC-UPSCTL 1 "June 2026" "OpenAPC $VERSION" "OpenAPC User Commands"
+.TH OPENAPC-UPSCTL 1 "December 2026" "OpenAPC $VERSION" "OpenAPC User Commands"
 .SH NAME
 openapc-upsctl \- inspect and control APC USB HID UPS devices
 .SH SYNOPSIS
@@ -294,6 +301,9 @@ List known PowerChute HID settings and decoded values.
 .TP
 .B coverage
 Show OpenAPC coverage metadata for mapped PowerChute HID points.
+.TP
+.B events [PATH]
+Read the configured event log or supplied log path without opening the UPS device.
 .TP
 .B read TARGET
 Read a raw HID target.
@@ -334,7 +344,7 @@ EOF
 gzip -9n <"$WORK_DIR/openapc-upsctl.1" >"$MAN_DIR/openapc-upsctl.1.gz"
 
 cat >"$WORK_DIR/openapc-notify.1" <<EOF
-.TH OPENAPC-NOTIFY 1 "June 2026" "OpenAPC $VERSION" "OpenAPC User Commands"
+.TH OPENAPC-NOTIFY 1 "December 2026" "OpenAPC $VERSION" "OpenAPC User Commands"
 .SH NAME
 openapc-notify \- send local UPS notification messages
 .SH SYNOPSIS
@@ -351,7 +361,7 @@ EOF
 gzip -9n <"$WORK_DIR/openapc-notify.1" >"$MAN_DIR/openapc-notify.1.gz"
 
 cat >"$WORK_DIR/openapc-shutdown.1" <<EOF
-.TH OPENAPC-SHUTDOWN 1 "June 2026" "OpenAPC $VERSION" "OpenAPC User Commands"
+.TH OPENAPC-SHUTDOWN 1 "December 2026" "OpenAPC $VERSION" "OpenAPC User Commands"
 .SH NAME
 openapc-shutdown \- schedule or dry-run a local system shutdown
 .SH SYNOPSIS

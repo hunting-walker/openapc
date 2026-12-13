@@ -1,6 +1,6 @@
 # PowerChute 1.3 Event Actions Reference
 
-Source: Windows PowerChute Serial Shutdown 1.3 at `https://10.158.5.187:6547/eventactionscfg`, captured on 2026-06-23.
+> Captured web UI reference from Windows PowerChute Serial Shutdown 1.3 at `https://<powerchute-host>:6547/eventactionscfg` (captured on 2026-06-23), kept as a reference for OpenAPC's event taxonomy and naming—not an OpenAPC configuration guide. Original PowerChute UI labels are preserved below.
 
 Session-specific values such as `jsessionid`, `formtoken`, and `formtokenid` are intentionally omitted.
 

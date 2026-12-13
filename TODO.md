@@ -68,21 +68,30 @@
 - [ ] 提供诊断包导出：版本、脱敏配置、能力信息、近期事件和健康状态。
 - [ ] 提供 Prometheus 指标端点。
 - [x] 评估使用 SSE 推送快照和事件，减少前端轮询请求（已实现 `/api/v1/stream`）。
-- [ ] 改进前端部署流程，采用原子目录切换，避免更新时短暂清空站点。
+- [x] 改进前端部署流程，采用原子目录切换，避免更新时短暂清空站点（`frontend/deploy.sh` 已通过暂存目录 + `mv --exchange` / 回滚备份实现原子切换；且默认发布已采用 `embedded-ui` 单二进制内嵌方案）。
 - [ ] 扩充真实硬件兼容性矩阵和可重复验证记录。
 
 ## P3：新功能候选
 
-- [x] 通知渠道：Webhook、邮件与命令钩子（v0.1.0 已实现并加锁 `*_file` 仅限本地 TOML）。
+- [x] 通知渠道：Webhook（含企微多预设）、企业微信自建应用（`[[wecom_apps]]`）、邮件与命令钩子（已实现，并锁定 `*_file` 仅限本地 TOML）。
 - [ ] 可配置关机策略：持续时间、迟滞、组合条件和恢复取消规则。
 - [x] 安全的关机演练模式（`[shutdown] execute = false`），不执行真实主机关机或 UPS 断电。
 - [ ] 电池维护：定期自检（已支持读写自检计划 `APC_TEST_SCHEDULE`）、校准结果历史与换电提醒。
 - [ ] 历史数据导出、时间聚合和能耗报表。
 - [ ] 多 UPS 支持及冗余关机策略。
 
-## 已确认基线（2026-11-24 v0.1.0）
+## v0.1.0 发布补充完成项
+
+- [x] Linux 多架构打包与 CI/Release 验证（`amd64`、`arm64`、`armhf`）。
+- [x] 共享 UPS 设备占用冲突检测（`/proc` 扫描、`device_conflict` 事件、健康检查字段、`--probe` 告警与前端横幅）。
+- [x] 企业微信 Webhook 预设扩展与企业微信自建应用消息渠道（`[[wecom_apps]]`）。
+- [x] 前端分包优化、预压缩 `.gz` 嵌入与 `ETag`/`304` 静态资源分发。
+- [x] 模块化文档重写（`docs/` 专题参考、`README.zh-CN.md`、模板注释与 manpage 同步）。
+
+## 已确认基线（2026-11-24 v0.1.0 准备基线）
 
 - [x] `cargo test --all-targets --all-features`（Linux）：138 个测试通过（137 个库测试 + 1 个 `openapc-upsctl` CLI 测试）。
+- [x] `cargo test`（2026-12-13 Windows）：147 个库单元测试通过。
 - [x] `cargo fmt --all -- --check`：通过。
 - [x] 严格 Clippy 检查（`--all-targets --all-features -- -D warnings`）：通过。
 - [x] 前端 Vitest：25 个测试通过（3 个测试文件）。
