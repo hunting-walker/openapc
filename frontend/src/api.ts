@@ -131,10 +131,12 @@ export class OpenApcApi {
       }
     }
 
+    let streamDone = false
     try {
       while (!handlers.signal.aborted) {
         const { done, value } = await reader.read()
         if (done) {
+          streamDone = true
           break
         }
         if (value && value.byteLength > 0) {
@@ -143,6 +145,9 @@ export class OpenApcApi {
         buffer += decoder.decode(value, { stream: true })
         let newlineIndex = buffer.indexOf('\n')
         while (newlineIndex !== -1) {
+          if (handlers.signal.aborted) {
+            break
+          }
           const line = buffer.slice(0, newlineIndex)
           buffer = buffer.slice(newlineIndex + 1)
           processLine(line)
@@ -163,6 +168,9 @@ export class OpenApcApi {
       dispatchFrame()
     } finally {
       handlers.signal.removeEventListener('abort', abortReader)
+      if (!streamDone) {
+        void reader.cancel().catch(() => {})
+      }
       reader.releaseLock()
     }
   }
@@ -178,9 +186,8 @@ export class OpenApcApi {
         }, timeoutMs)
       : null
 
-    let response: Response
     try {
-      response = await fetch(`${this.baseUrl}${path}`, {
+      const response = await fetch(`${this.baseUrl}${path}`, {
         ...init,
         signal: controller.signal,
         headers: {
@@ -189,6 +196,16 @@ export class OpenApcApi {
           ...(init.body ? { 'Content-Type': 'application/json' } : {})
         }
       })
+
+      if (!response.ok) {
+        const message = await responseMessage(response)
+        if (response.status === 401) {
+          this.options.onUnauthorized?.(message)
+        }
+        throw new ApiError(response.status, message)
+      }
+
+      return await parseJsonResponse<T>(response)
     } catch (err) {
       if (timedOut) {
         throw new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s`)
@@ -199,16 +216,6 @@ export class OpenApcApi {
         globalThis.clearTimeout(timeoutId)
       }
     }
-
-    if (!response.ok) {
-      const message = await responseMessage(response)
-      if (response.status === 401) {
-        this.options.onUnauthorized?.(message)
-      }
-      throw new ApiError(response.status, message)
-    }
-
-    return parseJsonResponse<T>(response)
   }
 }
 

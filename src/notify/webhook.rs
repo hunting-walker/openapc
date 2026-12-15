@@ -1,13 +1,16 @@
+use std::io::Read;
 use std::time::Duration;
 
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde_json::{json, Value};
 
-use crate::config::{WebhookNotifyConfig, WebhookPreset};
+use crate::config::{validate_http_url, WebhookNotifyConfig, WebhookPreset};
 use crate::{app_error, AppResult};
 
 use super::proxy::{self, EffectiveNotifyProxy};
 use super::{read_secret_file, wecom, NotificationPayload};
+
+const MAX_HTTP_RESPONSE_BYTES: u64 = 64 * 1024;
 
 pub(super) fn send_webhook(
     config: &WebhookNotifyConfig,
@@ -27,17 +30,19 @@ pub(super) fn send_webhook(
                 config.name
             ))
         })?;
-        let header_value = HeaderValue::from_str(value).map_err(|err| {
+        let mut header_value = HeaderValue::from_str(value).map_err(|err| {
             app_error(format!(
                 "invalid webhook header value for {name:?} on channel {}: {err}",
                 config.name
             ))
         })?;
+        header_value.set_sensitive(true);
         headers.insert(header_name, header_value);
     }
-    if let Some(token) = bearer_token {
-        let auth_value = HeaderValue::from_str(&format!("Bearer {token}"))
+    if let Some(token) = &bearer_token {
+        let mut auth_value = HeaderValue::from_str(&format!("Bearer {token}"))
             .map_err(|err| app_error(format!("invalid webhook bearer token header: {err}")))?;
+        auth_value.set_sensitive(true);
         headers.insert(AUTHORIZATION, auth_value);
     }
 
@@ -68,14 +73,22 @@ pub(super) fn send_webhook(
     })?;
 
     let status = response.status();
-    let text = response.text().unwrap_or_default();
+    let mut raw_body = Vec::new();
+    response
+        .take(MAX_HTTP_RESPONSE_BYTES)
+        .read_to_end(&mut raw_body)
+        .map_err(|err| app_error(format!("failed to read webhook response body: {err}")))?;
+    let text = String::from_utf8_lossy(&raw_body).into_owned();
     if status.is_success() {
         if config.preset.is_wecom() {
             wecom::check_wecom_api_error(&text, "wecom webhook")?;
         }
         Ok(())
     } else {
-        let snippet = summarize_body(&text);
+        let mut snippet = summarize_body(&text);
+        if let Some(token) = bearer_token.as_deref().filter(|t| t.len() >= 4) {
+            snippet = snippet.replace(token, "***");
+        }
         if snippet.is_empty() {
             Err(app_error(format!(
                 "webhook returned HTTP {}",
@@ -239,12 +252,7 @@ fn resolve_webhook_url(config: &WebhookNotifyConfig) -> AppResult<String> {
             config.name
         )));
     };
-    if !url.starts_with("http://") && !url.starts_with("https://") {
-        return Err(app_error(format!(
-            "webhook channel {} URL must start with http:// or https://",
-            config.name
-        )));
-    }
+    validate_http_url(&format!("webhook channel {} URL", config.name), &url)?;
     Ok(url)
 }
 

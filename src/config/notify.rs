@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
+use std::net::{IpAddr, Ipv6Addr};
 use std::path::PathBuf;
 
 use crate::events::EventKind;
@@ -69,6 +70,7 @@ pub(crate) fn parse_socks5_proxy_url(field: &str, raw: &str) -> AppResult<Parsed
         .and_then(|inner| inner.strip_suffix(']'))
         .unwrap_or(host_display)
         .to_string();
+    validate_non_metadata_host(field, &host)?;
 
     let port = match url.port() {
         Some(0) => {
@@ -947,6 +949,9 @@ fn validate_notify_fields(
     if timeout_secs == 0 {
         return Err(app_error("notify.timeout_secs must be greater than zero"));
     }
+    if timeout_secs > 300 {
+        return Err(app_error("notify.timeout_secs must be at most 300"));
+    }
     if let Some(proxy) = global_proxy {
         validate_socks5_proxy_url("notify.proxy", proxy, false)?;
     }
@@ -1034,6 +1039,7 @@ fn validate_notify_fields(
         if email.host.trim().is_empty() {
             return Err(app_error(format!("{context}.host is required")));
         }
+        validate_non_metadata_host(&format!("{context}.host"), email.host.trim())?;
         if email.port == Some(0) {
             return Err(app_error(format!(
                 "{context}.port must be between 1 and 65535"
@@ -1089,15 +1095,82 @@ fn validate_optional_timeout(context: &str, timeout_secs: Option<u64>) -> AppRes
             "{context}.timeout_secs must be greater than zero"
         )));
     }
+    if timeout_secs.is_some_and(|value| value > 300) {
+        return Err(app_error(format!(
+            "{context}.timeout_secs must be at most 300"
+        )));
+    }
     Ok(())
 }
 
-fn validate_http_url(field: &str, url: &str) -> AppResult<()> {
-    if !url.starts_with("http://") && !url.starts_with("https://") {
+pub(crate) fn validate_non_metadata_host(field: &str, host: &str) -> AppResult<()> {
+    let bare = host
+        .trim()
+        .trim_end_matches('.')
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or_else(|| host.trim().trim_end_matches('.'));
+    if bare.is_empty() {
+        return Err(app_error(format!("{field} must include a valid host")));
+    }
+
+    let normalized = bare.to_ascii_lowercase();
+    if matches!(
+        normalized.as_str(),
+        "metadata.google.internal" | "metadata.goog" | "metadata.azure.internal" | "instance-data"
+    ) {
+        return Err(app_error(format!(
+            "{field} cannot target cloud metadata host {bare}"
+        )));
+    }
+
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        if is_cloud_metadata_ip(ip) {
+            return Err(app_error(format!(
+                "{field} cannot target cloud metadata IP {ip}"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            octets == [169, 254, 169, 254]
+                || octets == [169, 254, 170, 2]
+                || octets == [100, 100, 100, 200]
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_cloud_metadata_ip(IpAddr::V4(mapped));
+            }
+            v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+        }
+    }
+}
+
+pub(crate) fn validate_http_url(field: &str, url: &str) -> AppResult<()> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
         return Err(app_error(format!(
             "{field} must start with http:// or https://"
         )));
     }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|err| app_error(format!("{field} is not a valid URL: {err}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(app_error(format!(
+            "{field} must start with http:// or https://"
+        )));
+    }
+    let host = parsed
+        .host_str()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| app_error(format!("{field} must include a valid host")))?;
+    validate_non_metadata_host(field, host)?;
     Ok(())
 }
 

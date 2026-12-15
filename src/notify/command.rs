@@ -2,6 +2,7 @@ use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStderr, Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -28,6 +29,12 @@ pub(super) fn send_command(
 ) -> AppResult<()> {
     let mut command = Command::new(&config.program);
     command
+        .env_clear()
+        .env(
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        )
+        .env("LC_ALL", "C.UTF-8")
         .args(&config.args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -75,13 +82,17 @@ pub(super) fn send_command(
         ))
     })?;
 
-    let stderr_handle = spawn_stderr_drainer(child.stderr.take());
+    let stderr_rx = spawn_stderr_drainer(child.stderr.take());
 
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| app_error("command hook timeout is too large"))?;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let stderr = stderr_handle.join().unwrap_or_default();
+                let stderr = stderr_rx
+                    .recv_timeout(Duration::from_millis(250))
+                    .unwrap_or_default();
                 if status.success() {
                     return Ok(());
                 }
@@ -99,7 +110,7 @@ pub(super) fn send_command(
             Ok(None) => {
                 if Instant::now() >= deadline {
                     terminate_child(&mut child);
-                    drop(stderr_handle);
+                    drop(stderr_rx);
                     return Err(app_error(format!(
                         "command hook {} timed out after {}s",
                         config.program,
@@ -110,7 +121,7 @@ pub(super) fn send_command(
             }
             Err(err) => {
                 terminate_child(&mut child);
-                drop(stderr_handle);
+                drop(stderr_rx);
                 return Err(app_error(format!(
                     "failed while waiting for command hook {}: {err}",
                     config.program
@@ -120,10 +131,12 @@ pub(super) fn send_command(
     }
 }
 
-fn spawn_stderr_drainer(stderr: Option<ChildStderr>) -> thread::JoinHandle<String> {
+fn spawn_stderr_drainer(stderr: Option<ChildStderr>) -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let Some(mut stderr) = stderr else {
-            return String::new();
+            let _ = tx.send(String::new());
+            return;
         };
         let mut snippet = Vec::new();
         let mut chunk = [0u8; 4096];
@@ -139,11 +152,13 @@ fn spawn_stderr_drainer(stderr: Option<ChildStderr>) -> thread::JoinHandle<Strin
                 }
             }
         }
-        String::from_utf8_lossy(&snippet)
+        let summary = String::from_utf8_lossy(&snippet)
             .split_whitespace()
             .collect::<Vec<_>>()
-            .join(" ")
-    })
+            .join(" ");
+        let _ = tx.send(summary);
+    });
+    rx
 }
 
 fn terminate_child(child: &mut Child) {

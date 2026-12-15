@@ -9,6 +9,7 @@ use crate::{app_error, AppResult};
 pub const UPSLINK_SERIAL_BAUD_RATE: u32 = 2400;
 pub const UPSLINK_WRITE_DELAY_MS: u64 = 50;
 pub const UPSLINK_READ_TIMEOUT_MS: u64 = 4000;
+const MAX_UPSLINK_RESPONSE_BYTES: usize = 1024;
 
 const SMART_MODE_COMMAND: &str = "Y";
 const SMART_MODE_RESPONSE: &str = "SM";
@@ -28,6 +29,7 @@ pub struct UpsLinkDriver<T> {
     response_timeout_ms: u64,
     smart_mode_checked: bool,
     device_path: Option<PathBuf>,
+    input_flusher: Option<fn(&mut T) -> io::Result<()>>,
 }
 
 impl<T: Read + Write> UpsLinkDriver<T> {
@@ -39,6 +41,7 @@ impl<T: Read + Write> UpsLinkDriver<T> {
             response_timeout_ms: UPSLINK_READ_TIMEOUT_MS,
             smart_mode_checked: false,
             device_path: None,
+            input_flusher: None,
         }
     }
 
@@ -50,6 +53,11 @@ impl<T: Read + Write> UpsLinkDriver<T> {
     pub fn with_timing(mut self, write_delay_ms: u64, response_timeout_ms: u64) -> Self {
         self.write_delay_ms = write_delay_ms;
         self.response_timeout_ms = response_timeout_ms;
+        self
+    }
+
+    pub fn with_input_flusher(mut self, flusher: fn(&mut T) -> io::Result<()>) -> Self {
+        self.input_flusher = Some(flusher);
         self
     }
 
@@ -73,7 +81,14 @@ impl<T: Read + Write> UpsLinkDriver<T> {
         self.write_and_read(command).ok().and_then(non_empty_string)
     }
 
+    fn flush_stale_input(&mut self) {
+        if let Some(flusher) = self.input_flusher {
+            let _ = flusher(&mut self.stream);
+        }
+    }
+
     fn write_and_read(&mut self, command: &str) -> AppResult<String> {
+        self.flush_stale_input();
         for byte in command.as_bytes() {
             self.stream.write_all(&[*byte])?;
             self.stream.flush()?;
@@ -81,31 +96,48 @@ impl<T: Read + Write> UpsLinkDriver<T> {
                 thread::sleep(Duration::from_millis(self.write_delay_ms));
             }
         }
-        self.read_response()
+        let result = self.read_response();
+        if result.is_err() {
+            self.flush_stale_input();
+        }
+        result
     }
 
     fn read_response(&mut self) -> AppResult<String> {
-        let deadline = Instant::now() + Duration::from_millis(self.response_timeout_ms);
+        let now = Instant::now();
+        let deadline = now
+            .checked_add(Duration::from_millis(self.response_timeout_ms))
+            .ok_or_else(|| app_error("UPSLink response timeout is too large"))?;
         let mut response = Vec::new();
         let mut byte = [0u8; 1];
 
         loop {
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= deadline {
                 return Err(app_error(format!(
                     "UPSLink response timed out after {} ms",
                     self.response_timeout_ms
                 )));
             }
+            let remaining = deadline.saturating_duration_since(now);
 
             match self.stream.read(&mut byte) {
-                Ok(0) => continue,
+                Ok(0) => return Err(app_error("UPSLink stream closed (EOF)")),
                 Ok(_) => {
+                    if response.len() >= MAX_UPSLINK_RESPONSE_BYTES {
+                        return Err(app_error(format!(
+                            "UPSLink response exceeded {MAX_UPSLINK_RESPONSE_BYTES} bytes"
+                        )));
+                    }
                     response.push(byte[0]);
                     if response.ends_with(b"\r\n") || response.ends_with(b"\n") {
                         return Ok(clean_response(&String::from_utf8_lossy(&response)));
                     }
                 }
-                Err(err) if is_retryable_read_error(&err) => continue,
+                Err(err) if is_retryable_read_error(&err) => {
+                    thread::sleep(Duration::from_millis(1).min(remaining));
+                    continue;
+                }
                 Err(err) => return Err(Box::new(err)),
             }
         }
@@ -370,5 +402,50 @@ mod tests {
             .expect_err("NA/empty status response should fail snapshot");
         assert!(err.to_string().contains("empty"));
         assert!(!driver.smart_mode_checked);
+    }
+
+    #[test]
+    fn rejects_eof_and_oversized_responses_and_invokes_input_flusher() {
+        #[derive(Debug)]
+        struct EofStream;
+        impl Read for EofStream {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Ok(0)
+            }
+        }
+        impl Write for EofStream {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut eof_driver = UpsLinkDriver::new("eof", EofStream).with_timing(0, 500);
+        let err = eof_driver.probe_smart_mode().expect_err("EOF should fail");
+        assert!(err.to_string().contains("EOF"));
+
+        let huge_resp = format!("{}\r\n", "A".repeat(MAX_UPSLINK_RESPONSE_BYTES + 16));
+        let mut huge_stream = ScriptedUpsLinkStream::new(vec![]);
+        huge_stream.pending_read.extend(huge_resp.as_bytes());
+        let mut huge_driver = UpsLinkDriver::new("huge", huge_stream).with_timing(0, 500);
+        let err = huge_driver
+            .read_response()
+            .expect_err("oversized response should fail");
+        assert!(err.to_string().contains("exceeded"));
+
+        fn clear_pending(stream: &mut ScriptedUpsLinkStream) -> io::Result<()> {
+            stream.pending_read.clear();
+            Ok(())
+        }
+        let mut flushed_stream = ScriptedUpsLinkStream::new(vec![("Y", "SM\r\n")]);
+        flushed_stream.pending_read.extend(b"99\r\n");
+        let mut driver = UpsLinkDriver::new("flushed", flushed_stream)
+            .with_timing(0, 100)
+            .with_input_flusher(clear_pending);
+        driver
+            .probe_smart_mode()
+            .expect("stale rx cleared before Y");
     }
 }

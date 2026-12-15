@@ -1,4 +1,4 @@
-import { ref } from 'vue'
+import { ref, watch } from 'vue'
 import type { ComputedRef, Ref } from 'vue'
 
 import type { OpenApcApi } from '../api'
@@ -20,90 +20,133 @@ interface OpenApcControlsContext {
   refreshShutdownTarget: () => Promise<void>
 }
 
+export function parseShutdownSeconds(raw: number | string | undefined): number | null {
+  if (raw == null) {
+    return null
+  }
+  const normalized = String(raw).trim()
+  if (!/^\d+$/.test(normalized)) {
+    return null
+  }
+  const parsed = Number.parseInt(normalized, 10)
+  if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 2_147_483_647) {
+    return null
+  }
+  return parsed
+}
+
 export function useOpenApcControls(context: OpenApcControlsContext) {
-  const shutdownSeconds = ref(120)
+  const shutdownSeconds = ref<string | number | undefined>(120)
   const confirmPowerOff = ref(false)
+  const inFlightControls = new Set<string>()
+
+  watch(shutdownSeconds, () => {
+    confirmPowerOff.value = false
+  })
 
   async function runTestCommand(
     kind: 'self-test' | 'runtime-calibration' | 'abort-runtime-calibration'
   ) {
-    if (!context.canWrite.value) {
+    const actionKey = `control:${kind}`
+    if (!context.canWrite.value || inFlightControls.has(actionKey)) {
       return
     }
-    await context.withPendingAction(`control:${kind}`, async () => {
-      const requestClient = context.client.value
-      context.actionResult.value = ''
-      context.error.value = ''
-      try {
-        const response = kind === 'self-test'
-          ? await requestClient.post<TestCommandResponse>('/api/v1/ups/self-tests')
-          : kind === 'runtime-calibration'
-            ? await requestClient.post<TestCommandResponse>('/api/v1/ups/runtime-calibrations')
-            : await requestClient.delete<TestCommandResponse>('/api/v1/ups/runtime-calibrations/current')
-        if (context.client.value !== requestClient) {
-          return
+    inFlightControls.add(actionKey)
+    try {
+      await context.withPendingAction(actionKey, async () => {
+        const requestClient = context.client.value
+        context.actionResult.value = ''
+        context.error.value = ''
+        try {
+          const response = kind === 'self-test'
+            ? await requestClient.post<TestCommandResponse>('/api/v1/ups/self-tests')
+            : kind === 'runtime-calibration'
+              ? await requestClient.post<TestCommandResponse>('/api/v1/ups/runtime-calibrations')
+              : await requestClient.delete<TestCommandResponse>('/api/v1/ups/runtime-calibrations/current')
+          if (context.client.value !== requestClient) {
+            return
+          }
+          context.actionResult.value = `${response.command}: ${response.status}`
+          void context.refreshLiveData({ includeEvents: true })
+        } catch (err) {
+          if (context.client.value !== requestClient) {
+            return
+          }
+          context.error.value = errorMessage(err)
         }
-        context.actionResult.value = `${response.command}: ${response.status}`
-        void context.refreshLiveData({ includeEvents: true })
-      } catch (err) {
-        if (context.client.value !== requestClient) {
-          return
-        }
-        context.error.value = errorMessage(err)
-      }
-    })
+      })
+    } finally {
+      inFlightControls.delete(actionKey)
+    }
   }
 
   async function scheduleOutputShutdown() {
-    if (!context.canPowerOff.value || !confirmPowerOff.value) {
+    const actionKey = 'control:output-shutdown'
+    if (!context.canPowerOff.value || !confirmPowerOff.value || inFlightControls.has(actionKey)) {
       return
     }
-    await context.withPendingAction('control:output-shutdown', async () => {
-      const requestClient = context.client.value
-      context.actionResult.value = ''
-      context.error.value = ''
-      try {
-        const response = await requestClient.post<OutputShutdownResponse>(
-          '/api/v1/ups/output-shutdowns',
-          { seconds: Number(shutdownSeconds.value) }
-        )
-        if (context.client.value !== requestClient) {
-          return
+    const seconds = parseShutdownSeconds(shutdownSeconds.value)
+    if (seconds == null) {
+      context.error.value = 'Shutdown delay must be a non-negative integer (0 to 2147483647)'
+      return
+    }
+    inFlightControls.add(actionKey)
+    try {
+      await context.withPendingAction(actionKey, async () => {
+        const requestClient = context.client.value
+        context.actionResult.value = ''
+        context.error.value = ''
+        try {
+          const response = await requestClient.post<OutputShutdownResponse>(
+            '/api/v1/ups/output-shutdowns',
+            { seconds }
+          )
+          if (context.client.value !== requestClient) {
+            return
+          }
+          context.actionResult.value = `UPS output shutdown scheduled at ${response.delay_secs}s`
+          confirmPowerOff.value = false
+          await context.refreshShutdownTarget()
+        } catch (err) {
+          if (context.client.value !== requestClient) {
+            return
+          }
+          context.error.value = errorMessage(err)
         }
-        context.actionResult.value = `UPS output shutdown scheduled at ${response.delay_secs}s`
-        confirmPowerOff.value = false
-        await context.refreshShutdownTarget()
-      } catch (err) {
-        if (context.client.value !== requestClient) {
-          return
-        }
-        context.error.value = errorMessage(err)
-      }
-    })
+      })
+    } finally {
+      inFlightControls.delete(actionKey)
+    }
   }
 
   async function resetEnergyCounter() {
-    if (!context.canWrite.value) {
+    const actionKey = 'control:energy-reset'
+    if (!context.canWrite.value || inFlightControls.has(actionKey)) {
       return
     }
-    await context.withPendingAction('control:energy-reset', async () => {
-      const requestClient = context.client.value
-      context.actionResult.value = ''
-      context.error.value = ''
-      try {
-        await requestClient.post<EnergyResetResponse>('/api/v1/ups/energy-resets')
-        if (context.client.value !== requestClient) {
-          return
+    inFlightControls.add(actionKey)
+    try {
+      await context.withPendingAction(actionKey, async () => {
+        const requestClient = context.client.value
+        context.actionResult.value = ''
+        context.error.value = ''
+        try {
+          await requestClient.post<EnergyResetResponse>('/api/v1/ups/energy-resets')
+          if (context.client.value !== requestClient) {
+            return
+          }
+          context.actionResult.value = 'Energy counter reset'
+          await context.refreshLiveData({ includeEvents: false })
+        } catch (err) {
+          if (context.client.value !== requestClient) {
+            return
+          }
+          context.error.value = errorMessage(err)
         }
-        context.actionResult.value = 'Energy counter reset'
-        await context.refreshLiveData({ includeEvents: false })
-      } catch (err) {
-        if (context.client.value !== requestClient) {
-          return
-        }
-        context.error.value = errorMessage(err)
-      }
-    })
+      })
+    } finally {
+      inFlightControls.delete(actionKey)
+    }
   }
 
   return {

@@ -276,7 +276,11 @@ const _useOpenApc = () => {
     error,
     actionResult,
     refreshConfigSummary: async () => {
-      config.value = await client.value.get<ConfigResponse>('/api/v1/config')
+      const requestClient = client.value
+      const nextConfig = await requestClient.get<ConfigResponse>('/api/v1/config')
+      if (client.value === requestClient) {
+        config.value = nextConfig
+      }
     }
   })
   const {
@@ -721,12 +725,17 @@ const _useOpenApc = () => {
     snapshotResponse.value = null
     history.value = null
     events.value = []
+    eventsError.value = ''
     config.value = null
     authSession.value = null
     clearNotifyConfig()
     clearSettings()
     shutdownTarget.value = null
     shutdownTargetInFlight = null
+    targetError.value = ''
+    actionResult.value = ''
+    confirmPowerOff.value = false
+    shutdownSeconds.value = 120
     lastRefreshAt.value = null
   }
 

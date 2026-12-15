@@ -54,10 +54,10 @@ pub(super) fn run_agent_with_state<D: UpsDriver>(
     let mut low_runtime_state = LowThresholdState::default();
     let mut conflict_tracker = DeviceConflictTracker::default();
 
-    logger.log(&Event::new(
+    logger.log_best_effort(&Event::new(
         EventKind::Info,
         format!("openapc-agent started with {} UPS driver", driver.name()),
-    ))?;
+    ));
 
     loop {
         if should_stop(shared_state.as_ref()) {
@@ -146,14 +146,30 @@ pub(super) fn run_agent_with_state<D: UpsDriver>(
             shared_state.set_snapshot(driver.name(), &snapshot);
         }
 
-        let low_battery = low_battery_state.observe(
-            snapshot.battery_capacity_percent,
-            current_config.low_battery_percent,
-        );
-        let low_runtime = low_runtime_state.observe(
-            snapshot.runtime_remaining_secs,
-            current_config.low_runtime_secs,
-        );
+        let (low_battery, low_runtime) =
+            if snapshot.line_state == LineState::OnBattery && !is_ac_present_discharge(&snapshot) {
+                let battery_recovery = current_config
+                    .low_battery_percent
+                    .saturating_add(LOW_BATTERY_RECOVERY_HYSTERESIS_PERCENT)
+                    .min(100);
+                let runtime_recovery = current_config
+                    .low_runtime_secs
+                    .saturating_add(LOW_RUNTIME_RECOVERY_HYSTERESIS_SECS);
+                (
+                    low_battery_state.observe_with_hysteresis(
+                        snapshot.battery_capacity_percent,
+                        current_config.low_battery_percent,
+                        battery_recovery,
+                    ),
+                    low_runtime_state.observe_with_hysteresis(
+                        snapshot.runtime_remaining_secs,
+                        current_config.low_runtime_secs,
+                        runtime_recovery,
+                    ),
+                )
+            } else {
+                (Default::default(), Default::default())
+            };
         let thresholds = LowThresholdObservations {
             battery: low_battery,
             runtime: low_runtime,
@@ -185,6 +201,12 @@ pub(super) fn run_agent_with_state<D: UpsDriver>(
             thresholds,
             &mut shutdown_state,
         )?;
+        if snapshot.line_state == LineState::Online
+            && !matches!(shutdown_state, ShutdownState::Pending(_))
+        {
+            low_battery_state.reset();
+            low_runtime_state.reset();
+        }
 
         previous = Some(snapshot);
 
@@ -205,7 +227,7 @@ pub(super) fn run_agent_with_state<D: UpsDriver>(
             shared_state.request_stop();
             shared_state.flush_history();
         }
-        logger.log(&Event::new(EventKind::Info, "openapc-agent stopping"))?;
+        logger.log_best_effort(&Event::new(EventKind::Info, "openapc-agent stopping"));
     }
 
     Ok(())
@@ -213,6 +235,15 @@ pub(super) fn run_agent_with_state<D: UpsDriver>(
 
 const STOP_POLL_SLICE: Duration = Duration::from_millis(200);
 const DEVICE_CONFLICT_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+const LOW_BATTERY_RECOVERY_HYSTERESIS_PERCENT: u8 = 3;
+const LOW_RUNTIME_RECOVERY_HYSTERESIS_SECS: u64 = 30;
+
+fn is_ac_present_discharge(snapshot: &UpsSnapshot) -> bool {
+    snapshot
+        .raw_status
+        .as_deref()
+        .is_some_and(|raw| raw.contains("ac_present=1"))
+}
 
 pub(super) struct DeviceConflictContext<'a> {
     pub(super) logger: &'a EventLogger,
@@ -262,7 +293,7 @@ impl DeviceConflictTracker {
                 EventKind::DeviceConflict,
                 format_device_conflict_message(device_path, &conflicts),
             );
-            context.logger.log(&event)?;
+            context.logger.log_best_effort(&event);
             context.dispatcher.dispatch_event(&event, snapshot);
         } else {
             let previous_path = self.last_device_path.take();
@@ -275,10 +306,10 @@ impl DeviceConflictTracker {
             if let Some(shared_state) = context.shared_state {
                 shared_state.set_device_conflicts(Vec::new());
             }
-            context.logger.log(&Event::new(
+            context.logger.log_best_effort(&Event::new(
                 EventKind::Info,
                 format_device_conflict_resolved_message(resolved_path),
-            ))?;
+            ));
         }
 
         Ok(())
@@ -294,7 +325,10 @@ fn sleep_interruptibly(total: Duration, shared_state: Option<&SharedAgentState>)
     if total.is_zero() {
         return should_stop(shared_state);
     }
-    let deadline = Instant::now() + total;
+    let now = Instant::now();
+    let Some(deadline) = now.checked_add(total) else {
+        return should_stop(shared_state);
+    };
     loop {
         if should_stop(shared_state) {
             return true;
@@ -346,7 +380,7 @@ pub(super) fn emit_state_events(
                 current.battery_capacity_percent.unwrap_or(0)
             ),
         );
-        context.logger.log(&event)?;
+        context.logger.log_best_effort(&event);
         context.dispatcher.dispatch_event(&event, Some(current));
     }
 
@@ -358,7 +392,7 @@ pub(super) fn emit_state_events(
                 current.runtime_remaining_secs.unwrap_or(0)
             ),
         );
-        context.logger.log(&event)?;
+        context.logger.log_best_effort(&event);
         context.dispatcher.dispatch_event(&event, Some(current));
     }
 
@@ -375,7 +409,7 @@ pub(super) fn emit_state_events(
                 context.config.output_load_threshold_percent
             ),
         );
-        context.logger.log(&event)?;
+        context.logger.log_best_effort(&event);
         context.dispatcher.dispatch_event(&event, Some(current));
     }
 
@@ -401,7 +435,7 @@ pub(super) fn emit_line_state_event(
     match current_line_state {
         LineState::Online => {
             let event = Event::new(EventKind::Online, "UPS input power is online");
-            context.logger.log(&event)?;
+            context.logger.log_best_effort(&event);
             if matches!(
                 was_previous,
                 Some(LineState::OnBattery | LineState::Unknown)
@@ -411,7 +445,7 @@ pub(super) fn emit_line_state_event(
         }
         LineState::OnBattery => {
             let event = Event::new(EventKind::OnBattery, "UPS is running on battery");
-            context.logger.log(&event)?;
+            context.logger.log_best_effort(&event);
             let _ = context
                 .notifier
                 .notify(context.notify_target, "OpenAPC", &event.message);
@@ -419,7 +453,7 @@ pub(super) fn emit_line_state_event(
         }
         LineState::Unknown => {
             let event = Event::new(EventKind::CommunicationLost, unknown_message);
-            context.logger.log(&event)?;
+            context.logger.log_best_effort(&event);
             context.dispatcher.dispatch_event(&event, snapshot);
         }
     }

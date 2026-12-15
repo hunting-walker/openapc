@@ -175,6 +175,55 @@ describe('OpenApcApi', () => {
       message: expect.stringContaining('Expected text/event-stream')
     })
   })
+
+  it('times out stalled response body reads and stops SSE line dispatch after abort', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.stubGlobal('fetch', vi.fn().mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+        const stalledBody = new ReadableStream<Uint8Array>({
+          start(controller) {
+            init?.signal?.addEventListener('abort', () => {
+              controller.error(new DOMException('Aborted', 'AbortError'))
+            })
+          }
+        })
+        return Promise.resolve(new Response(stalledBody, {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        }))
+      }))
+
+      const req = new OpenApcApi('secret', '', { timeoutMs: 250 }).get('/api/v1/health')
+      const assertion = expect(req).rejects.toThrow(/timed out/i)
+      await vi.advanceTimersByTimeAsync(250)
+      await assertion
+    } finally {
+      vi.useRealTimers()
+    }
+
+    const encoder = new TextEncoder()
+    const abortController = new AbortController()
+    const events: string[] = []
+    const chunkedBody = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('event: one\ndata: first\n\nevent: two\ndata: second\n\n'))
+        controller.close()
+      }
+    })
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(chunkedBody, {
+      status: 200,
+      headers: { 'Content-Type': 'text/event-stream' }
+    })))
+
+    await expect(new OpenApcApi('secret').stream('/api/v1/stream', {
+      signal: abortController.signal,
+      onEvent: (event) => {
+        events.push(event)
+        abortController.abort()
+      }
+    })).rejects.toThrow(/aborted/i)
+    expect(events).toEqual(['one'])
+  })
 })
 
 function jsonResponse(body: unknown, status = 200): Response {

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useOpenApc } from '../../composables/useOpenApc'
 import type {
   NotifyChannelDetailResponse,
@@ -211,6 +211,12 @@ const channelCustomProxyRequired = computed(() =>
 onMounted(() => {
   if (!notifyConfig.value) {
     void refreshNotifyConfig()
+  }
+})
+
+watch(channelModalOpen, (open) => {
+  if (!open) {
+    resetForm()
   }
 })
 
@@ -759,7 +765,7 @@ async function confirmDeleteChannel() {
             icon="i-lucide-send"
             color="neutral"
             variant="soft"
-            :disabled="!canWrite"
+            :disabled="!canWrite || !channel.enabled"
             :loading="isActionPending(`notify:test:${channel.name}`)"
             @click="sendTestNotification(channel.name)"
           >
@@ -812,6 +818,14 @@ async function confirmDeleteChannel() {
             variant="soft"
             icon="i-lucide-circle-alert"
             :title="formValidationError"
+          />
+
+          <UAlert
+            v-if="error"
+            color="error"
+            variant="soft"
+            icon="i-lucide-circle-alert"
+            :title="error"
           />
 
           <div class="grid gap-4 sm:grid-cols-2">

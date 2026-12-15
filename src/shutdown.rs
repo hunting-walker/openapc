@@ -82,11 +82,7 @@ fn build_shutdown_command_with_time(request: &ShutdownRequest, time_arg: String)
 }
 
 fn shutdown_time_arg(delay_secs: u64) -> String {
-    if delay_secs == 0 {
-        "now".to_string()
-    } else {
-        format!("+{}", delay_secs.div_ceil(60))
-    }
+    format!("+{}", delay_secs.div_ceil(60).max(1))
 }
 
 pub fn run_after_delay(request: ShutdownRequest) -> AppResult<PlannedCommand> {
@@ -104,6 +100,15 @@ pub fn execute_now(request: &ShutdownRequest) -> AppResult<PlannedCommand> {
 
 pub fn schedule_host_shutdown(request: &ShutdownRequest) -> AppResult<PlannedCommand> {
     let planned = build_scheduled_shutdown_command(request);
+    execute_planned(planned)
+}
+
+pub fn cancel_host_shutdown(execute: bool) -> AppResult<PlannedCommand> {
+    let planned = PlannedCommand {
+        program: "/sbin/shutdown".to_string(),
+        args: vec!["-c".to_string()],
+        execute,
+    };
     execute_planned(planned)
 }
 
@@ -168,6 +173,18 @@ mod tests {
 
         let planned = build_scheduled_shutdown_command(&request);
         assert_eq!(planned.args, vec!["-h", "+2", "test shutdown"]);
+
+        let zero_grace = ShutdownRequest {
+            grace_secs: 0,
+            ..request
+        };
+        let planned_zero = build_scheduled_shutdown_command(&zero_grace);
+        assert_eq!(planned_zero.args, vec!["-h", "+1", "test shutdown"]);
+
+        let cancelled = cancel_host_shutdown(false).expect("dry-run cancel");
+        assert_eq!(cancelled.program, "/sbin/shutdown");
+        assert_eq!(cancelled.args, vec!["-c"]);
+        assert!(!cancelled.execute);
     }
 
     #[test]

@@ -1,9 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{self, Write};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -25,6 +26,8 @@ mod wecom;
 mod wecom_app;
 
 const DISPATCH_QUEUE_CAPACITY: usize = 64;
+const LOCAL_NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCAL_NOTIFY_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotifyTarget {
@@ -58,12 +61,29 @@ impl Notifier {
             NotifyTarget::All => run_with_stdin("wall", &[], &payload),
             NotifyTarget::Users(users) => {
                 for user in users {
-                    run_with_stdin("write", &[user.as_str()], &payload)?;
+                    validate_local_username(user)?;
+                    run_with_stdin("write", &["--", user.as_str()], &payload)?;
                 }
                 Ok(())
             }
         }
     }
+}
+
+fn validate_local_username(user: &str) -> io::Result<()> {
+    let trimmed = user.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid target username {user:?}"),
+        ));
+    }
+    Ok(())
 }
 
 fn run_with_stdin(program: &str, args: &[&str], payload: &str) -> io::Result<()> {
@@ -74,15 +94,32 @@ fn run_with_stdin(program: &str, args: &[&str], payload: &str) -> io::Result<()>
         .stderr(Stdio::null())
         .spawn()?;
 
-    if let Some(stdin) = child.stdin.as_mut() {
+    if let Some(mut stdin) = child.stdin.take() {
         stdin.write_all(payload.as_bytes())?;
     }
 
-    let status = child.wait()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(io::Error::other(format!("{program} exited with {status}")))
+    let deadline = Instant::now() + LOCAL_NOTIFY_TIMEOUT;
+    loop {
+        match child.try_wait()? {
+            Some(status) => {
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err(io::Error::other(format!("{program} exited with {status}")))
+                };
+            }
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("{program} timed out"),
+                    ));
+                }
+                thread::sleep(LOCAL_NOTIFY_POLL_INTERVAL);
+            }
+        }
     }
 }
 
@@ -324,9 +361,16 @@ impl DispatcherConfigSource {
     }
 }
 
+#[derive(Default)]
+struct DispatchQueueState {
+    queue: VecDeque<DispatchJob>,
+    in_flight: usize,
+    closed: bool,
+}
+
 #[derive(Clone)]
 pub struct NotificationDispatcher {
-    sender: Option<SyncSender<DispatchJob>>,
+    shared: Option<Arc<(Mutex<DispatchQueueState>, Condvar)>>,
 }
 
 impl Default for NotificationDispatcher {
@@ -335,9 +379,19 @@ impl Default for NotificationDispatcher {
     }
 }
 
+fn is_critical_notify_event(kind: &EventKind) -> bool {
+    matches!(
+        kind,
+        EventKind::ShutdownStarted
+            | EventKind::ShutdownScheduled
+            | EventKind::LowBattery
+            | EventKind::RuntimeLow
+    )
+}
+
 impl NotificationDispatcher {
     pub fn disabled() -> Self {
-        Self { sender: None }
+        Self { shared: None }
     }
 
     pub fn from_config(config: &AgentConfig) -> Self {
@@ -353,60 +407,102 @@ impl NotificationDispatcher {
     }
 
     fn spawn_worker(source: DispatcherConfigSource) -> Self {
-        let (sender, receiver) = mpsc::sync_channel::<DispatchJob>(DISPATCH_QUEUE_CAPACITY);
+        let shared = Arc::new((Mutex::new(DispatchQueueState::default()), Condvar::new()));
+        let worker_shared = Arc::clone(&shared);
 
         let spawn_result = thread::Builder::new()
             .name("openapc-notify".to_string())
             .spawn(move || {
+                let (lock, condvar) = &*worker_shared;
                 let mut cooldowns = CooldownTracker::default();
-                while let Ok(job) = receiver.recv() {
+                loop {
+                    let job = {
+                        let mut state = match lock.lock() {
+                            Ok(guard) => guard,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        loop {
+                            if let Some(job) = state.queue.pop_front() {
+                                state.in_flight = state.in_flight.saturating_add(1);
+                                break job;
+                            }
+                            if state.closed {
+                                return;
+                            }
+                            state = match condvar.wait(state) {
+                                Ok(guard) => guard,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
+                        }
+                    };
+
                     let config = source.current_config();
                     let channels = collect_external_channels(&config);
-                    if !channels.iter().any(ExternalChannel::enabled) {
-                        continue;
-                    }
-                    let hostname = resolve_hostname(config.notify_hostname.as_deref());
-                    let payload = NotificationPayload::from_event(
-                        &job.event,
-                        hostname,
-                        job.snapshot.as_ref(),
-                    );
-                    let bypass_cooldown = job.event.kind == EventKind::ShutdownStarted;
-                    for channel in &channels {
-                        if !channel.enabled() || !channel.subscribes_to(&job.event.kind) {
-                            continue;
-                        }
-                        let cooldown = channel.cooldown(config.notify_cooldown_secs);
-                        if !bypass_cooldown
-                            && !cooldowns.allow(
-                                channel.name(),
-                                &payload.event_kind,
-                                cooldown,
-                                Instant::now(),
-                            )
-                        {
-                            continue;
-                        }
-
-                        let result = channel.deliver(
-                            &payload,
-                            config.notify_timeout_secs,
-                            config.notify_proxy.as_deref(),
-                            config.notify_proxy_file.as_deref(),
+                    if channels.iter().any(ExternalChannel::enabled) {
+                        let hostname = resolve_hostname(config.notify_hostname.as_deref());
+                        let payload = NotificationPayload::from_event(
+                            &job.event,
+                            hostname,
+                            job.snapshot.as_ref(),
                         );
-                        if let Some(err) = result.error {
-                            eprintln!(
-                                "openapc-notify: {} channel {:?} failed for {}: {err}",
-                                result.kind, result.name, payload.event_kind
-                            );
+                        let bypass_cooldown = job.event.kind == EventKind::ShutdownStarted;
+                        for channel in &channels {
+                            if !channel.enabled() || !channel.subscribes_to(&job.event.kind) {
+                                continue;
+                            }
+                            let cooldown = channel.cooldown(config.notify_cooldown_secs);
+                            if !bypass_cooldown
+                                && !cooldowns.allow(
+                                    channel.name(),
+                                    &payload.event_kind,
+                                    cooldown,
+                                    Instant::now(),
+                                )
+                            {
+                                continue;
+                            }
+
+                            let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
+                                channel.deliver(
+                                    &payload,
+                                    config.notify_timeout_secs,
+                                    config.notify_proxy.as_deref(),
+                                    config.notify_proxy_file.as_deref(),
+                                )
+                            }));
+                            match outcome {
+                                Ok(result) => {
+                                    if let Some(err) = result.error {
+                                        eprintln!(
+                                            "openapc-notify: {} channel {:?} failed for {}: {err}",
+                                            result.kind, result.name, payload.event_kind
+                                        );
+                                    }
+                                }
+                                Err(_) => {
+                                    eprintln!(
+                                        "openapc-notify: {} channel {:?} panicked while delivering {}",
+                                        channel.kind(),
+                                        channel.name(),
+                                        payload.event_kind
+                                    );
+                                }
+                            }
                         }
                     }
+
+                    let mut state = match lock.lock() {
+                        Ok(guard) => guard,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    state.in_flight = state.in_flight.saturating_sub(1);
+                    condvar.notify_all();
                 }
             });
 
         match spawn_result {
             Ok(_) => Self {
-                sender: Some(sender),
+                shared: Some(shared),
             },
             Err(err) => {
                 eprintln!("openapc-notify: failed to spawn notification worker: {err}");
@@ -416,19 +512,80 @@ impl NotificationDispatcher {
     }
 
     pub fn dispatch_event(&self, event: &Event, snapshot: Option<&UpsSnapshot>) {
-        let Some(sender) = &self.sender else {
+        let Some(shared) = &self.shared else {
             return;
         };
         let job = DispatchJob {
             event: event.clone(),
             snapshot: snapshot.cloned(),
         };
-        if let Err(TrySendError::Full(_)) = sender.try_send(job) {
+        let (lock, condvar) = &**shared;
+        let mut state = match lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if state.closed {
             eprintln!(
-                "openapc-notify: external notification queue full; dropped {} event",
+                "openapc-notify: notification worker is closed; dropped {} event",
                 event.kind
             );
+            return;
         }
+        if state.queue.len() >= DISPATCH_QUEUE_CAPACITY {
+            if is_critical_notify_event(&event.kind) {
+                if let Some(evict_index) = state
+                    .queue
+                    .iter()
+                    .position(|queued| !is_critical_notify_event(&queued.event.kind))
+                    .or(Some(0))
+                {
+                    if let Some(dropped) = state.queue.remove(evict_index) {
+                        eprintln!(
+                            "openapc-notify: external notification queue full; evicted {} event to preserve {}",
+                            dropped.event.kind, event.kind
+                        );
+                    }
+                }
+            } else {
+                eprintln!(
+                    "openapc-notify: external notification queue full; dropped {} event",
+                    event.kind
+                );
+                return;
+            }
+        }
+        state.queue.push_back(job);
+        condvar.notify_all();
+    }
+
+    pub fn flush(&self, timeout: Duration) -> bool {
+        let Some(shared) = &self.shared else {
+            return true;
+        };
+        let (lock, condvar) = &**shared;
+        let mut state = match lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if state.queue.is_empty() && state.in_flight == 0 {
+            return true;
+        }
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            return state.queue.is_empty() && state.in_flight == 0;
+        };
+        while !(state.queue.is_empty() && state.in_flight == 0) {
+            let now = Instant::now();
+            if now >= deadline || state.closed {
+                return state.queue.is_empty() && state.in_flight == 0;
+            }
+            let wait_for = deadline.saturating_duration_since(now);
+            let (next_state, _) = match condvar.wait_timeout(state, wait_for) {
+                Ok(res) => res,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            state = next_state;
+        }
+        true
     }
 }
 
@@ -445,6 +602,11 @@ pub fn send_test_notifications(
                 .into_iter()
                 .find(|channel| channel.name() == target)
                 .ok_or_else(|| app_error(format!("unknown notification channel: {target}")))?;
+            if !found.enabled() {
+                return Err(app_error(format!(
+                    "notification channel {target} is disabled"
+                )));
+            }
             vec![found]
         }
         None => channels
@@ -594,6 +756,7 @@ fn event_kind_label(kind: &EventKind) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::WebhookPreset;
 
     #[test]
     fn cooldown_tracker_throttles_repeated_same_channel_event() {
@@ -653,5 +816,50 @@ mod tests {
         assert!(summary.contains("Battery: 90%"));
         assert!(summary.contains("Runtime: 615s (10m 15s)"));
         assert!(summary.contains("Load: 30%"));
+    }
+
+    #[test]
+    fn test_notifications_reject_disabled_channel_and_dispatcher_preserves_critical_events() {
+        let config = AgentConfig {
+            notify_webhooks: vec![WebhookNotifyConfig {
+                name: "disabled-hook".to_string(),
+                enabled: false,
+                preset: WebhookPreset::Generic,
+                url: Some("https://example.com/hook".to_string()),
+                url_file: None,
+                bearer_token: None,
+                bearer_token_file: None,
+                chat_id: None,
+                card_url: None,
+                headers: Default::default(),
+                proxy: None,
+                proxy_file: None,
+                events: vec![EventKind::OnBattery],
+                timeout_secs: None,
+                cooldown_secs: None,
+            }],
+            ..AgentConfig::default()
+        };
+        let err = send_test_notifications(&config, Some("disabled-hook"), None)
+            .expect_err("disabled channel should be rejected");
+        assert!(err.to_string().contains("is disabled"));
+
+        let shared = Arc::new((Mutex::new(DispatchQueueState::default()), Condvar::new()));
+        let dispatcher = NotificationDispatcher {
+            shared: Some(Arc::clone(&shared)),
+        };
+        for idx in 0..DISPATCH_QUEUE_CAPACITY {
+            dispatcher.dispatch_event(&Event::new(EventKind::Info, format!("info-{idx}")), None);
+        }
+        dispatcher.dispatch_event(
+            &Event::new(EventKind::ShutdownStarted, "shutdown starting"),
+            None,
+        );
+        let guard = shared.0.lock().unwrap();
+        assert_eq!(guard.queue.len(), DISPATCH_QUEUE_CAPACITY);
+        assert!(guard
+            .queue
+            .iter()
+            .any(|job| job.event.kind == EventKind::ShutdownStarted));
     }
 }

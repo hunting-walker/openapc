@@ -8,9 +8,14 @@ use crate::ups::{LineState, UpsDriver, UpsSnapshot};
 use crate::AppResult;
 
 use super::state::now_secs;
-use super::{SharedAgentState, SharedShutdownStatus, ShutdownStatusKind};
+use super::{
+    RuntimeCalibrationStatusKind, SharedAgentState, SharedShutdownStatus, ShutdownStatusKind,
+};
 
 const LOW_THRESHOLD_CONFIRMATION_SAMPLES: u8 = 2;
+const ONLINE_RECOVERY_CONFIRMATION_SAMPLES: u8 = 2;
+const COMM_LOSS_SHUTDOWN_RETRY_SECS: u64 = 5;
+const SHUTDOWN_NOTIFY_FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(super) struct ShutdownContext<'a> {
     pub(super) config: &'a AgentConfig,
@@ -25,6 +30,7 @@ pub(super) struct PendingShutdown {
     due_at_secs: u64,
     due_at: Instant,
     total_delay_secs: u64,
+    consecutive_online_samples: u8,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -34,6 +40,23 @@ pub(super) enum ShutdownState {
     Started,
 }
 
+pub(super) fn should_suppress_shutdown_for_test(
+    snapshot: &UpsSnapshot,
+    shared_state: Option<&SharedAgentState>,
+) -> bool {
+    if let Some(raw) = snapshot.raw_status.as_deref() {
+        if raw.contains("ac_present=0") {
+            return false;
+        }
+        if raw.contains("ac_present=1") {
+            return true;
+        }
+    }
+    shared_state.is_some_and(|shared| {
+        shared.runtime_calibration_status().kind == RuntimeCalibrationStatusKind::Running
+    })
+}
+
 pub(super) fn update_shutdown_state<D: UpsDriver>(
     context: &ShutdownContext<'_>,
     driver: &mut D,
@@ -41,20 +64,49 @@ pub(super) fn update_shutdown_state<D: UpsDriver>(
     thresholds: LowThresholdObservations,
     state: &mut ShutdownState,
 ) -> AppResult<()> {
+    if matches!(*state, ShutdownState::Pending(_)) && snapshot.line_state == LineState::Unknown {
+        return advance_shutdown_on_comm_loss(context, driver, state);
+    }
+
+    let test_suppressed = should_suppress_shutdown_for_test(snapshot, context.shared_state);
+
     match *state {
-        ShutdownState::Pending(_) if snapshot.line_state == LineState::Online => {
-            context.logger.log(&Event::new(
-                EventKind::Info,
-                "shutdown cancelled because UPS input power is online",
-            ))?;
-            *state = ShutdownState::Idle;
-            publish_shutdown_state(context.shared_state, *state);
+        ShutdownState::Pending(mut plan) if snapshot.line_state == LineState::Online => {
+            plan.consecutive_online_samples = plan.consecutive_online_samples.saturating_add(1);
+            if plan.consecutive_online_samples >= ONLINE_RECOVERY_CONFIRMATION_SAMPLES {
+                context.logger.log_best_effort(&Event::new(
+                    EventKind::Info,
+                    "shutdown cancelled because UPS input power is online",
+                ));
+                *state = ShutdownState::Idle;
+                publish_shutdown_state(context.shared_state, *state);
+            } else {
+                *state = ShutdownState::Pending(plan);
+            }
+        }
+        ShutdownState::Pending(mut plan) if snapshot.line_state == LineState::OnBattery => {
+            if plan.consecutive_online_samples != 0 {
+                plan.consecutive_online_samples = 0;
+                *state = ShutdownState::Pending(plan);
+            }
         }
         ShutdownState::Started if snapshot.line_state == LineState::Online => {
-            context.logger.log(&Event::new(
+            if context.config.execute_shutdown {
+                match shutdown::cancel_host_shutdown(true) {
+                    Ok(planned) => context.logger.log_best_effort(&Event::new(
+                        EventKind::Info,
+                        format!("cancelled pending host shutdown: {}", planned.render()),
+                    )),
+                    Err(err) => context.logger.log_best_effort(&Event::new(
+                        EventKind::Info,
+                        format!("failed to cancel host shutdown after power returned: {err}"),
+                    )),
+                }
+            }
+            context.logger.log_best_effort(&Event::new(
                 EventKind::Info,
                 "UPS input power returned online after shutdown sequence; resetting shutdown state",
-            ))?;
+            ));
             *state = ShutdownState::Idle;
             publish_shutdown_state(context.shared_state, *state);
         }
@@ -63,35 +115,47 @@ pub(super) fn update_shutdown_state<D: UpsDriver>(
 
     match *state {
         ShutdownState::Idle
-            if should_shutdown(snapshot, thresholds.battery, thresholds.runtime) =>
+            if !test_suppressed
+                && should_shutdown(snapshot, thresholds.battery, thresholds.runtime) =>
         {
-            *state = ShutdownState::Pending(schedule_shutdown(context, snapshot)?);
+            *state = ShutdownState::Pending(schedule_shutdown(context, snapshot));
             publish_shutdown_state(context.shared_state, *state);
         }
-        ShutdownState::Pending(plan) if Instant::now() >= plan.due_at => {
-            if should_shutdown(snapshot, thresholds.battery, thresholds.runtime) {
+        ShutdownState::Pending(plan)
+            if Instant::now() >= plan.due_at && snapshot.line_state != LineState::Online =>
+        {
+            if !test_suppressed && should_shutdown(snapshot, thresholds.battery, thresholds.runtime)
+            {
                 match start_shutdown(context, driver, Some(snapshot)) {
                     Ok(()) => {
                         *state = ShutdownState::Started;
                         publish_shutdown_state(context.shared_state, *state);
                     }
                     Err(err) => {
-                        context.logger.log(&Event::new(
+                        context.logger.log_best_effort(&Event::new(
                             EventKind::Info,
-                            format!("shutdown execution failed; will retry if thresholds remain low: {err}"),
-                        ))?;
-                        *state = ShutdownState::Idle;
+                            format!(
+                                "shutdown execution failed; will retry in {COMM_LOSS_SHUTDOWN_RETRY_SECS}s if thresholds remain low: {err}"
+                            ),
+                        ));
+                        let now = Instant::now();
+                        let retry_delay = Duration::from_secs(COMM_LOSS_SHUTDOWN_RETRY_SECS);
+                        *state = ShutdownState::Pending(PendingShutdown {
+                            due_at: now.checked_add(retry_delay).unwrap_or(now),
+                            due_at_secs: now_secs().saturating_add(COMM_LOSS_SHUTDOWN_RETRY_SECS),
+                            ..plan
+                        });
                         publish_shutdown_state(context.shared_state, *state);
                     }
                 }
             } else {
-                context.logger.log(&Event::new(
+                context.logger.log_best_effort(&Event::new(
                     EventKind::Info,
                     format!(
                         "shutdown cancelled after {} second delay because thresholds recovered",
                         plan.total_delay_secs
                     ),
-                ))?;
+                ));
                 *state = ShutdownState::Idle;
                 publish_shutdown_state(context.shared_state, *state);
             }
@@ -114,23 +178,29 @@ pub(super) fn advance_shutdown_on_comm_loss<D: UpsDriver>(
         return Ok(());
     }
 
-    context.logger.log(&Event::new(
+    context.logger.log_best_effort(&Event::new(
         EventKind::Info,
         "UPS communication lost while shutdown is pending and due; executing scheduled shutdown",
-    ))?;
+    ));
     match start_shutdown(context, driver, None) {
         Ok(()) => {
             *state = ShutdownState::Started;
             publish_shutdown_state(context.shared_state, *state);
         }
         Err(err) => {
-            context.logger.log(&Event::new(
+            context.logger.log_best_effort(&Event::new(
                 EventKind::Info,
                 format!(
-                    "shutdown execution failed during communication loss; resetting state: {err}"
+                    "shutdown execution failed during communication loss; retrying in {COMM_LOSS_SHUTDOWN_RETRY_SECS}s: {err}"
                 ),
-            ))?;
-            *state = ShutdownState::Idle;
+            ));
+            let now = Instant::now();
+            let retry_delay = Duration::from_secs(COMM_LOSS_SHUTDOWN_RETRY_SECS);
+            *state = ShutdownState::Pending(PendingShutdown {
+                due_at: now.checked_add(retry_delay).unwrap_or(now),
+                due_at_secs: now_secs().saturating_add(COMM_LOSS_SHUTDOWN_RETRY_SECS),
+                ..plan
+            });
             publish_shutdown_state(context.shared_state, *state);
         }
     }
@@ -179,20 +249,57 @@ pub(super) struct LowThresholdObservations {
 }
 
 impl LowThresholdState {
-    pub(super) fn observe<T: Ord>(
+    pub(super) fn reset(&mut self) {
+        self.consecutive_low_samples = 0;
+        self.confirmed_low = false;
+    }
+
+    #[cfg(test)]
+    pub(super) fn observe<T: Ord + Copy>(
         &mut self,
         current: Option<T>,
         threshold: T,
     ) -> LowThresholdObservation {
+        self.observe_with_hysteresis(current, threshold, threshold)
+    }
+
+    pub(super) fn observe_with_hysteresis<T: Ord + Copy>(
+        &mut self,
+        current: Option<T>,
+        threshold: T,
+        recovery_threshold: T,
+    ) -> LowThresholdObservation {
         let Some(current) = current else {
+            if !self.confirmed_low {
+                self.consecutive_low_samples = 0;
+                return LowThresholdObservation::default();
+            }
+            return LowThresholdObservation {
+                crossed_low: false,
+                confirmed_low: true,
+            };
+        };
+
+        let clear_above = if self.confirmed_low {
+            recovery_threshold.max(threshold)
+        } else {
+            threshold
+        };
+        if current > clear_above {
             self.consecutive_low_samples = 0;
             self.confirmed_low = false;
             return LowThresholdObservation::default();
-        };
+        }
+
+        if current > threshold && self.confirmed_low {
+            return LowThresholdObservation {
+                crossed_low: false,
+                confirmed_low: true,
+            };
+        }
 
         if current > threshold {
             self.consecutive_low_samples = 0;
-            self.confirmed_low = false;
             return LowThresholdObservation::default();
         }
 
@@ -222,10 +329,7 @@ pub(super) fn should_shutdown(
     low_battery.confirmed_low || low_runtime.confirmed_low
 }
 
-fn schedule_shutdown(
-    context: &ShutdownContext<'_>,
-    snapshot: &UpsSnapshot,
-) -> AppResult<PendingShutdown> {
+fn schedule_shutdown(context: &ShutdownContext<'_>, snapshot: &UpsSnapshot) -> PendingShutdown {
     let request = ShutdownRequest {
         delay_secs: context.config.shutdown_delay_secs,
         grace_secs: context.config.shutdown_grace_secs,
@@ -242,16 +346,20 @@ fn schedule_shutdown(
             total_delay_secs, request.execute
         ),
     );
-    context.logger.log(&event)?;
+    context.logger.log_best_effort(&event);
     context.dispatcher.dispatch_event(&event, Some(snapshot));
 
     let scheduled_at_secs = now_secs();
-    Ok(PendingShutdown {
+    let now = Instant::now();
+    PendingShutdown {
         scheduled_at_secs,
         due_at_secs: scheduled_at_secs.saturating_add(total_delay_secs),
-        due_at: Instant::now() + Duration::from_secs(total_delay_secs),
+        due_at: now
+            .checked_add(Duration::from_secs(total_delay_secs))
+            .unwrap_or(now),
         total_delay_secs,
-    })
+        consecutive_online_samples: 0,
+    }
 }
 
 fn start_shutdown<D: UpsDriver>(
@@ -317,30 +425,40 @@ fn start_shutdown_with_shared_state<D: UpsDriver>(
         EventKind::ShutdownStarted,
         format!("shutdown command starting (execute={})", request.execute),
     );
-    logger.log(&event)?;
+    logger.log_best_effort(&event);
     dispatcher.dispatch_event(&event, snapshot);
+    if config.execute_shutdown {
+        let _ = dispatcher.flush(SHUTDOWN_NOTIFY_FLUSH_TIMEOUT);
+    }
 
     let planned = queue_shutdown(&request)?;
-    logger.log(&Event::new(
+    logger.log_best_effort(&Event::new(
         EventKind::Info,
         format!("host shutdown queued: {}", planned.render()),
-    ))?;
+    ));
 
-    schedule_ups_power_off(config, logger, shared_state, driver)?;
+    schedule_ups_power_off(config, logger, shared_state, driver);
 
-    let planned = execute_shutdown(&request)?;
-    logger.log(&Event::new(
-        EventKind::Info,
-        format!(
-            "shutdown command {}: {}",
-            if planned.execute {
-                "executed"
-            } else {
-                "dry-run"
-            },
-            planned.render()
-        ),
-    ))?;
+    match execute_shutdown(&request) {
+        Ok(planned) => logger.log_best_effort(&Event::new(
+            EventKind::Info,
+            format!(
+                "shutdown command {}: {}",
+                if planned.execute {
+                    "executed"
+                } else {
+                    "dry-run"
+                },
+                planned.render()
+            ),
+        )),
+        Err(err) => {
+            logger.log_best_effort(&Event::new(
+                EventKind::Info,
+                format!("immediate shutdown command failed after queuing host shutdown: {err}"),
+            ));
+        }
+    }
 
     Ok(())
 }
@@ -350,17 +468,17 @@ fn schedule_ups_power_off<D: UpsDriver>(
     logger: &EventLogger,
     shared_state: Option<&SharedAgentState>,
     driver: &mut D,
-) -> AppResult<()> {
+) {
     if !config.ups_turn_off_on_shutdown {
-        return Ok(());
+        return;
     }
 
     if !config.execute_shutdown {
-        logger.log(&Event::new(
+        logger.log_best_effort(&Event::new(
             EventKind::Info,
             "UPS output power-off skipped because shutdown execution is disabled",
-        ))?;
-        return Ok(());
+        ));
+        return;
     }
 
     let power_off_result = {
@@ -368,18 +486,16 @@ fn schedule_ups_power_off<D: UpsDriver>(
         driver.schedule_power_off(config.ups_turn_off_delay_secs)
     };
     match power_off_result {
-        Ok(()) => logger.log(&Event::new(
+        Ok(()) => logger.log_best_effort(&Event::new(
             EventKind::Info,
             format!(
                 "UPS output power-off scheduled in {} seconds",
                 config.ups_turn_off_delay_secs
             ),
-        ))?,
-        Err(err) => logger.log(&Event::new(
+        )),
+        Err(err) => logger.log_best_effort(&Event::new(
             EventKind::Info,
             format!("UPS output power-off request failed: {err}"),
-        ))?,
-    };
-
-    Ok(())
+        )),
+    }
 }

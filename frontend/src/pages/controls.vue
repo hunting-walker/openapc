@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { onMounted } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useOpenApc } from '../composables/useOpenApc'
+import { parseShutdownSeconds } from '../composables/useOpenApcControls'
 
 const {
   isActionPending,
@@ -17,8 +18,31 @@ const {
   scheduleOutputShutdown
 } = useOpenApc()
 
+const powerOffModalOpen = ref(false)
+const parsedShutdownSeconds = computed(() => parseShutdownSeconds(shutdownSeconds.value))
+const canOpenPowerOffModal = computed(() =>
+  canPowerOff.value && confirmPowerOff.value && parsedShutdownSeconds.value !== null
+)
+
+function requestPowerOffConfirmation() {
+  if (!canOpenPowerOffModal.value) {
+    return
+  }
+  powerOffModalOpen.value = true
+}
+
+async function confirmAndScheduleOutputShutdown() {
+  powerOffModalOpen.value = false
+  await scheduleOutputShutdown()
+}
+
 onMounted(() => {
   ensureShutdownTarget()
+})
+
+onBeforeUnmount(() => {
+  confirmPowerOff.value = false
+  powerOffModalOpen.value = false
 })
 </script>
 
@@ -124,6 +148,13 @@ onMounted(() => {
                   :disabled="!canPowerOff"
                 />
               </UFormField>
+              <UAlert
+                v-if="canPowerOff && parsedShutdownSeconds === 0"
+                color="error"
+                variant="soft"
+                icon="i-lucide-triangle-alert"
+                title="0s cuts UPS output immediately after the command is received."
+              />
               <UCheckbox
                 v-model="confirmPowerOff"
                 label="Confirm output shutdown"
@@ -132,9 +163,9 @@ onMounted(() => {
               <UButton
                 icon="i-lucide-power-off"
                 color="warning"
-                :disabled="!canPowerOff || !confirmPowerOff"
+                :disabled="!canOpenPowerOffModal"
                 :loading="isActionPending('control:output-shutdown')"
-                @click="scheduleOutputShutdown"
+                @click="requestPowerOffConfirmation"
               >
                 Schedule
               </UButton>
@@ -199,6 +230,49 @@ onMounted(() => {
           />
         </div>
       </div>
+
+      <UModal
+        v-model:open="powerOffModalOpen"
+        title="Confirm UPS output shutdown"
+        description="This sends a power-off command directly to the connected UPS hardware."
+      >
+        <template #body>
+          <div class="space-y-3 text-sm">
+            <UAlert
+              v-if="parsedShutdownSeconds === 0"
+              color="error"
+              variant="soft"
+              icon="i-lucide-triangle-alert"
+              title="Immediate 0-second power-off requested: attached equipment will lose power immediately without graceful host shutdown."
+            />
+            <p class="text-toned">
+              Target HID path: <span class="font-medium text-highlighted">{{ shutdownTarget?.target ?? '-' }}</span>
+            </p>
+            <p class="text-toned">
+              Delay: <span class="font-medium text-highlighted">{{ parsedShutdownSeconds ?? '-' }}s</span>
+            </p>
+          </div>
+        </template>
+        <template #footer>
+          <div class="flex justify-end gap-2">
+            <UButton
+              color="neutral"
+              variant="ghost"
+              @click="powerOffModalOpen = false"
+            >
+              Cancel
+            </UButton>
+            <UButton
+              color="error"
+              icon="i-lucide-power-off"
+              :loading="isActionPending('control:output-shutdown')"
+              @click="confirmAndScheduleOutputShutdown"
+            >
+              Confirm power off
+            </UButton>
+          </div>
+        </template>
+      </UModal>
     </template>
   </UDashboardPanel>
 </template>

@@ -1,5 +1,8 @@
+use std::collections::HashSet;
 use std::env;
 use std::fs;
+#[cfg(feature = "embedded-ui")]
+use std::io::Read;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -17,6 +20,7 @@ fn main() {
     let dist_dir = env::var_os("OPENAPC_FRONTEND_DIST")
         .map(PathBuf::from)
         .unwrap_or_else(|| manifest_dir.join("frontend").join("dist"));
+    println!("cargo:rerun-if-changed={}", dist_dir.display());
 
     let canonical_dist = fs::canonicalize(&dist_dir).unwrap_or_else(|err| {
         panic!(
@@ -42,8 +46,19 @@ fn main() {
     }
 
     let mut assets = Vec::new();
-    collect_assets(&canonical_dist, &canonical_dist, &mut assets);
+    let mut visited_dirs = HashSet::new();
+    collect_assets(
+        &canonical_dist,
+        &canonical_dist,
+        &mut visited_dirs,
+        &mut assets,
+    );
     assets.sort_by(|left, right| left.0.cmp(&right.0));
+    for window in assets.windows(2) {
+        if window[0].0 == window[1].0 {
+            panic!("duplicate embedded-ui asset relative path: {}", window[0].0);
+        }
+    }
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR must be set by Cargo"));
     let generated_path = out_dir.join("embedded_ui_assets.rs");
@@ -70,7 +85,7 @@ fn main() {
         let raw_len = raw_bytes.len();
         let hash = fnv1a_128_hex(&raw_bytes);
         let (include_path, gzipped) =
-            find_smaller_gzip_sidecar(&canonical_dist, &raw_path, raw_len)
+            find_smaller_gzip_sidecar(&canonical_dist, &raw_path, &raw_bytes)
                 .unwrap_or((raw_path, false));
 
         let include_str = include_path.to_str().unwrap_or_else(|| {
@@ -91,22 +106,57 @@ fn main() {
 fn find_smaller_gzip_sidecar(
     root: &Path,
     raw_path: &Path,
-    raw_len: usize,
+    raw_bytes: &[u8],
 ) -> Option<(PathBuf, bool)> {
     let mut gz_os = raw_path.as_os_str().to_os_string();
     gz_os.push(".gz");
     let gz_candidate = PathBuf::from(gz_os);
+    println!("cargo:rerun-if-changed={}", gz_candidate.display());
+    if let Ok(meta) = fs::symlink_metadata(&gz_candidate) {
+        if meta.file_type().is_symlink() {
+            println!(
+                "cargo:warning=ignoring symlinked gzip sidecar {}",
+                gz_candidate.display()
+            );
+            return None;
+        }
+    }
     let canonical_gz = fs::canonicalize(&gz_candidate).ok()?;
     if !canonical_gz.starts_with(root) || !canonical_gz.is_file() {
         return None;
     }
+    println!("cargo:rerun-if-changed={}", canonical_gz.display());
     let gz_len = fs::metadata(&canonical_gz).ok()?.len();
-    if gz_len < raw_len as u64 {
-        println!("cargo:rerun-if-changed={}", canonical_gz.display());
+    if gz_len >= raw_bytes.len() as u64 {
+        return None;
+    }
+    if verify_gzip_matches_raw(&canonical_gz, raw_bytes) {
         Some((canonical_gz, true))
     } else {
+        println!(
+            "cargo:warning=stale or corrupt gzip sidecar {}; embedding uncompressed asset",
+            canonical_gz.display()
+        );
         None
     }
+}
+
+#[cfg(feature = "embedded-ui")]
+fn verify_gzip_matches_raw(gz_path: &Path, raw_bytes: &[u8]) -> bool {
+    let Ok(file) = fs::File::open(gz_path) else {
+        return false;
+    };
+    let mut decoder = flate2::read::GzDecoder::new(file).take(raw_bytes.len() as u64 + 1);
+    let mut decoded = Vec::with_capacity(raw_bytes.len());
+    if decoder.read_to_end(&mut decoded).is_err() {
+        return false;
+    }
+    decoded == raw_bytes
+}
+
+#[cfg(not(feature = "embedded-ui"))]
+fn verify_gzip_matches_raw(_gz_path: &Path, _raw_bytes: &[u8]) -> bool {
+    false
 }
 
 fn fnv1a_128_hex(bytes: &[u8]) -> String {
@@ -120,7 +170,15 @@ fn fnv1a_128_hex(bytes: &[u8]) -> String {
     format!("{hash:032x}")
 }
 
-fn collect_assets(root: &Path, current: &Path, out: &mut Vec<(String, PathBuf)>) {
+fn collect_assets(
+    root: &Path,
+    current: &Path,
+    visited_dirs: &mut HashSet<PathBuf>,
+    out: &mut Vec<(String, PathBuf)>,
+) {
+    if !visited_dirs.insert(current.to_path_buf()) {
+        return;
+    }
     println!("cargo:rerun-if-changed={}", current.display());
     let mut entries = fs::read_dir(current)
         .unwrap_or_else(|err| panic!("failed to read {}: {err}", current.display()))
@@ -134,6 +192,15 @@ fn collect_assets(root: &Path, current: &Path, out: &mut Vec<(String, PathBuf)>)
 
     for entry in entries {
         let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .unwrap_or_else(|err| panic!("failed to read file type {}: {err}", path.display()));
+        if file_type.is_symlink() {
+            panic!(
+                "refusing to embed symlink inside frontend dist directory: {}",
+                path.display()
+            );
+        }
         let canonical = fs::canonicalize(&path)
             .unwrap_or_else(|err| panic!("failed to canonicalize {}: {err}", path.display()));
         if !canonical.starts_with(root) {
@@ -144,7 +211,7 @@ fn collect_assets(root: &Path, current: &Path, out: &mut Vec<(String, PathBuf)>)
         }
 
         if canonical.is_dir() {
-            collect_assets(root, &canonical, out);
+            collect_assets(root, &canonical, visited_dirs, out);
         } else if canonical.is_file() {
             if matches!(
                 canonical.extension().and_then(|ext| ext.to_str()),

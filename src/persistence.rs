@@ -26,7 +26,11 @@ pub fn atomic_write(
     contents: &[u8],
     permissions: Option<fs::Permissions>,
 ) -> AppResult<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
     let file_name = path
         .file_name()
         .and_then(|value| value.to_str())
@@ -65,4 +69,29 @@ pub fn atomic_write(
         let _ = fs::remove_file(&temp_path);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn atomic_write_creates_missing_parent_directories_and_writes_contents() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "openapc-persistence-{}-{nanos}",
+            std::process::id()
+        ));
+        let target = root.join("nested").join("dir").join("config.toml");
+
+        atomic_write(&target, b"hello = true\n", private_file_permissions())
+            .expect("atomic write should create missing parents");
+        assert_eq!(fs::read(&target).expect("read target"), b"hello = true\n");
+
+        let _ = fs::remove_dir_all(root);
+    }
 }

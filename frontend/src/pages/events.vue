@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ref } from 'vue'
 import { useDashboard } from '../composables/useDashboard'
 import { useOpenApc } from '../composables/useOpenApc'
 
@@ -36,6 +37,13 @@ const eventReadItems = [{
   label: 'Unread',
   value: 'unread'
 }]
+
+const deleteAllModalOpen = ref(false)
+
+async function confirmDeleteAllEvents() {
+  deleteAllModalOpen.value = false
+  await deleteAllEvents()
+}
 </script>
 
 <template>
@@ -234,7 +242,7 @@ const eventReadItems = [{
                   color="error"
                   variant="ghost"
                   :disabled="!canWrite || eventStats.total === 0"
-                  @click="deleteAllEvents"
+                  @click="deleteAllModalOpen = true"
                 />
               </div>
             </div>
@@ -312,6 +320,36 @@ const eventReadItems = [{
           </div>
         </UCard>
       </div>
+
+      <UModal
+        v-model:open="deleteAllModalOpen"
+        title="Delete all events"
+        description="This permanently clears all persisted server event and audit history."
+      >
+        <template #body>
+          <p class="text-sm text-toned">
+            Are you sure you want to delete all {{ eventStats.total }} persisted server events? This action cannot be undone.
+          </p>
+        </template>
+        <template #footer>
+          <div class="flex justify-end gap-2">
+            <UButton
+              color="neutral"
+              variant="ghost"
+              @click="deleteAllModalOpen = false"
+            >
+              Cancel
+            </UButton>
+            <UButton
+              color="error"
+              icon="i-lucide-trash-2"
+              @click="confirmDeleteAllEvents"
+            >
+              Delete all
+            </UButton>
+          </div>
+        </template>
+      </UModal>
     </template>
   </UDashboardPanel>
 </template>

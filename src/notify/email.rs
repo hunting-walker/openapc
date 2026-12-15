@@ -6,7 +6,7 @@ use lettre::transport::smtp::authentication::Credentials;
 use lettre::transport::smtp::client::{Tls, TlsParameters};
 use lettre::{Message, SmtpTransport, Transport};
 
-use crate::config::{EmailNotifyConfig, EmailSecurity};
+use crate::config::{validate_non_metadata_host, EmailNotifyConfig, EmailSecurity};
 use crate::{app_error, AppResult};
 
 use super::proxy::{self, EffectiveNotifyProxy};
@@ -18,6 +18,7 @@ pub(super) fn send_email(
     timeout: Duration,
     proxy: &EffectiveNotifyProxy,
 ) -> AppResult<()> {
+    validate_non_metadata_host("email.host", &config.host)?;
     let message = build_email_message(config, payload)?;
     let password = resolve_password(config)?;
 
@@ -52,7 +53,7 @@ pub(super) fn send_email(
         if let Some(username) = &config.username {
             builder = builder.credentials(Credentials::new(
                 username.clone(),
-                password.unwrap_or_default(),
+                password.clone().unwrap_or_default(),
             ));
         }
 
@@ -62,7 +63,10 @@ pub(super) fn send_email(
         drop(bridge);
 
         send_result.map_err(|err| {
-            let sanitized = proxy::sanitize_proxy_error(&err.to_string(), proxy);
+            let mut sanitized = proxy::sanitize_proxy_error(&err.to_string(), proxy);
+            if let Some(secret) = password.as_deref().filter(|value| value.len() >= 4) {
+                sanitized = sanitized.replace(secret, "***");
+            }
             app_error(format!("SMTP send failed: {sanitized}"))
         })?;
         return Ok(());
@@ -81,14 +85,18 @@ pub(super) fn send_email(
     if let Some(username) = &config.username {
         builder = builder.credentials(Credentials::new(
             username.clone(),
-            password.unwrap_or_default(),
+            password.clone().unwrap_or_default(),
         ));
     }
 
     let transport = builder.build();
-    transport
-        .send(&message)
-        .map_err(|err| app_error(format!("SMTP send failed: {err}")))?;
+    transport.send(&message).map_err(|err| {
+        let mut sanitized = err.to_string();
+        if let Some(secret) = password.as_deref().filter(|value| value.len() >= 4) {
+            sanitized = sanitized.replace(secret, "***");
+        }
+        app_error(format!("SMTP send failed: {sanitized}"))
+    })?;
     Ok(())
 }
 

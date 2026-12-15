@@ -80,7 +80,31 @@ install -Dm644 README.md "$DOCDIR/README.md"
 install -Dm644 packaging/README.md "$DOCDIR/deployment.md"
 install -Dm644 packaging/openapc.toml.example "$DOCDIR/openapc.toml.example"
 install -Dm644 packaging/notifications.toml.example "$DOCDIR/notifications.toml.example"
-install -Dm644 packaging/openapc-agent.service "$SERVICE_FILE"
+
+install -d -m755 "$(dirname "$SERVICE_FILE")"
+cat >"$SERVICE_FILE" <<EOF
+[Unit]
+Description=OpenAPC UPS shutdown agent
+Documentation=file:$DOCDIR/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=$BINDIR/openapc-agent --config $CONFIG_FILE
+Restart=on-failure
+RestartSec=5s
+LoadCredential=openapc-api-token:$TOKEN_FILE
+Environment=OPENAPC_API_TOKEN_FILE=%d/openapc-api-token
+NoNewPrivileges=true
+ProtectHome=true
+ProtectSystem=full
+ReadWritePaths=$CONFIG_DIR $LOG_DIR
+
+[Install]
+WantedBy=multi-user.target
+EOF
+chmod 644 "$SERVICE_FILE"
 
 if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload

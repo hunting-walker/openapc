@@ -3,12 +3,14 @@ import type { ComputedRef, Ref } from 'vue'
 
 import { ApiError, OpenApcApi } from '../api'
 import type {
+  AuthSessionResponse,
   LiveTransport,
   StreamConfigPayload,
   StreamEventsPayload,
   StreamHealthPayload,
   StreamSnapshotPayload
 } from '../types/openapc'
+import { errorMessage } from '../utils/openapc'
 
 const TOKEN_STORAGE_KEY = 'openapc.token'
 const API_BASE_STORAGE_KEY = 'openapc.apiBase'
@@ -33,14 +35,57 @@ interface OpenApcConnectionContext {
   setError: (message: string) => void
 }
 
+function readStorage(storage: Storage, key: string): string | null {
+  try {
+    return storage.getItem(key)
+  } catch {
+    return null
+  }
+}
+
+function writeStorage(storage: Storage, key: string, value: string): void {
+  try {
+    storage.setItem(key, value)
+  } catch {
+    // Ignore storage quota or privacy-mode restrictions
+  }
+}
+
+function removeStorage(storage: Storage, key: string): void {
+  try {
+    storage.removeItem(key)
+  } catch {
+    // Ignore storage restrictions
+  }
+}
+
+function normalizeApiBase(raw: string): { value: string, error?: string } {
+  const trimmed = raw.trim().replace(/\/+$/, '')
+  if (!trimmed) {
+    return { value: '' }
+  }
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { value: '', error: 'API base URL must use http:// or https://' }
+    }
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+      return { value: '', error: 'API base URL must not contain credentials, query, or fragment' }
+    }
+    return { value: parsed.toString().replace(/\/+$/, '') }
+  } catch {
+    return { value: '', error: 'API base URL must be empty (same-origin) or a valid http(s) URL' }
+  }
+}
+
 export function useOpenApcConnection(context: OpenApcConnectionContext) {
-  const rememberKey = ref(localStorage.getItem(REMEMBER_KEY_STORAGE_KEY) === 'true')
+  const rememberKey = ref(readStorage(localStorage, REMEMBER_KEY_STORAGE_KEY) === 'true')
   const credentialStorage = rememberKey.value ? localStorage : sessionStorage
-  const token = ref(credentialStorage.getItem(TOKEN_STORAGE_KEY) ?? '')
+  const token = ref(readStorage(credentialStorage, TOKEN_STORAGE_KEY) ?? '')
   const tokenDraft = ref(token.value)
-  const apiBase = ref(credentialStorage.getItem(API_BASE_STORAGE_KEY) ?? '')
+  const apiBase = ref(readStorage(credentialStorage, API_BASE_STORAGE_KEY) ?? '')
   const apiBaseDraft = ref(apiBase.value)
-  const autoRefresh = ref(sessionStorage.getItem('openapc.autoRefresh') !== 'false')
+  const autoRefresh = ref(readStorage(sessionStorage, 'openapc.autoRefresh') !== 'false')
   const connected = computed(() => token.value.trim().length > 0)
   const liveTransport = ref<LiveTransport>('idle')
 
@@ -54,6 +99,7 @@ export function useOpenApcConnection(context: OpenApcConnectionContext) {
   let lastStreamActivityAt = 0
   let lastBrowserResumeRefreshAt = 0
   let initialLoading = false
+  let connectEpoch = 0
   let unmounted = false
 
   function disconnect() {
@@ -109,7 +155,7 @@ export function useOpenApcConnection(context: OpenApcConnectionContext) {
   })
 
   watch([connected, autoRefresh, client], ([nextConnected, , nextClient], [prevConnected, , prevClient]) => {
-    sessionStorage.setItem('openapc.autoRefresh', autoRefresh.value ? 'true' : 'false')
+    writeStorage(sessionStorage, 'openapc.autoRefresh', autoRefresh.value ? 'true' : 'false')
     if (nextConnected !== prevConnected || nextClient !== prevClient) {
       sseUnsupported = false
       hasEverConnectedSse = false
@@ -127,25 +173,55 @@ export function useOpenApcConnection(context: OpenApcConnectionContext) {
 
   async function connect() {
     const nextToken = tokenDraft.value.trim()
-    const nextBase = apiBaseDraft.value.trim().replace(/\/$/, '')
     if (!nextToken) {
       context.setError('Bearer token is required')
       return
     }
+    const parsedBase = normalizeApiBase(apiBaseDraft.value)
+    if (parsedBase.error) {
+      context.setError(parsedBase.error)
+      return
+    }
+    const nextBase = parsedBase.value
 
+    const epoch = ++connectEpoch
     context.connecting.value = true
     sseUnsupported = false
     hasEverConnectedSse = false
     sseRetryAttempt = 0
     try {
+      const probeClient = new OpenApcApi(nextToken, nextBase)
+      try {
+        await probeClient.get<AuthSessionResponse>('/api/v1/auth/session')
+      } catch (err) {
+        if (epoch === connectEpoch) {
+          context.setError(errorMessage(err))
+          if (err instanceof ApiError && err.status === 401 && !connected.value) {
+            clearStoredConnection()
+          }
+        }
+        return
+      }
+      if (epoch !== connectEpoch || unmounted) {
+        return
+      }
+      if (token.value !== nextToken || apiBase.value !== nextBase) {
+        stopLiveUpdates()
+        context.clearData()
+      }
       token.value = nextToken
       apiBase.value = nextBase
       persistConnection(nextToken, nextBase)
       await context.refreshAll()
+      if (epoch === connectEpoch && connected.value) {
+        tokenDraft.value = ''
+      }
     } finally {
-      context.connecting.value = false
-      if (!unmounted && connected.value) {
-        startLiveUpdates()
+      if (epoch === connectEpoch) {
+        context.connecting.value = false
+        if (!unmounted && connected.value) {
+          startLiveUpdates()
+        }
       }
     }
   }
@@ -153,19 +229,19 @@ export function useOpenApcConnection(context: OpenApcConnectionContext) {
   function persistConnection(nextToken: string, nextBase: string) {
     clearStoredConnection()
     const storage = rememberKey.value ? localStorage : sessionStorage
-    storage.setItem(TOKEN_STORAGE_KEY, nextToken)
-    storage.setItem(API_BASE_STORAGE_KEY, nextBase)
+    writeStorage(storage, TOKEN_STORAGE_KEY, nextToken)
+    writeStorage(storage, API_BASE_STORAGE_KEY, nextBase)
     if (rememberKey.value) {
-      localStorage.setItem(REMEMBER_KEY_STORAGE_KEY, 'true')
+      writeStorage(localStorage, REMEMBER_KEY_STORAGE_KEY, 'true')
     }
   }
 
   function clearStoredConnection() {
-    sessionStorage.removeItem(TOKEN_STORAGE_KEY)
-    sessionStorage.removeItem(API_BASE_STORAGE_KEY)
-    localStorage.removeItem(TOKEN_STORAGE_KEY)
-    localStorage.removeItem(API_BASE_STORAGE_KEY)
-    localStorage.removeItem(REMEMBER_KEY_STORAGE_KEY)
+    removeStorage(sessionStorage, TOKEN_STORAGE_KEY)
+    removeStorage(sessionStorage, API_BASE_STORAGE_KEY)
+    removeStorage(localStorage, TOKEN_STORAGE_KEY)
+    removeStorage(localStorage, API_BASE_STORAGE_KEY)
+    removeStorage(localStorage, REMEMBER_KEY_STORAGE_KEY)
   }
 
   function startLiveUpdates() {
@@ -265,11 +341,19 @@ export function useOpenApcConnection(context: OpenApcConnectionContext) {
       }, SSE_INACTIVITY_TIMEOUT_MS)
     }
 
+    const isCurrentStream = () => (
+      !unmounted
+      && !controller.signal.aborted
+      && sseAbortController === controller
+      && client.value === streamClient
+    )
+
+    resetWatchdog()
     try {
       await streamClient.stream('/api/v1/stream', {
         signal: controller.signal,
         onOpen: () => {
-          if (controller.signal.aborted) {
+          if (!isCurrentStream()) {
             return
           }
           const wasReconnect = hasEverConnectedSse
@@ -284,21 +368,31 @@ export function useOpenApcConnection(context: OpenApcConnectionContext) {
           }
         },
         onActivity: () => {
+          if (!isCurrentStream()) {
+            return
+          }
           lastStreamActivityAt = Date.now()
           resetWatchdog()
         },
         onEvent: (event, data) => {
+          if (!isCurrentStream()) {
+            return
+          }
           lastStreamActivityAt = Date.now()
           resetWatchdog()
           dispatchStreamEvent(event, data)
         }
       })
 
-      if (!controller.signal.aborted && connected.value && autoRefresh.value) {
+      if (isCurrentStream() && connected.value && autoRefresh.value) {
         scheduleSseReconnect()
       }
     } catch (err) {
-      if (watchdogTimedOut && !unmounted && connected.value && autoRefresh.value) {
+      const sameStream = !unmounted && sseAbortController === controller && client.value === streamClient
+      if (!sameStream) {
+        return
+      }
+      if (watchdogTimedOut && connected.value && autoRefresh.value) {
         scheduleSseReconnect()
         return
       }

@@ -132,7 +132,7 @@ const GENERAL_CONFIG_SETTINGS: &[GeneralConfigSetting] = &[
         value_kind: "integer",
         unit: Some("s"),
         minimum: Some(1),
-        maximum: None,
+        maximum: Some(3600),
         step: Some(1),
     },
     GeneralConfigSetting {
@@ -144,7 +144,7 @@ const GENERAL_CONFIG_SETTINGS: &[GeneralConfigSetting] = &[
         value_kind: "integer",
         unit: Some("h"),
         minimum: Some(1),
-        maximum: None,
+        maximum: Some(8760),
         step: Some(1),
     },
     GeneralConfigSetting {
@@ -156,7 +156,7 @@ const GENERAL_CONFIG_SETTINGS: &[GeneralConfigSetting] = &[
         value_kind: "integer",
         unit: Some("s"),
         minimum: Some(0),
-        maximum: None,
+        maximum: Some(86400),
         step: Some(1),
     },
     GeneralConfigSetting {
@@ -194,7 +194,7 @@ const GENERAL_CONFIG_SETTINGS: &[GeneralConfigSetting] = &[
         value_kind: "integer",
         unit: Some("s"),
         minimum: Some(0),
-        maximum: None,
+        maximum: Some(86400),
         step: Some(1),
     },
     GeneralConfigSetting {
@@ -207,7 +207,7 @@ const GENERAL_CONFIG_SETTINGS: &[GeneralConfigSetting] = &[
         value_kind: "integer",
         unit: Some("s"),
         minimum: Some(0),
-        maximum: None,
+        maximum: Some(86400),
         step: Some(1),
     },
     GeneralConfigSetting {
@@ -410,11 +410,25 @@ pub(super) fn persist_config_file<F>(path: &FsPath, transform: F) -> AppResult<(
 where
     F: FnOnce(&str) -> AppResult<String>,
 {
+    persist_config_file_with_permissions(path, None, transform)
+}
+
+pub(super) fn persist_config_file_with_permissions<F>(
+    path: &FsPath,
+    override_permissions: Option<fs::Permissions>,
+    transform: F,
+) -> AppResult<()>
+where
+    F: FnOnce(&str) -> AppResult<String>,
+{
     let contents = fs::read_to_string(path)?;
     let next = transform(&contents)?;
     validate_config_contents(path, &next)?;
 
-    let permissions = fs::metadata(path)?.permissions();
+    let permissions = match override_permissions {
+        Some(permissions) => permissions,
+        None => fs::metadata(path)?.permissions(),
+    };
     let backup_path = config_backup_path(path);
     crate::persistence::atomic_write(&backup_path, contents.as_bytes(), Some(permissions.clone()))?;
     crate::persistence::atomic_write(path, next.as_bytes(), Some(permissions))?;

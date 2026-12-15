@@ -75,6 +75,9 @@ fn legacy_api_key_access(config: &AgentConfig) -> WebKeyAccess {
     if let Some(access) = config.web_token_access {
         return access;
     }
+    if !config.web_keys.is_empty() {
+        return WebKeyAccess::ReadOnly;
+    }
     if config.web_allow_power_off {
         WebKeyAccess::PowerOff
     } else if config.web_allow_writes {
@@ -252,6 +255,25 @@ mod tests {
         assert_eq!(
             legacy_api_key_access(&legacy_power_off),
             WebKeyAccess::PowerOff
+        );
+
+        let mut named_keys = std::collections::BTreeMap::new();
+        named_keys.insert(
+            "operator".to_string(),
+            crate::config::WebKeyConfig {
+                token_file: Some(PathBuf::from("/etc/openapc/keys/op.token")),
+                access: WebKeyAccess::Write,
+            },
+        );
+        let default_with_named = AgentConfig {
+            web_allow_writes: true,
+            web_allow_power_off: true,
+            web_keys: named_keys,
+            ..AgentConfig::default()
+        };
+        assert_eq!(
+            legacy_api_key_access(&default_with_named),
+            WebKeyAccess::ReadOnly
         );
     }
 }

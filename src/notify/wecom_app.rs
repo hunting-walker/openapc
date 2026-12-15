@@ -1,15 +1,19 @@
 use std::collections::HashMap;
+use std::io::Read;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use reqwest::blocking::Client;
 use serde_json::{json, Map, Value};
 
-use crate::config::{WeComAppMsgType, WeComAppNotifyConfig};
+use crate::config::{validate_http_url, WeComAppMsgType, WeComAppNotifyConfig};
 use crate::{app_error, AppResult};
 
 use super::proxy::{self, EffectiveNotifyProxy};
 use super::{read_secret_file, wecom, NotificationPayload};
+
+const MAX_WECOM_RESPONSE_BYTES: u64 = 64 * 1024;
+const MAX_WECOM_TOKEN_TTL_SECS: u64 = 86_400;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct TokenCacheKey {
@@ -38,6 +42,7 @@ pub(super) fn send_wecom_app(
 ) -> AppResult<()> {
     let corpsecret = resolve_corpsecret(config)?;
     let api_base_url = config.effective_api_base_url().to_string();
+    validate_http_url("wecom_app api_base_url", &api_base_url)?;
     let cache_key = TokenCacheKey {
         api_base_url: api_base_url.clone(),
         corpid: config.corpid.trim().to_string(),
@@ -211,16 +216,21 @@ fn fetch_and_cache_token(
         } else {
             (expires_in / 4).max(1)
         };
-        let ttl_secs = expires_in.saturating_sub(margin).max(1);
-        if let Ok(mut guard) = token_cache().lock() {
-            guard.retain(|_, entry| entry.expires_at > now);
-            guard.insert(
-                key.clone(),
-                CachedToken {
-                    token: token.clone(),
-                    expires_at: now + Duration::from_secs(ttl_secs),
-                },
-            );
+        let ttl_secs = expires_in
+            .min(MAX_WECOM_TOKEN_TTL_SECS)
+            .saturating_sub(margin)
+            .max(1);
+        if let Some(expires_at) = now.checked_add(Duration::from_secs(ttl_secs)) {
+            if let Ok(mut guard) = token_cache().lock() {
+                guard.retain(|_, entry| entry.expires_at > now);
+                guard.insert(
+                    key.clone(),
+                    CachedToken {
+                        token: token.clone(),
+                        expires_at,
+                    },
+                );
+            }
         }
     }
     Ok(token)
@@ -245,10 +255,14 @@ fn fetch_access_token(
         })?;
 
     let status = response.status();
-    let text = response.text().unwrap_or_default();
+    let mut raw_body = Vec::new();
+    response
+        .take(MAX_WECOM_RESPONSE_BYTES)
+        .read_to_end(&mut raw_body)
+        .map_err(|err| app_error(format!("failed to read wecom gettoken response: {err}")))?;
+    let text = String::from_utf8_lossy(&raw_body).into_owned();
     if !status.is_success() {
-        let snippet =
-            wecom::truncate_utf8_bytes(&text.split_whitespace().collect::<Vec<_>>().join(" "), 160);
+        let snippet = sanitize_wecom_snippet(&text, Some(key.corpsecret.as_str()), None);
         return if snippet.is_empty() {
             Err(app_error(format!(
                 "wecom gettoken returned HTTP {}",
@@ -264,7 +278,10 @@ fn fetch_access_token(
 
     let parsed: Value = serde_json::from_str(&text)
         .map_err(|err| app_error(format!("wecom gettoken returned invalid JSON: {err}")))?;
-    let errcode = parsed.get("errcode").and_then(Value::as_i64).unwrap_or(0);
+    let errcode = parsed
+        .get("errcode")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| app_error("wecom gettoken response missing integer errcode"))?;
     if errcode != 0 {
         let errmsg = parsed
             .get("errmsg")
@@ -315,10 +332,18 @@ fn post_app_message(
         })?;
 
     let status = response.status();
-    let text = response.text().unwrap_or_default();
+    let mut raw_body = Vec::new();
+    response
+        .take(MAX_WECOM_RESPONSE_BYTES)
+        .read_to_end(&mut raw_body)
+        .map_err(|err| {
+            SendError::Other(app_error(format!(
+                "failed to read wecom message/send response: {err}"
+            )))
+        })?;
+    let text = String::from_utf8_lossy(&raw_body).into_owned();
     if !status.is_success() {
-        let snippet =
-            wecom::truncate_utf8_bytes(&text.split_whitespace().collect::<Vec<_>>().join(" "), 160);
+        let snippet = sanitize_wecom_snippet(&text, None, Some(access_token));
         return if snippet.is_empty() {
             Err(SendError::Other(app_error(format!(
                 "wecom message/send returned HTTP {}",
@@ -337,7 +362,14 @@ fn post_app_message(
             "wecom message/send returned invalid JSON: {err}"
         )))
     })?;
-    let errcode = parsed.get("errcode").and_then(Value::as_i64).unwrap_or(0);
+    let errcode = parsed
+        .get("errcode")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| {
+            SendError::Other(app_error(
+                "wecom message/send response missing integer errcode",
+            ))
+        })?;
     if errcode == 40014 || errcode == 42001 {
         return Err(SendError::TokenExpired);
     }
@@ -351,6 +383,21 @@ fn post_app_message(
         ))));
     }
     Ok(())
+}
+
+fn sanitize_wecom_snippet(
+    raw: &str,
+    corpsecret: Option<&str>,
+    access_token: Option<&str>,
+) -> String {
+    let mut normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some(secret) = corpsecret.filter(|value| value.len() >= 4) {
+        normalized = normalized.replace(secret, "***");
+    }
+    if let Some(token) = access_token.filter(|value| value.len() >= 4) {
+        normalized = normalized.replace(token, "***");
+    }
+    wecom::truncate_utf8_bytes(&normalized, 160)
 }
 
 #[cfg(test)]

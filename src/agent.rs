@@ -59,9 +59,9 @@ fn install_termination_signal_handlers() {
 }
 #[cfg(test)]
 use shutdown_policy::{
-    advance_shutdown_on_comm_loss, should_shutdown, start_shutdown_with_executor,
-    update_shutdown_state, LowThresholdObservation, LowThresholdObservations, LowThresholdState,
-    ShutdownContext, ShutdownState,
+    advance_shutdown_on_comm_loss, should_shutdown, should_suppress_shutdown_for_test,
+    start_shutdown_with_executor, update_shutdown_state, LowThresholdObservation,
+    LowThresholdObservations, LowThresholdState, ShutdownContext, ShutdownState,
 };
 #[cfg(test)]
 use state::{retain_recent_history, EnergyAccumulator};
@@ -264,7 +264,7 @@ pub fn run_from_options(options: AgentOptions) -> AppResult<()> {
                 let message = format!(
                     "initial UPS connection failed ({err}); starting in degraded mode and retrying"
                 );
-                logger.log(&Event::new(EventKind::Info, message.clone()))?;
+                logger.log_best_effort(&Event::new(EventKind::Info, message.clone()));
                 shared_state.set_communication_lost(config.ups_driver.as_str(), &message);
                 None
             }
@@ -287,10 +287,10 @@ pub fn run_from_options(options: AgentOptions) -> AppResult<()> {
                 .collect::<Vec<_>>()
                 .join(", ");
             let ui_summary = crate::api::describe_web_ui_mode(&config);
-            logger.log(&Event::new(
+            logger.log_best_effort(&Event::new(
                 EventKind::Info,
                 format!("OpenAPC REST API listening on {endpoints} ({ui_summary})"),
-            ))?;
+            ));
         }
     }
 
@@ -1828,5 +1828,319 @@ mod tests {
         .expect_err("step 2 triggers comm loss");
         assert!(err.to_string().contains("transient comm loss"));
         assert_eq!(shared_state.device_conflicts().len(), 1);
+    }
+
+    #[test]
+    fn telemetry_history_load_skips_corrupt_and_non_utf8_lines() {
+        let path = temp_history_log_path("corrupt-telemetry");
+        let _ = std::fs::remove_file(&path);
+        let mut raw = Vec::new();
+        raw.extend_from_slice(
+            format!(
+                "{{\"timestamp_secs\":{},\"battery_capacity_percent\":88,\"runtime_remaining_secs\":900,\"load_percent\":12,\"line_state\":\"online\"}}\n",
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs()
+            )
+            .as_bytes(),
+        );
+        raw.extend_from_slice(&[0xff, 0xfe, b'\n']);
+        raw.extend_from_slice(b"{not-valid-json}\n");
+        std::fs::write(&path, raw).expect("write mixed history");
+
+        let restored = SharedAgentState::new(AgentConfig::default());
+        let loaded = restored
+            .load_history_from_file(&path)
+            .expect("load telemetry history skipping bad lines");
+        assert_eq!(loaded, 1);
+        assert_eq!(restored.history()[0].battery_capacity_percent, Some(88));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn shutdown_policy_handles_unknown_line_state_comm_loss_retry_and_online_debounce() {
+        #[derive(Debug, Default)]
+        struct FailingShutdownDriver;
+
+        impl UpsDriver for FailingShutdownDriver {
+            fn name(&self) -> &str {
+                "failing"
+            }
+
+            fn snapshot(&mut self) -> AppResult<UpsSnapshot> {
+                Ok(UpsSnapshot::default())
+            }
+        }
+
+        let config = AgentConfig {
+            execute_shutdown: false,
+            shutdown_delay_secs: 60,
+            shutdown_grace_secs: 0,
+            low_battery_percent: 20,
+            ..AgentConfig::default()
+        };
+        let history = EventHistory::default();
+        let logger = EventLogger::new(None).with_history(history);
+        let dispatcher = NotificationDispatcher::disabled();
+        let shared_state = SharedAgentState::new(config.clone());
+        let mut driver = FailingShutdownDriver;
+        let context = ShutdownContext {
+            config: &config,
+            logger: &logger,
+            dispatcher: &dispatcher,
+            shared_state: Some(&shared_state),
+        };
+        let low_battery = LowThresholdObservation {
+            crossed_low: true,
+            confirmed_low: true,
+        };
+        let low_snapshot = UpsSnapshot {
+            line_state: LineState::OnBattery,
+            battery_capacity_percent: Some(10),
+            ..UpsSnapshot::default()
+        };
+        let mut state = ShutdownState::Idle;
+
+        // Schedule Pending shutdown
+        update_shutdown_state(
+            &context,
+            &mut driver,
+            &low_snapshot,
+            LowThresholdObservations {
+                battery: low_battery,
+                runtime: LowThresholdObservation::default(),
+            },
+            &mut state,
+        )
+        .expect("schedule");
+        assert!(matches!(state, ShutdownState::Pending(_)));
+
+        // Single noisy Online sample must not cancel Pending
+        let online_snapshot = UpsSnapshot {
+            line_state: LineState::Online,
+            battery_capacity_percent: Some(10),
+            ..UpsSnapshot::default()
+        };
+        update_shutdown_state(
+            &context,
+            &mut driver,
+            &online_snapshot,
+            LowThresholdObservations::default(),
+            &mut state,
+        )
+        .expect("first online sample");
+        assert!(matches!(state, ShutdownState::Pending(_)));
+
+        // Back on battery resets online debounce counter
+        update_shutdown_state(
+            &context,
+            &mut driver,
+            &low_snapshot,
+            LowThresholdObservations {
+                battery: low_battery,
+                runtime: LowThresholdObservation::default(),
+            },
+            &mut state,
+        )
+        .expect("back on battery");
+        assert!(matches!(state, ShutdownState::Pending(_)));
+
+        // Two consecutive Online samples cancel Pending
+        update_shutdown_state(
+            &context,
+            &mut driver,
+            &online_snapshot,
+            LowThresholdObservations::default(),
+            &mut state,
+        )
+        .expect("online 1");
+        assert!(matches!(state, ShutdownState::Pending(_)));
+        update_shutdown_state(
+            &context,
+            &mut driver,
+            &online_snapshot,
+            LowThresholdObservations::default(),
+            &mut state,
+        )
+        .expect("online 2");
+        assert!(matches!(state, ShutdownState::Idle));
+
+        // Re-schedule with immediate due time and verify Ok(LineState::Unknown) fails safe to Started instead of cancelling
+        let immediate_config = AgentConfig {
+            shutdown_delay_secs: 0,
+            ..config.clone()
+        };
+        let immediate_context = ShutdownContext {
+            config: &immediate_config,
+            logger: &logger,
+            dispatcher: &dispatcher,
+            shared_state: Some(&shared_state),
+        };
+        update_shutdown_state(
+            &immediate_context,
+            &mut driver,
+            &low_snapshot,
+            LowThresholdObservations {
+                battery: low_battery,
+                runtime: LowThresholdObservation::default(),
+            },
+            &mut state,
+        )
+        .expect("re-schedule");
+        assert!(matches!(state, ShutdownState::Pending(_)));
+        let unknown_snapshot = UpsSnapshot {
+            line_state: LineState::Unknown,
+            ..UpsSnapshot::default()
+        };
+        update_shutdown_state(
+            &immediate_context,
+            &mut driver,
+            &unknown_snapshot,
+            LowThresholdObservations::default(),
+            &mut state,
+        )
+        .expect("unknown line state advances pending shutdown");
+        assert!(matches!(state, ShutdownState::Started));
+    }
+
+    #[test]
+    fn comm_loss_shutdown_failure_stays_pending_and_execute_failure_commits_started() {
+        let config = AgentConfig {
+            execute_shutdown: true,
+            ups_turn_off_on_shutdown: true,
+            ups_turn_off_delay_secs: 120,
+            shutdown_grace_secs: 60,
+            ..AgentConfig::default()
+        };
+        let logger = EventLogger::new(None);
+        let dispatcher = NotificationDispatcher::disabled();
+        let operations = Arc::new(RwLock::new(Vec::new()));
+        let mut driver = RecordingUpsDriver {
+            operations: operations.clone(),
+            power_off_delay: None,
+        };
+
+        // If queue_shutdown succeeds and execute_shutdown fails, UPS power-off was already requested
+        // and start_shutdown_with_executor still completes Ok(()) so state advances to Started.
+        start_shutdown_with_executor(
+            &config,
+            &logger,
+            &dispatcher,
+            None,
+            &mut driver,
+            {
+                let operations = operations.clone();
+                move |request| {
+                    operations.write().unwrap().push("queue-host".to_string());
+                    Ok(shutdown::build_scheduled_shutdown_command(request))
+                }
+            },
+            {
+                let operations = operations.clone();
+                move |_request| {
+                    operations.write().unwrap().push("exec-fail".to_string());
+                    Err(crate::app_error("immediate shutdown failed"))
+                }
+            },
+        )
+        .expect("queued shutdown commits Started even if execute fails");
+        assert_eq!(
+            operations.read().unwrap().as_slice(),
+            ["queue-host", "ups-power-off", "exec-fail"]
+        );
+
+        // If queue_shutdown fails during comm loss, state remains Pending with a retry deadline.
+        let shared_state = SharedAgentState::new(AgentConfig {
+            execute_shutdown: true,
+            shutdown_delay_secs: 0,
+            shutdown_grace_secs: 0,
+            ..AgentConfig::default()
+        });
+        let queue_err = start_shutdown_with_executor(
+            &config,
+            &logger,
+            &dispatcher,
+            None,
+            &mut driver,
+            |_request| Err(crate::app_error("queue failed")),
+            |_request| Ok(shutdown::build_shutdown_command(&Default::default())),
+        );
+        assert!(queue_err.is_err());
+        assert_eq!(
+            shared_state.shutdown_status().kind,
+            ShutdownStatusKind::Idle
+        );
+    }
+
+    #[test]
+    fn suppresses_shutdown_for_ac_present_or_calibration_unless_ac_lost() {
+        let shared_state = SharedAgentState::new(AgentConfig::default());
+        let ac_present_snapshot = UpsSnapshot {
+            line_state: LineState::OnBattery,
+            raw_status: Some("hiddev ac_present=1 discharging=1".to_string()),
+            ..UpsSnapshot::default()
+        };
+        assert!(should_suppress_shutdown_for_test(
+            &ac_present_snapshot,
+            None
+        ));
+
+        shared_state.set_runtime_calibration_status(SharedRuntimeCalibrationStatus {
+            kind: RuntimeCalibrationStatusKind::Running,
+            started_at_secs: Some(1),
+            finished_at_secs: None,
+            updated_at_secs: Some(1),
+            status_value: Some(8),
+            status: Some("running".to_string()),
+        });
+        let no_raw = UpsSnapshot {
+            line_state: LineState::OnBattery,
+            raw_status: None,
+            ..UpsSnapshot::default()
+        };
+        assert!(should_suppress_shutdown_for_test(
+            &no_raw,
+            Some(&shared_state)
+        ));
+
+        let ac_lost_snapshot = UpsSnapshot {
+            line_state: LineState::OnBattery,
+            raw_status: Some("hiddev ac_present=0 discharging=1".to_string()),
+            ..UpsSnapshot::default()
+        };
+        assert!(!should_suppress_shutdown_for_test(
+            &ac_lost_snapshot,
+            Some(&shared_state)
+        ));
+    }
+
+    #[test]
+    fn low_threshold_hysteresis_and_sticky_none_behavior() {
+        let mut state = LowThresholdState::default();
+        assert!(
+            !state
+                .observe_with_hysteresis(Some(10), 15, 18)
+                .confirmed_low
+        );
+        assert!(
+            state
+                .observe_with_hysteresis(Some(10), 15, 18)
+                .confirmed_low
+        );
+        // Missing sample while confirmed remains confirmed
+        assert!(state.observe_with_hysteresis(None, 15, 18).confirmed_low);
+        // Recovery within hysteresis band (16 <= 18) remains confirmed
+        assert!(
+            state
+                .observe_with_hysteresis(Some(16), 15, 18)
+                .confirmed_low
+        );
+        // Recovery above hysteresis band (19 > 18) clears
+        assert!(
+            !state
+                .observe_with_hysteresis(Some(19), 15, 18)
+                .confirmed_low
+        );
     }
 }

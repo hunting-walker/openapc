@@ -50,6 +50,12 @@ export function useOpenApcNotifications(context: OpenApcNotificationsContext) {
   function clearNotifyConfig() {
     notifyConfig.value = null
     notifyError.value = ''
+    notifyDefaultsDraft.all = false
+    notifyDefaultsDraft.hostname = ''
+    notifyDefaultsDraft.timeout_secs = '8'
+    notifyDefaultsDraft.cooldown_secs = '60'
+    notifyDefaultsDraft.proxy = ''
+    notifyDefaultsDraft.clear_proxy = false
   }
 
   async function refreshNotifyConfig(options?: { manual?: boolean }) {

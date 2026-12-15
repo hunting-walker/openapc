@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -12,6 +12,7 @@ const MAX_EVENT_HISTORY: usize = 500;
 const EVENT_UPDATE_CHANNEL_CAPACITY: usize = 64;
 const EVENT_LOG_REWRITE_INTERVAL: u64 = 100;
 const MAX_EVENT_LOG_LOAD_BYTES: u64 = 1024 * 1024;
+const MAX_EVENT_LOG_LINE_BYTES: usize = 64 * 1024;
 static NEXT_EVENT_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -541,18 +542,48 @@ impl EventHistory {
         let start = file_len.saturating_sub(MAX_EVENT_LOG_LOAD_BYTES);
         file.seek(SeekFrom::Start(start))?;
         let mut reader = BufReader::new(file);
+        let mut raw_line = Vec::new();
         if start > 0 {
-            let mut partial_line = String::new();
-            reader.read_line(&mut partial_line)?;
+            drain_to_newline(&mut reader)?;
+        }
+
+        let mut parsed_events = Vec::new();
+        let mut skipped_malformed = 0usize;
+        loop {
+            match read_bounded_line(&mut reader, &mut raw_line, MAX_EVENT_LOG_LINE_BYTES)? {
+                LineRead::Eof => break,
+                LineRead::Oversized => {
+                    skipped_malformed += 1;
+                }
+                LineRead::Line => {
+                    if let Ok(line) = std::str::from_utf8(&raw_line) {
+                        let line = line.trim_end_matches(['\r', '\n']);
+                        if line.trim().is_empty() {
+                            continue;
+                        }
+                        if let Some(event) = Event::parse_log_line(line) {
+                            parsed_events.push(event);
+                        } else {
+                            skipped_malformed += 1;
+                        }
+                    } else {
+                        skipped_malformed += 1;
+                    }
+                }
+            }
         }
 
         self.clear_inner();
+        if file_len > 0 && parsed_events.is_empty() && skipped_malformed > 0 {
+            backup_corrupt_event_log(path);
+            self.appends_since_rewrite.store(0, Ordering::Relaxed);
+            return Ok(0);
+        }
+
         let mut loaded = 0;
-        for line in reader.lines() {
-            if let Some(event) = Event::parse_log_line(&line?) {
-                if self.push_inner(event) {
-                    loaded += 1;
-                }
+        for event in parsed_events {
+            if self.push_inner(event) {
+                loaded += 1;
             }
         }
         self.write_to_file_locked(path)?;
@@ -626,8 +657,65 @@ fn should_coalesce_event(previous: Option<&Event>, event: &Event) -> bool {
 }
 
 fn append_event_to_file(path: &Path, event: &Event) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     file.write_all(event.log_line().as_bytes())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineRead {
+    Eof,
+    Line,
+    Oversized,
+}
+
+fn drain_to_newline<R: BufRead>(reader: &mut R) -> io::Result<()> {
+    let mut discard = Vec::new();
+    loop {
+        discard.clear();
+        let read = reader.take(8 * 1024).read_until(b'\n', &mut discard)?;
+        if read == 0 || discard.ends_with(b"\n") {
+            return Ok(());
+        }
+    }
+}
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<LineRead> {
+    buf.clear();
+    let read = reader
+        .take(u64::try_from(max_bytes).unwrap_or(u64::MAX))
+        .read_until(b'\n', buf)?;
+    if read == 0 {
+        return Ok(LineRead::Eof);
+    }
+    if buf.ends_with(b"\n") || read < max_bytes {
+        Ok(LineRead::Line)
+    } else {
+        drain_to_newline(reader)?;
+        buf.clear();
+        Ok(LineRead::Oversized)
+    }
+}
+
+fn backup_corrupt_event_log(path: &Path) {
+    let file_name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("events.log");
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let backup = path.with_file_name(format!("{file_name}.corrupt-{ts}"));
+    let _ = fs::copy(path, backup);
 }
 
 pub(crate) fn event_read_state_path(path: &Path) -> PathBuf {
@@ -662,8 +750,11 @@ impl EventLogger {
 
     pub fn log(&self, event: &Event) -> io::Result<()> {
         let line = event.log_line();
-        print!("{line}");
-        io::stdout().flush()?;
+        {
+            let mut stdout = io::stdout().lock();
+            let _ = stdout.write_all(line.as_bytes());
+            let _ = stdout.flush();
+        }
 
         if let Some(history) = &self.history {
             history.log_to_file(event.clone(), self.path.as_deref())?;
@@ -676,6 +767,15 @@ impl EventLogger {
         }
 
         Ok(())
+    }
+
+    pub fn log_best_effort(&self, event: &Event) {
+        if let Err(err) = self.log(event) {
+            eprintln!(
+                "openapc-agent: failed to persist event {}: {err}",
+                event.kind
+            );
+        }
     }
 }
 
@@ -879,6 +979,58 @@ mod tests {
             .find(|event| event.message == "first")
             .expect("restored first event");
         assert!(restored.is_read(&restored_first));
+        remove_event_files(&path);
+    }
+
+    #[test]
+    fn loading_event_history_skips_invalid_utf8_and_oversized_lines() {
+        let path = temp_event_path("utf8-oversized");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"1 [info] before\n");
+        bytes.extend_from_slice(&[0xff, 0xfe, b' ', b'b', b'a', b'd', b'\n']);
+        bytes.extend_from_slice(b"2 [info] ");
+        bytes.extend(std::iter::repeat_n(b'x', MAX_EVENT_LOG_LINE_BYTES + 128));
+        bytes.extend_from_slice(b"\n3 [info] after\n");
+        std::fs::write(&path, &bytes).expect("write malformed event bytes");
+
+        let history = EventHistory::default();
+        assert_eq!(history.load_from_file(&path).expect("load valid events"), 2);
+        let events = history.recent(10);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].message, "before");
+        assert_eq!(events[1].message, "after");
+        remove_event_files(&path);
+    }
+
+    #[test]
+    fn loading_completely_corrupt_event_log_preserves_backup_without_wiping() {
+        let path = temp_event_path("all-corrupt");
+        let raw = vec![0xff, 0xfe, 0xfd, b'\n'];
+        std::fs::write(&path, &raw).expect("write completely corrupt log");
+
+        let history = EventHistory::default();
+        assert_eq!(history.load_from_file(&path).expect("load corrupt log"), 0);
+        assert_eq!(std::fs::read(&path).expect("original preserved"), raw);
+
+        let parent = path.parent().expect("parent");
+        let prefix = format!(
+            "{}.corrupt-",
+            path.file_name().and_then(|v| v.to_str()).unwrap()
+        );
+        let backups = std::fs::read_dir(parent)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(&prefix))
+            })
+            .collect::<Vec<_>>();
+        assert!(!backups.is_empty());
+        for entry in backups {
+            let _ = std::fs::remove_file(entry.path());
+        }
         remove_event_files(&path);
     }
 

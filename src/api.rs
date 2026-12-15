@@ -442,6 +442,15 @@ impl PowerChuteDriver {
         ))
     }
 
+    fn execute_powerchute_shutdown_after_delay(
+        &self,
+        _delay_secs: u64,
+    ) -> AppResult<((u32, u32), i32)> {
+        Err(app_error(
+            "PowerChute HID settings are currently implemented for Linux only",
+        ))
+    }
+
     fn read_hid_path(&self, _collection: u32, _usage_code: u32) -> AppResult<i32> {
         Err(app_error(
             "PowerChute HID settings are currently implemented for Linux only",
@@ -2111,7 +2120,10 @@ mod tests {
 
         let Json(all) = history(
             State(state.clone()),
-            Query(super::ups_routes::HistoryQuery { since_secs: None }),
+            Query(super::ups_routes::HistoryQuery {
+                since_secs: None,
+                limit: None,
+            }),
         )
         .await;
         assert_eq!(all.points.len(), 3);
@@ -2120,6 +2132,7 @@ mod tests {
             State(state),
             Query(super::ups_routes::HistoryQuery {
                 since_secs: Some(now - 10),
+                limit: None,
             }),
         )
         .await;

@@ -71,6 +71,15 @@ pub(super) fn sanitize_proxy_error(message: &str, proxy: &EffectiveNotifyProxy) 
     let mut sanitized = message.replace(&socks.raw_url, &socks.masked);
     if let Some((user, pass)) = &socks.auth {
         sanitized = sanitized.replace(&format!("{user}:{pass}@"), "***@");
+        if let Ok(parsed) = reqwest::Url::parse(&socks.raw_url) {
+            let encoded_user = parsed.username();
+            if let Some(encoded_pass) = parsed.password() {
+                sanitized = sanitized.replace(&format!("{encoded_user}:{encoded_pass}@"), "***@");
+                if encoded_pass.len() >= 4 {
+                    sanitized = sanitized.replace(encoded_pass, "***");
+                }
+            }
+        }
         if pass.len() >= 4 {
             sanitized = sanitized.replace(pass, "***");
         }
@@ -83,7 +92,9 @@ pub(super) fn build_http_client(
     proxy: &EffectiveNotifyProxy,
     context: &str,
 ) -> AppResult<Client> {
-    let builder = Client::builder().timeout(timeout);
+    let builder = Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none());
     let builder = match proxy {
         EffectiveNotifyProxy::Default => builder,
         EffectiveNotifyProxy::Direct => builder.no_proxy(),
@@ -99,9 +110,12 @@ pub(super) fn build_http_client(
         }
     };
 
-    builder
-        .build()
-        .map_err(|err| app_error(format!("failed to create {context} HTTP client: {err}")))
+    builder.build().map_err(|err| {
+        let sanitized = sanitize_proxy_error(&err.to_string(), proxy);
+        app_error(format!(
+            "failed to create {context} HTTP client: {sanitized}"
+        ))
+    })
 }
 
 pub(super) fn connect_socks5_tcp(
@@ -110,7 +124,9 @@ pub(super) fn connect_socks5_tcp(
     target_port: u16,
     timeout: Duration,
 ) -> AppResult<TcpStream> {
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| app_error("SOCKS5 timeout is too large"))?;
     let proxy_addrs = (proxy.host.as_str(), proxy.port)
         .to_socket_addrs()
         .map_err(|err| {

@@ -574,6 +574,9 @@ fn strip_ascii_suffix_ignore_case<'a>(value: &'a str, suffix: &str) -> Option<&'
         return None;
     }
     let split_at = value.len() - suffix.len();
+    if !value.is_char_boundary(split_at) {
+        return None;
+    }
     let (prefix, actual_suffix) = value.split_at(split_at);
     if actual_suffix.eq_ignore_ascii_case(suffix) {
         Some(prefix)
@@ -829,5 +832,14 @@ mod tests {
         assert!(transfer_voltage_fallback_range(low_transfer, Some(48)).is_none());
         assert!(!is_credible_range(low_transfer, 0, 65535));
         assert!(is_credible_range(low_transfer, 160, 196));
+    }
+
+    #[test]
+    fn strip_ascii_suffix_handles_multibyte_utf8_safely() {
+        assert_eq!(strip_ascii_suffix_ignore_case("100秒", "s"), None);
+        assert_eq!(strip_ascii_suffix_ignore_case("50％", "%"), None);
+        assert_eq!(strip_ascii_suffix_ignore_case("测", "ss"), None);
+        assert_eq!(strip_ascii_suffix_ignore_case("100S", "s"), Some("100"));
+        assert!(parse_value(find_usage_by_name("BATTERY_CAPACITY").unwrap(), "100秒").is_err());
     }
 }

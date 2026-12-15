@@ -14,7 +14,9 @@ pub use notify::{
     WebhookPreset, DEFAULT_NOTIFY_COOLDOWN_SECS, DEFAULT_NOTIFY_TIMEOUT_SECS, DEFAULT_SOCKS5_PORT,
     DEFAULT_WECOM_API_BASE_URL, DEFAULT_WECOM_TOUSER, NOTIFY_PROXY_DIRECT,
 };
-pub(crate) use notify::{parse_socks5_proxy_url, ParsedSocks5Proxy};
+pub(crate) use notify::{
+    parse_socks5_proxy_url, validate_http_url, validate_non_metadata_host, ParsedSocks5Proxy,
+};
 
 pub const DEFAULT_HISTORY_RETENTION_HOURS: u64 = 24;
 
@@ -287,10 +289,34 @@ impl AgentConfig {
                 "agent.poll_interval_secs must be greater than zero",
             ));
         }
+        if self.poll_interval_secs > 3_600 {
+            return Err(app_error("agent.poll_interval_secs must be at most 3600"));
+        }
         if self.history_retention_hours == 0 {
             return Err(app_error(
                 "history.retention_hours must be greater than zero",
             ));
+        }
+        if self.history_retention_hours > 8_760 {
+            return Err(app_error("history.retention_hours must be at most 8760"));
+        }
+        if self.shutdown_delay_secs > 86_400 {
+            return Err(app_error("shutdown.delay_secs must be at most 86400"));
+        }
+        if self.shutdown_grace_secs > 86_400 {
+            return Err(app_error("shutdown.grace_secs must be at most 86400"));
+        }
+        if self.low_runtime_secs > 86_400 {
+            return Err(app_error("ups.low_runtime_secs must be at most 86400"));
+        }
+        if self.ups_turn_off_on_shutdown && self.execute_shutdown {
+            let queued_host_shutdown_secs = self.shutdown_grace_secs.div_ceil(60).max(1) * 60;
+            if self.ups_turn_off_delay_secs <= queued_host_shutdown_secs {
+                return Err(app_error(format!(
+                    "ups.turn_off_delay_secs ({}) must be greater than queued host shutdown grace window ({queued_host_shutdown_secs}s)",
+                    self.ups_turn_off_delay_secs
+                )));
+            }
         }
 
         if self.web_enabled {
@@ -1693,5 +1719,97 @@ url = "https://example.invalid/hook"
         let too_long_user = "a".repeat(256);
         let too_long_cfg = format!("proxy = \"socks5://{too_long_user}:pw@127.0.0.1:1080\"\n");
         assert!(NotificationsFileConfig::from_toml_str(&too_long_cfg).is_err());
+    }
+
+    #[test]
+    fn validates_timing_upper_bounds_and_ups_power_off_margin() {
+        assert!(AgentConfig {
+            poll_interval_secs: 3601,
+            ..AgentConfig::default()
+        }
+        .validate()
+        .is_err());
+        assert!(AgentConfig {
+            history_retention_hours: 8761,
+            ..AgentConfig::default()
+        }
+        .validate()
+        .is_err());
+        assert!(AgentConfig {
+            shutdown_delay_secs: 86_401,
+            ..AgentConfig::default()
+        }
+        .validate()
+        .is_err());
+        assert!(AgentConfig {
+            shutdown_grace_secs: 86_401,
+            ..AgentConfig::default()
+        }
+        .validate()
+        .is_err());
+        assert!(AgentConfig {
+            low_runtime_secs: 86_401,
+            ..AgentConfig::default()
+        }
+        .validate()
+        .is_err());
+
+        let too_short_ups_delay = AgentConfig {
+            execute_shutdown: true,
+            ups_turn_off_on_shutdown: true,
+            shutdown_grace_secs: 70,
+            ups_turn_off_delay_secs: 120,
+            ..AgentConfig::default()
+        };
+        assert!(too_short_ups_delay.validate().is_err());
+
+        let valid_ups_delay = AgentConfig {
+            execute_shutdown: true,
+            ups_turn_off_on_shutdown: true,
+            shutdown_grace_secs: 70,
+            ups_turn_off_delay_secs: 180,
+            ..AgentConfig::default()
+        };
+        assert!(valid_ups_delay.validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_metadata_ssrf_targets_and_excessive_notify_timeouts_while_allowing_lan() {
+        assert!(AgentConfig::from_toml_str(
+            r#"
+            [notify]
+            timeout_secs = 301
+            "#,
+        )
+        .is_err());
+
+        for blocked in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
+            "http://100.100.100.200/latest/meta-data/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+        ] {
+            let toml = format!(
+                r#"
+                [[notify.webhooks]]
+                name = "ssrf"
+                url = "{blocked}"
+                "#
+            );
+            assert!(
+                AgentConfig::from_toml_str(&toml).is_err(),
+                "expected metadata target {blocked} to be rejected"
+            );
+        }
+
+        let lan = AgentConfig::from_toml_str(
+            r#"
+            [[notify.webhooks]]
+            name = "ntfy-lan"
+            preset = "ntfy"
+            url = "http://192.168.1.10:8080/ups"
+            "#,
+        );
+        assert!(lan.is_ok());
     }
 }

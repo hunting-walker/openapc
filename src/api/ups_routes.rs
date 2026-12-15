@@ -62,13 +62,21 @@ pub(super) fn build_snapshot_response(state: &ApiState) -> Option<SnapshotRespon
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct HistoryQuery {
     pub(super) since_secs: Option<u64>,
+    pub(super) limit: Option<usize>,
 }
 
 pub(super) async fn history(
     State(state): State<Arc<ApiState>>,
     Query(query): Query<HistoryQuery>,
 ) -> Json<HistoryResponse> {
-    let history = state.shared_state.history_since(query.since_secs);
+    let mut history = state.shared_state.history_since(query.since_secs);
+    if let Some(limit) = query.limit {
+        let clamped = limit.min(100_000);
+        if history.len() > clamped {
+            let excess = history.len() - clamped;
+            history.drain(..excess);
+        }
+    }
     Json(HistoryResponse {
         points: history
             .into_iter()
@@ -124,17 +132,13 @@ pub(super) async fn create_output_shutdown(
 
     let delay_secs = body.seconds;
     let response = run_powerchute_blocking(state.clone(), move |_state, driver| {
-        let (collection, usage_code) = driver
-            .powerchute_shutdown_target()
-            .map_err(ApiError::from_app_error)?;
+        let ((collection, usage_code), written) = driver
+            .execute_powerchute_shutdown_after_delay(u64::from(delay_secs as u32))
+            .map_err(control_command_error)?;
         let target = powerchute::HidPath {
             collection,
             usage_code,
         };
-        let written = powerchute::shutdown_write_value(target, delay_secs);
-        driver
-            .write_hid_path(collection, usage_code, written)
-            .map_err(control_command_error)?;
         let current = driver.read_hid_path(collection, usage_code).ok();
 
         Ok(OutputShutdownResponse {

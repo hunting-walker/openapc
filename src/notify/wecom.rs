@@ -339,14 +339,16 @@ fn horizontal_item(keyname: &str, value: &str) -> Value {
 pub(super) fn check_wecom_api_error(body: &str, context: &str) -> AppResult<()> {
     let trimmed = body.trim();
     if trimmed.is_empty() {
-        return Ok(());
+        return Err(app_error(format!(
+            "{context} returned an empty response body"
+        )));
     }
-    let Ok(parsed) = serde_json::from_str::<Value>(trimmed) else {
-        return Ok(());
-    };
-    let Some(errcode) = parsed.get("errcode").and_then(Value::as_i64) else {
-        return Ok(());
-    };
+    let parsed = serde_json::from_str::<Value>(trimmed)
+        .map_err(|err| app_error(format!("{context} returned invalid JSON: {err}")))?;
+    let errcode = parsed
+        .get("errcode")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| app_error(format!("{context} response missing integer errcode")))?;
     if errcode == 0 {
         return Ok(());
     }
@@ -462,5 +464,8 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("93000"));
         assert!(err.to_string().contains("invalid webhook url"));
+        assert!(check_wecom_api_error("", "wecom webhook").is_err());
+        assert!(check_wecom_api_error("<html>502</html>", "wecom webhook").is_err());
+        assert!(check_wecom_api_error(r#"{"errmsg":"no code"}"#, "wecom webhook").is_err());
     }
 }

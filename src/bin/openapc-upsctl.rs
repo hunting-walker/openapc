@@ -210,6 +210,12 @@ fn run() -> AppResult<()> {
                     "write requires --allow-write; feature writes may change UPS behavior",
                 ));
             }
+            if is_power_control_target(target) && !allow_power_off {
+                return Err(app_error(format!(
+                    "{} controls UPS output power and requires --allow-power-off",
+                    target_name(target)
+                )));
+            }
             write_target(&driver, target, value)?;
             let current = read_target(&driver, target)?;
             println!(
@@ -241,8 +247,24 @@ fn run() -> AppResult<()> {
                     setting.name
                 )));
             }
+            if powerchute::usage_coverage(setting).risk == "power" && !allow_power_off {
+                return Err(app_error(format!(
+                    "{} controls UPS output power and requires --allow-power-off",
+                    setting.name
+                )));
+            }
             let parsed_value = powerchute::parse_value(setting, &value).map_err(app_error)?;
             let target = powerchute_usage_target(setting);
+            if let Some(range) = setting_range(&driver, setting) {
+                if powerchute::is_credible_range(setting, range.minimum, range.maximum)
+                    && (parsed_value < range.minimum || parsed_value > range.maximum)
+                {
+                    return Err(app_error(format!(
+                        "{} value {parsed_value} is outside device range {}..={}",
+                        setting.name, range.minimum, range.maximum
+                    )));
+                }
+            }
             write_target(&driver, target, parsed_value)?;
             let current = read_target(&driver, target)?;
             println!(
@@ -322,9 +344,14 @@ fn run() -> AppResult<()> {
                     "shutdown-after-delay requires --allow-power-off; this may turn UPS output off",
                 ));
             }
-            let target = choose_shutdown_target(&driver)?;
-            let value = shutdown_write_value(target, seconds);
-            write_target(&driver, target, value)?;
+            let delay_secs = u64::try_from(seconds)
+                .map_err(|_| app_error("delay seconds must be non-negative"))?;
+            let ((collection, usage_code), value) =
+                driver.execute_powerchute_shutdown_after_delay(delay_secs)?;
+            let target = HidTarget::Path {
+                collection,
+                usage_code,
+            };
             let current = read_target(&driver, target)?;
             println!(
                 "target={} delay_secs={seconds} written={value} current={current}",
@@ -576,19 +603,17 @@ fn choose_shutdown_target(
 }
 
 #[cfg(target_os = "linux")]
-fn shutdown_write_value(target: HidTarget, seconds: i32) -> i32 {
+fn is_power_control_target(target: HidTarget) -> bool {
     match target {
         HidTarget::Path {
             collection,
             usage_code,
-        } => powerchute::shutdown_write_value(
-            powerchute::HidPath {
-                collection,
-                usage_code,
-            },
-            seconds,
-        ),
-        HidTarget::Usage(_) => seconds,
+        } => powerchute::find_usage(collection, usage_code)
+            .is_some_and(|setting| powerchute::usage_coverage(setting).risk == "power"),
+        HidTarget::Usage(usage_code) => powerchute::POWERCHUTE_USB_USAGES
+            .iter()
+            .filter(|setting| setting.path.usage_code == usage_code)
+            .any(|setting| powerchute::usage_coverage(setting).risk == "power"),
     }
 }
 

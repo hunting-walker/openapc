@@ -1,11 +1,12 @@
 use std::convert::Infallible;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::extract::State;
-use axum::http::{header, HeaderValue};
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures_core::Stream;
@@ -26,6 +27,37 @@ use super::ApiState;
 const SSE_QUEUE_CAPACITY: usize = 32;
 const SSE_KEEP_ALIVE_SECS: u64 = 20;
 const HEALTH_STALE_CHECK_SECS: u64 = 5;
+const MAX_CONCURRENT_SSE_STREAMS: usize = 64;
+
+static ACTIVE_SSE_STREAMS: AtomicUsize = AtomicUsize::new(0);
+
+struct SseStreamGuard;
+
+impl SseStreamGuard {
+    fn try_acquire() -> Option<Self> {
+        let mut current = ACTIVE_SSE_STREAMS.load(Ordering::Relaxed);
+        loop {
+            if current >= MAX_CONCURRENT_SSE_STREAMS {
+                return None;
+            }
+            match ACTIVE_SSE_STREAMS.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+impl Drop for SseStreamGuard {
+    fn drop(&mut self) {
+        ACTIVE_SSE_STREAMS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 struct ReceiverStream<T>(mpsc::Receiver<T>);
 
@@ -70,19 +102,36 @@ struct StreamResyncPayload {
 }
 
 pub(super) async fn stream_updates(State(state): State<Arc<ApiState>>) -> Response {
+    let Some(stream_guard) = SseStreamGuard::try_acquire() else {
+        return super::ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many active SSE connections",
+        )
+        .into_response();
+    };
     let mut agent_rx = state.shared_state.subscribe_updates();
     let mut event_rx = state.shared_state.event_history().subscribe();
+    let mut stop_rx = state.shared_state.subscribe_stop();
     let (tx, rx) = mpsc::channel::<Result<SseEvent, Infallible>>(SSE_QUEUE_CAPACITY);
 
     tokio::spawn(async move {
+        let _stream_guard = stream_guard;
         let mut last_health_status = build_health_response(&state).status;
         let mut stale_tick = tokio::time::interval(Duration::from_secs(HEALTH_STALE_CHECK_SECS));
         stale_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         stale_tick.tick().await;
 
         loop {
+            if *stop_rx.borrow() {
+                break;
+            }
             tokio::select! {
                 _ = tx.closed() => break,
+                changed = stop_rx.changed() => {
+                    if changed.is_err() || *stop_rx.borrow() {
+                        break;
+                    }
+                }
                 result = agent_rx.recv() => match result {
                     Ok(AgentUpdate::SnapshotUpdated { history_point }) => {
                         let health = build_health_response(&state);

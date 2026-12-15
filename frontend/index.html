@@ -15,12 +15,17 @@
   <style>html { background-color: #ffffff } html.dark { background-color: #18181b }</style>
   <script>
     (function () {
-      var mode = localStorage.getItem('vueuse-color-scheme') || 'auto'
-      var dark = mode === 'dark' || (mode === 'auto' && window.matchMedia('(prefers-color-scheme: dark)').matches)
-      if (dark) {
-        document.documentElement.classList.add('dark')
-        document.querySelector('meta[name="theme-color"]').setAttribute('content', '#18181b')
-      }
+      try {
+        var mode = localStorage.getItem('vueuse-color-scheme') || 'auto'
+        var dark = mode === 'dark' || (mode === 'auto' && window.matchMedia('(prefers-color-scheme: dark)').matches)
+        if (dark) {
+          document.documentElement.classList.add('dark')
+          var meta = document.querySelector('meta[name="theme-color"]')
+          if (meta) {
+            meta.setAttribute('content', '#18181b')
+          }
+        }
+      } catch (e) {}
     })()
   </script>
 </head>

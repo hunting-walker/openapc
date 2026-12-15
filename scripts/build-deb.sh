@@ -389,6 +389,8 @@ cat >"$PKG_ROOT/usr/lib/systemd/system/openapc-agent.service" <<'EOF'
 [Unit]
 Description=OpenAPC UPS shutdown agent
 Documentation=file:/usr/share/doc/openapc/README.md
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple

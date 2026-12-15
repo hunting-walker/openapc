@@ -5,7 +5,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::microlink::{
     parse_usb_report, BufferedDeviceTranslator, DeviceTranslator, MultiByteMessage, Row,
@@ -22,8 +22,12 @@ use crate::{app_error, AppResult};
 const NCCS: usize = 32;
 const O_NOCTTY: c_int = 0o400;
 const TCSANOW: c_int = 0;
+const TCIFLUSH: c_int = 0;
 const TCIOFLUSH: c_int = 2;
 const POLLIN: c_short = 0x0001;
+const POLLERR: c_short = 0x0008;
+const POLLHUP: c_short = 0x0010;
+const POLLNVAL: c_short = 0x0020;
 
 const BRKINT: u32 = 0x0002;
 const ICRNL: u32 = 0x0100;
@@ -84,6 +88,7 @@ const PC_PATH_APC_SHUTDOWN_AFTER_DELAY: (u32, u32) = (0xff86_0005, 0xff86_007c);
 const PC_PATH_OUTPUT_APC_DELAY_BEFORE_SHUTDOWN: (u32, u32) = (0x0084_001c, 0xff86_007d);
 const PC_PATH_APCGENERAL_DELAY_BEFORE_SHUTDOWN: (u32, u32) = (0xff86_0005, 0x0084_0057);
 const PC_PATH_OUTPUT_DELAY_BEFORE_SHUTDOWN: (u32, u32) = (0x0084_001c, 0x0084_0057);
+const PC_PATH_APC_SHUTDOWN_DELAY: (u32, u32) = (0x0084_001c, 0xff86_0076);
 const PC_PATH_POWERSUMMARY_DELAY_BEFORE_SHUTDOWN: (u32, u32) = (0x0084_0024, 0x0084_0057);
 
 #[repr(C)]
@@ -190,6 +195,29 @@ pub struct LinuxSerialPort {
     read_timeout_ms: c_int,
 }
 
+fn poll_fd_readable(fd: RawFd, timeout_ms: c_int) -> io::Result<bool> {
+    let mut poll_fd = PollFd {
+        fd,
+        events: POLLIN,
+        revents: 0,
+    };
+    match cvt(unsafe { poll(&mut poll_fd, 1, timeout_ms) })? {
+        0 => Ok(false),
+        _ => {
+            if poll_fd.revents & POLLIN != 0 {
+                return Ok(true);
+            }
+            if poll_fd.revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "device disconnected or hung up",
+                ));
+            }
+            Ok(false)
+        }
+    }
+}
+
 impl LinuxSerialPort {
     pub fn open(path: impl AsRef<Path>, baud_rate: u32, read_timeout_ms: u64) -> AppResult<Self> {
         let file = OpenOptions::new()
@@ -208,20 +236,16 @@ impl LinuxSerialPort {
         })
     }
 
+    pub fn flush_input(&self) -> io::Result<()> {
+        cvt(unsafe { tcflush(self.file.as_raw_fd(), TCIFLUSH) }).map(|_| ())
+    }
+
     pub fn flush_input_output(&self) -> io::Result<()> {
         cvt(unsafe { tcflush(self.file.as_raw_fd(), TCIOFLUSH) }).map(|_| ())
     }
 
     fn wait_readable(&self) -> io::Result<bool> {
-        let mut fd = PollFd {
-            fd: self.file.as_raw_fd(),
-            events: POLLIN,
-            revents: 0,
-        };
-        match cvt(unsafe { poll(&mut fd, 1, self.read_timeout_ms) })? {
-            0 => Ok(false),
-            _ => Ok(fd.revents & POLLIN != 0),
-        }
+        poll_fd_readable(self.file.as_raw_fd(), self.read_timeout_ms)
     }
 }
 
@@ -239,8 +263,8 @@ impl Read for LinuxSerialPort {
         let read = self.file.read(buf)?;
         if read == 0 {
             return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "serial read returned no data",
+                io::ErrorKind::BrokenPipe,
+                "serial device disconnected",
             ));
         }
         Ok(read)
@@ -307,7 +331,9 @@ pub fn open_upslink_serial(path: impl AsRef<Path>) -> AppResult<UpsLinkDriver<Li
     let path = path.as_ref();
     let stream = LinuxSerialPort::open(path, UPSLINK_SERIAL_BAUD_RATE, 100)?;
     stream.flush_input_output()?;
-    let mut driver = UpsLinkDriver::new("upslink-serial", stream).with_device_path(path);
+    let mut driver = UpsLinkDriver::new("upslink-serial", stream)
+        .with_device_path(path)
+        .with_input_flusher(|port| port.flush_input());
     driver.probe_smart_mode()?;
     Ok(driver)
 }
@@ -406,15 +432,7 @@ impl HidrawMicroLinkTranslator {
     }
 
     fn wait_readable(&self) -> io::Result<bool> {
-        let mut fd = PollFd {
-            fd: self.file.as_raw_fd(),
-            events: POLLIN,
-            revents: 0,
-        };
-        match cvt(unsafe { poll(&mut fd, 1, self.read_timeout_ms) })? {
-            0 => Ok(false),
-            _ => Ok(fd.revents & POLLIN != 0),
-        }
+        poll_fd_readable(self.file.as_raw_fd(), self.read_timeout_ms)
     }
 
     fn write_payload(&mut self, payload: &[u8]) -> AppResult<()> {
@@ -529,16 +547,8 @@ impl HiddevMicroLinkTranslator {
         })
     }
 
-    fn wait_readable(&self) -> io::Result<bool> {
-        let mut fd = PollFd {
-            fd: self.file.as_raw_fd(),
-            events: POLLIN,
-            revents: 0,
-        };
-        match cvt(unsafe { poll(&mut fd, 1, self.read_timeout_ms) })? {
-            0 => Ok(false),
-            _ => Ok(fd.revents & POLLIN != 0),
-        }
+    fn wait_readable_for(&self, timeout_ms: c_int) -> io::Result<bool> {
+        poll_fd_readable(self.file.as_raw_fd(), timeout_ms)
     }
 
     fn write_payload(&mut self, payload: &[u8]) -> AppResult<()> {
@@ -569,9 +579,18 @@ impl HiddevMicroLinkTranslator {
     fn read_report(&mut self) -> AppResult<Vec<u8>> {
         let mut report = Vec::with_capacity(self.report_size + 1);
         report.push(self.input_report_id);
+        let timeout_ms = u64::try_from(self.read_timeout_ms).unwrap_or(1000).max(1);
+        let deadline = Instant::now()
+            .checked_add(Duration::from_millis(timeout_ms))
+            .unwrap_or_else(Instant::now);
 
         while report.len() < self.report_size + 1 {
-            if !self.wait_readable()? {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(app_error("hiddev microlink read timed out"));
+            }
+            let wait_ms = c_int::try_from(remaining.as_millis().max(1)).unwrap_or(c_int::MAX);
+            if !self.wait_readable_for(wait_ms)? {
                 return Err(app_error("hiddev microlink read timed out"));
             }
 
@@ -587,7 +606,7 @@ impl HiddevMicroLinkTranslator {
                 return Err(Box::new(io::Error::last_os_error()));
             }
             if raw == 0 {
-                continue;
+                return Err(app_error("hiddev microlink device disconnected"));
             }
 
             let event_count = usize::try_from(raw)
@@ -597,15 +616,21 @@ impl HiddevMicroLinkTranslator {
             if event_count == 0 {
                 continue;
             }
-            if events[0].hid != APC_HIDDEV_MICROLINK_USAGE {
-                continue;
-            }
 
-            for event in events.iter().take(event_count) {
-                report.push(event.value as u8);
+            let mut appended = false;
+            for event in events
+                .iter()
+                .take(event_count)
+                .filter(|event| event.hid == APC_HIDDEV_MICROLINK_USAGE)
+            {
                 if report.len() > self.report_size {
                     break;
                 }
+                report.push(event.value as u8);
+                appended = true;
+            }
+            if !appended {
+                continue;
             }
 
             if report.len() >= 4 && report[1] == 0 {
@@ -929,7 +954,6 @@ impl HiddevStandardUpsDriver {
 
         for target in [
             PC_PATH_APC_DELAY_BEFORE_SHUTDOWN,
-            PC_PATH_APC_SHUTDOWN_AFTER_DELAY,
             PC_PATH_OUTPUT_APC_DELAY_BEFORE_SHUTDOWN,
             PC_PATH_APCGENERAL_DELAY_BEFORE_SHUTDOWN,
             PC_PATH_OUTPUT_DELAY_BEFORE_SHUTDOWN,
@@ -939,19 +963,56 @@ impl HiddevStandardUpsDriver {
             }
         }
 
+        if self.has_writable_hid_path(
+            PC_PATH_APC_SHUTDOWN_AFTER_DELAY.0,
+            PC_PATH_APC_SHUTDOWN_AFTER_DELAY.1,
+        ) {
+            if self
+                .has_writable_hid_path(PC_PATH_APC_SHUTDOWN_DELAY.0, PC_PATH_APC_SHUTDOWN_DELAY.1)
+            {
+                return Ok(PC_PATH_APC_SHUTDOWN_AFTER_DELAY);
+            }
+            return Err(app_error(
+                "UPS only exposes APC_SHUTDOWN_AFTER_DELAY without a writable APC_SHUTDOWN_DELAY path; refusing to ignore requested delay",
+            ));
+        }
+
         Err(app_error(
             "no PowerChute-compatible UPS shutdown HID path is available",
         ))
     }
 
-    pub fn schedule_power_off_after_delay(&self, delay_secs: u64) -> AppResult<()> {
+    pub fn execute_powerchute_shutdown_after_delay(
+        &self,
+        delay_secs: u64,
+    ) -> AppResult<((u32, u32), i32)> {
+        let delay_i32 =
+            i32::try_from(delay_secs).map_err(|_| app_error("UPS power-off delay is too large"))?;
         let target = self.powerchute_shutdown_target()?;
         let value = if target == PC_PATH_APC_SHUTDOWN_AFTER_DELAY {
+            if !self
+                .has_writable_hid_path(PC_PATH_APC_SHUTDOWN_DELAY.0, PC_PATH_APC_SHUTDOWN_DELAY.1)
+            {
+                return Err(app_error(
+                    "UPS only exposes APC_SHUTDOWN_AFTER_DELAY without a writable APC_SHUTDOWN_DELAY path; refusing to ignore requested delay",
+                ));
+            }
+            self.write_hid_path(
+                PC_PATH_APC_SHUTDOWN_DELAY.0,
+                PC_PATH_APC_SHUTDOWN_DELAY.1,
+                delay_i32,
+            )?;
             1
         } else {
-            i32::try_from(delay_secs).map_err(|_| app_error("UPS power-off delay is too large"))?
+            delay_i32
         };
-        self.write_hid_path(target.0, target.1, value)
+        self.write_hid_path(target.0, target.1, value)?;
+        Ok((target, value))
+    }
+
+    pub fn schedule_power_off_after_delay(&self, delay_secs: u64) -> AppResult<()> {
+        let _ = self.execute_powerchute_shutdown_after_delay(delay_secs)?;
+        Ok(())
     }
 
     fn find_hid_usage(&self, usage_code: u32) -> AppResult<&HiddevUsageLocation> {
@@ -998,7 +1059,6 @@ impl HiddevStandardUpsDriver {
                     .filter(|usage| hid_location_matches_path(usage, collection, usage_code))
                     .find(|usage| usage.report_type == HID_REPORT_TYPE_FEATURE)
             })
-            .or_else(|| self.find_hid_path(collection, usage_code).ok())
             .ok_or_else(|| {
                 app_error(format!(
                     "hiddev path {}:{} is not available",

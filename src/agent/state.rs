@@ -1,6 +1,6 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -12,6 +12,7 @@ use crate::ups::{normalize_device_conflicts, DeviceConflictProcess, LineState, U
 use crate::AppResult;
 
 const HISTORY_MAX_POINTS: usize = 100_000;
+const HISTORY_MAX_LINE_BYTES: usize = 64 * 1024;
 const HISTORY_LOG_REWRITE_INTERVAL_SECS: u64 = 10 * 60;
 const AGENT_UPDATE_CHANNEL_CAPACITY: usize = 64;
 const MAX_ENERGY_SAMPLE_GAP: Duration = Duration::from_secs(300);
@@ -340,13 +341,40 @@ impl SharedAgentState {
         let now = now_secs();
         let cutoff = now.saturating_sub(self.config().history_retention_secs());
         let mut points = Vec::new();
-        for line in BufReader::new(file).lines() {
-            let line = line?;
-            if let Ok(point) = serde_json::from_str::<HistorySnapshot>(&line) {
-                if point.timestamp_secs >= cutoff {
-                    points.push(point);
+        let mut reader = BufReader::new(file);
+        let mut raw_line = Vec::new();
+        loop {
+            raw_line.clear();
+            let read_bytes = (&mut reader)
+                .take(u64::try_from(HISTORY_MAX_LINE_BYTES).unwrap_or(u64::MAX))
+                .read_until(b'\n', &mut raw_line)?;
+            if read_bytes == 0 {
+                break;
+            }
+            if !raw_line.ends_with(b"\n") && read_bytes == HISTORY_MAX_LINE_BYTES {
+                let mut discard = Vec::new();
+                loop {
+                    discard.clear();
+                    let skipped = (&mut reader)
+                        .take(8 * 1024)
+                        .read_until(b'\n', &mut discard)?;
+                    if skipped == 0 || discard.ends_with(b"\n") {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if let Ok(line) = std::str::from_utf8(&raw_line) {
+                if let Ok(point) = serde_json::from_str::<HistorySnapshot>(line.trim()) {
+                    if point.timestamp_secs >= cutoff {
+                        points.push(point);
+                    }
                 }
             }
+        }
+        if points.len() > HISTORY_MAX_POINTS {
+            let excess = points.len() - HISTORY_MAX_POINTS;
+            points.drain(..excess);
         }
 
         points.sort_by_key(|point| point.timestamp_secs);
@@ -475,23 +503,16 @@ impl SharedAgentState {
     }
 
     fn write_history_to_file_locked(&self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
-
-        let temp_path = history_rewrite_temp_path(path);
-        let mut file = File::create(&temp_path)?;
+        let mut contents = Vec::new();
         for point in self.history() {
-            serde_json::to_writer(&mut file, &point).map_err(io::Error::other)?;
-            file.write_all(b"\n")?;
+            serde_json::to_writer(&mut contents, &point).map_err(io::Error::other)?;
+            contents.push(b'\n');
         }
-        file.flush()?;
-        file.sync_all()?;
-        fs::rename(&temp_path, path).inspect_err(|_| {
-            let _ = fs::remove_file(&temp_path);
-        })
+        let permissions = fs::metadata(path)
+            .ok()
+            .map(|metadata| metadata.permissions());
+        crate::persistence::atomic_write(path, &contents, permissions)
+            .map_err(|err| io::Error::other(err.to_string()))
     }
 
     fn lock_history_file(&self) -> io::Result<std::sync::MutexGuard<'_, ()>> {
@@ -508,20 +529,10 @@ fn append_history_point_to_file(path: &Path, point: &HistorySnapshot) -> io::Res
         }
     }
 
+    let mut line = serde_json::to_vec(point).map_err(io::Error::other)?;
+    line.push(b'\n');
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    serde_json::to_writer(&mut file, point).map_err(io::Error::other)?;
-    file.write_all(b"\n")
-}
-
-fn history_rewrite_temp_path(path: &Path) -> PathBuf {
-    let mut temp = path.to_path_buf();
-    let extension = temp
-        .extension()
-        .and_then(|value| value.to_str())
-        .map(|value| format!("{value}.tmp"))
-        .unwrap_or_else(|| "tmp".to_string());
-    temp.set_extension(extension);
-    temp
+    file.write_all(&line)
 }
 
 pub(super) fn retain_recent_history(

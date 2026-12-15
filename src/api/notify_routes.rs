@@ -20,8 +20,8 @@ use crate::AppResult;
 
 use super::config_routes::{
     config_backup_path, display_path, join_config_lines, parse_array_table_header,
-    parse_standard_table_header, persist_config_file, remove_section_setting,
-    rewrite_section_setting, setting_line_key, CONFIG_WRITE_LOCK,
+    parse_standard_table_header, persist_config_file, persist_config_file_with_permissions,
+    remove_section_setting, rewrite_section_setting, setting_line_key, CONFIG_WRITE_LOCK,
 };
 use super::{require_api_writes, ApiError, ApiState, AuthenticatedKey};
 
@@ -276,6 +276,8 @@ pub(super) async fn update_notify_settings(
 
     let mut next_config = state.config();
     let previous_all = next_config.notify_all;
+    let previous_proxy = next_config.notify_proxy.clone();
+    let previous_proxy_file = next_config.notify_proxy_file.clone();
     next_config.notify_all = body.all;
     next_config.notify_hostname = normalize_optional_string(body.hostname);
     next_config.notify_timeout_secs = body.timeout_secs;
@@ -289,6 +291,11 @@ pub(super) async fn update_notify_settings(
         next_config.notify_proxy_file.as_deref(),
         false,
     )?;
+    let global_proxy_changed =
+        next_proxy != previous_proxy || next_proxy_file != previous_proxy_file;
+    if global_proxy_changed {
+        ensure_global_proxy_change_does_not_expose_secrets(&next_config)?;
+    }
     next_config.notify_proxy = next_proxy;
     next_config.notify_proxy_file = next_proxy_file;
     next_config
@@ -610,7 +617,9 @@ pub(super) async fn send_test_notification(
         let message = err.to_string();
         if message.contains("unknown notification channel") {
             ApiError::new(StatusCode::NOT_FOUND, message)
-        } else if message.contains("no enabled external notification channels") {
+        } else if message.contains("no enabled external notification channels")
+            || message.contains("is disabled")
+        {
             ApiError::new(StatusCode::BAD_REQUEST, message)
         } else {
             ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
@@ -907,6 +916,15 @@ fn build_webhook_config(
     let events = parse_event_list(body.events.as_deref())?;
 
     let input_url = normalize_optional_string(input.url.clone());
+    if input_url
+        .as_deref()
+        .is_some_and(|value| value.contains("/..."))
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "webhook url looks like a masked preview; leave blank to keep existing url or enter the full URL",
+        ));
+    }
     let input_url_file = normalize_optional_string(input.url_file.clone()).map(PathBuf::from);
     if let Some(req_url_file) = &input_url_file {
         let matches_existing =
@@ -918,13 +936,38 @@ fn build_webhook_config(
             ));
         }
     }
-    let (url, url_file) = match (input_url, input_url_file) {
+    let (url, url_file) = match (input_url.clone(), input_url_file) {
         (Some(url), _) => (Some(url), None),
         (None, Some(path)) => (None, Some(path)),
         (None, None) => existing
             .map(|item| (item.url.clone(), item.url_file.clone()))
             .unwrap_or((None, None)),
     };
+
+    let (proxy, proxy_file) = resolve_proxy_update(
+        "webhook",
+        body.proxy.clone(),
+        body.proxy_file.clone(),
+        body.clear_proxy,
+        existing.and_then(|item| item.proxy.as_deref()),
+        existing.and_then(|item| item.proxy_file.as_deref()),
+        true,
+    )?;
+
+    let endpoint_changed =
+        existing.is_some_and(|item| item.url != url || item.url_file != url_file);
+    let proxy_changed =
+        existing.is_some_and(|item| item.proxy != proxy || item.proxy_file != proxy_file);
+    if proxy_changed && url_file.is_some() && input_url.is_none() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "changing webhook proxy when url_file is configured requires providing a new url",
+        ));
+    }
+    let url_is_https = url
+        .as_deref()
+        .is_some_and(|value| value.starts_with("https://"));
+    let secret_redirect_risk = endpoint_changed || (proxy_changed && !url_is_https);
 
     let input_token = normalize_optional_string(input.bearer_token.clone());
     let input_token_file =
@@ -945,21 +988,22 @@ fn build_webhook_config(
         match (input_token, input_token_file) {
             (Some(token), _) => (Some(token), None),
             (None, Some(path)) => (None, Some(path)),
-            (None, None) => existing
-                .map(|item| (item.bearer_token.clone(), item.bearer_token_file.clone()))
-                .unwrap_or((None, None)),
+            (None, None) => {
+                let has_existing_secret = existing.is_some_and(|item| {
+                    item.bearer_token.is_some() || item.bearer_token_file.is_some()
+                });
+                if secret_redirect_risk && has_existing_secret {
+                    return Err(ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "changing webhook url or non-HTTPS proxy requires providing a new bearer_token or setting clear_bearer_token",
+                    ));
+                }
+                existing
+                    .map(|item| (item.bearer_token.clone(), item.bearer_token_file.clone()))
+                    .unwrap_or((None, None))
+            }
         }
     };
-
-    let (proxy, proxy_file) = resolve_proxy_update(
-        "webhook",
-        body.proxy.clone(),
-        body.proxy_file.clone(),
-        body.clear_proxy,
-        existing.and_then(|item| item.proxy.as_deref()),
-        existing.and_then(|item| item.proxy_file.as_deref()),
-        true,
-    )?;
 
     Ok(WebhookNotifyConfig {
         name: name.to_string(),
@@ -971,9 +1015,13 @@ fn build_webhook_config(
         bearer_token_file,
         chat_id: normalize_optional_string(input.chat_id.clone()),
         card_url: normalize_optional_string(input.card_url.clone()),
-        headers: existing
-            .map(|item| item.headers.clone())
-            .unwrap_or_default(),
+        headers: if secret_redirect_risk {
+            Default::default()
+        } else {
+            existing
+                .map(|item| item.headers.clone())
+                .unwrap_or_default()
+        },
         proxy,
         proxy_file,
         events,
@@ -1000,6 +1048,26 @@ fn build_wecom_app_config(
     };
     let events = parse_event_list(body.events.as_deref())?;
 
+    let (proxy, proxy_file) = resolve_proxy_update(
+        "wecom_app",
+        body.proxy.clone(),
+        body.proxy_file.clone(),
+        body.clear_proxy,
+        existing.and_then(|item| item.proxy.as_deref()),
+        existing.and_then(|item| item.proxy_file.as_deref()),
+        true,
+    )?;
+
+    let next_api_base_url = normalize_optional_string(input.api_base_url.clone());
+    let api_base_changed = existing.is_some_and(|item| item.api_base_url != next_api_base_url);
+    let proxy_changed =
+        existing.is_some_and(|item| item.proxy != proxy || item.proxy_file != proxy_file);
+    let effective_https = next_api_base_url
+        .as_deref()
+        .unwrap_or(crate::config::DEFAULT_WECOM_API_BASE_URL)
+        .starts_with("https://");
+    let secret_redirect_risk = api_base_changed || (proxy_changed && !effective_https);
+
     let input_secret = normalize_optional_string(input.corpsecret.clone());
     let input_secret_file =
         normalize_optional_string(input.corpsecret_file.clone()).map(PathBuf::from);
@@ -1019,21 +1087,22 @@ fn build_wecom_app_config(
         match (input_secret, input_secret_file) {
             (Some(secret), _) => (Some(secret), None),
             (None, Some(path)) => (None, Some(path)),
-            (None, None) => existing
-                .map(|item| (item.corpsecret.clone(), item.corpsecret_file.clone()))
-                .unwrap_or((None, None)),
+            (None, None) => {
+                let has_existing_secret = existing.is_some_and(|item| {
+                    item.corpsecret.is_some() || item.corpsecret_file.is_some()
+                });
+                if secret_redirect_risk && has_existing_secret {
+                    return Err(ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "changing wecom_app api_base_url or non-HTTPS proxy requires providing a new corpsecret or setting clear_corpsecret",
+                    ));
+                }
+                existing
+                    .map(|item| (item.corpsecret.clone(), item.corpsecret_file.clone()))
+                    .unwrap_or((None, None))
+            }
         }
     };
-
-    let (proxy, proxy_file) = resolve_proxy_update(
-        "wecom_app",
-        body.proxy.clone(),
-        body.proxy_file.clone(),
-        body.clear_proxy,
-        existing.and_then(|item| item.proxy.as_deref()),
-        existing.and_then(|item| item.proxy_file.as_deref()),
-        true,
-    )?;
 
     Ok(WeComAppNotifyConfig {
         name: name.to_string(),
@@ -1050,7 +1119,7 @@ fn build_wecom_app_config(
         enable_duplicate_check: input.enable_duplicate_check,
         duplicate_check_interval: input.duplicate_check_interval,
         card_url: normalize_optional_string(input.card_url.clone()),
-        api_base_url: normalize_optional_string(input.api_base_url.clone()),
+        api_base_url: next_api_base_url,
         proxy,
         proxy_file,
         events,
@@ -1077,6 +1146,27 @@ fn build_email_config(
     };
     let events = parse_event_list(body.events.as_deref())?;
 
+    let (proxy, proxy_file) = resolve_proxy_update(
+        "email",
+        body.proxy.clone(),
+        body.proxy_file.clone(),
+        body.clear_proxy,
+        existing.and_then(|item| item.proxy.as_deref()),
+        existing.and_then(|item| item.proxy_file.as_deref()),
+        true,
+    )?;
+
+    let next_host = input.host.trim().to_string();
+    let smtp_target_changed = existing.is_some_and(|item| {
+        item.host != next_host
+            || item.port != input.port
+            || (item.security != EmailSecurity::None && security == EmailSecurity::None)
+    });
+    let proxy_changed =
+        existing.is_some_and(|item| item.proxy != proxy || item.proxy_file != proxy_file);
+    let secret_redirect_risk =
+        smtp_target_changed || (proxy_changed && security == EmailSecurity::None);
+
     let input_password = normalize_optional_string(input.password.clone());
     let input_password_file =
         normalize_optional_string(input.password_file.clone()).map(PathBuf::from);
@@ -1096,9 +1186,19 @@ fn build_email_config(
         match (input_password, input_password_file) {
             (Some(password), _) => (Some(password), None),
             (None, Some(path)) => (None, Some(path)),
-            (None, None) => existing
-                .map(|item| (item.password.clone(), item.password_file.clone()))
-                .unwrap_or((None, None)),
+            (None, None) => {
+                let has_existing_secret = existing
+                    .is_some_and(|item| item.password.is_some() || item.password_file.is_some());
+                if secret_redirect_risk && has_existing_secret {
+                    return Err(ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "changing email host, port, TLS downgrade, or plaintext proxy requires providing a new password or setting clear_password",
+                    ));
+                }
+                existing
+                    .map(|item| (item.password.clone(), item.password_file.clone()))
+                    .unwrap_or((None, None))
+            }
         }
     };
 
@@ -1109,20 +1209,10 @@ fn build_email_config(
         .filter(|recipient| !recipient.is_empty())
         .collect::<Vec<_>>();
 
-    let (proxy, proxy_file) = resolve_proxy_update(
-        "email",
-        body.proxy.clone(),
-        body.proxy_file.clone(),
-        body.clear_proxy,
-        existing.and_then(|item| item.proxy.as_deref()),
-        existing.and_then(|item| item.proxy_file.as_deref()),
-        true,
-    )?;
-
     Ok(EmailNotifyConfig {
         name: name.to_string(),
         enabled: body.enabled,
-        host: input.host.trim().to_string(),
+        host: next_host,
         port: input.port,
         security,
         username: normalize_optional_string(input.username.clone()),
@@ -1182,6 +1272,14 @@ fn resolve_proxy_update(
     }
     match (req_proxy, req_proxy_file) {
         (Some(raw), _) => {
+            if raw.contains("***@") {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "{field_label} proxy looks like a masked preview; leave blank to keep existing proxy or enter a full socks5:// URL"
+                    ),
+                ));
+            }
             let normalized = if allow_direct {
                 normalize_channel_proxy_value(&raw)
             } else {
@@ -1195,6 +1293,86 @@ fn resolve_proxy_update(
             existing_proxy_file.map(FsPath::to_path_buf),
         )),
     }
+}
+
+fn ensure_global_proxy_change_does_not_expose_secrets(
+    config: &AgentConfig,
+) -> Result<(), ApiError> {
+    for webhook in &config.notify_webhooks {
+        if webhook.proxy.is_some() || webhook.proxy_file.is_some() {
+            continue;
+        }
+        let has_secret = webhook.bearer_token.is_some()
+            || webhook.bearer_token_file.is_some()
+            || !webhook.headers.is_empty();
+        let is_https = webhook
+            .url
+            .as_deref()
+            .is_some_and(|value| value.starts_with("https://"));
+        if webhook.url_file.is_some() || (has_secret && !is_https) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "changing global notify proxy would redirect plaintext/file credentials on webhook channel {}; set a channel proxy or update the channel directly",
+                    webhook.name
+                ),
+            ));
+        }
+    }
+    for app in &config.notify_wecom_apps {
+        if app.proxy.is_some() || app.proxy_file.is_some() {
+            continue;
+        }
+        let has_secret = app.corpsecret.is_some() || app.corpsecret_file.is_some();
+        let effective_https = app
+            .api_base_url
+            .as_deref()
+            .unwrap_or(crate::config::DEFAULT_WECOM_API_BASE_URL)
+            .starts_with("https://");
+        if has_secret && !effective_https {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "changing global notify proxy would redirect non-HTTPS credentials on wecom_app channel {}",
+                    app.name
+                ),
+            ));
+        }
+    }
+    for email in &config.notify_emails {
+        if email.proxy.is_some() || email.proxy_file.is_some() {
+            continue;
+        }
+        let has_secret = email.password.is_some() || email.password_file.is_some();
+        if has_secret && email.security == EmailSecurity::None {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "changing global notify proxy would redirect plaintext SMTP credentials on email channel {}",
+                    email.name
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn config_has_inline_notify_secrets(config: &AgentConfig) -> bool {
+    config.notify_proxy.is_some()
+        || config.notify_webhooks.iter().any(|item| {
+            item.url.is_some()
+                || item.bearer_token.is_some()
+                || !item.headers.is_empty()
+                || item.proxy.is_some()
+        })
+        || config
+            .notify_wecom_apps
+            .iter()
+            .any(|item| item.corpsecret.is_some() || item.proxy.is_some())
+        || config
+            .notify_emails
+            .iter()
+            .any(|item| item.password.is_some() || item.proxy.is_some())
 }
 
 fn parse_event_list(events: Option<&[String]>) -> Result<Vec<EventKind>, ApiError> {
@@ -1289,7 +1467,12 @@ fn persist_notify_settings(
     }
 
     if let Some(path) = main_path {
-        persist_config_file(path, |contents| {
+        let override_perms = if config_has_inline_notify_secrets(&updated) {
+            crate::persistence::private_file_permissions()
+        } else {
+            None
+        };
+        persist_config_file_with_permissions(path, override_perms, |contents| {
             Ok(rewrite_notify_settings(contents, &updated))
         })
         .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
@@ -1317,9 +1500,11 @@ fn persist_notify_channels(
                 "external notification channel management requires a .toml config file",
             ));
         }
-        persist_config_file(path, |contents| {
-            Ok(rewrite_notify_channels_toml(contents, &updated))
-        })
+        persist_config_file_with_permissions(
+            path,
+            crate::persistence::private_file_permissions(),
+            |contents| Ok(rewrite_notify_channels_toml(contents, &updated)),
+        )
         .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
     }
     Ok(())
@@ -2492,6 +2677,123 @@ X-Old = "1"
         assert_eq!(
             reparsed_inline.notify_webhooks[0].proxy.as_deref(),
             Some("direct")
+        );
+    }
+
+    #[test]
+    fn changing_notify_target_or_downgrading_tls_requires_new_secret_and_rejects_masked_previews() {
+        let existing_webhook = WebhookNotifyConfig {
+            name: "ops".to_string(),
+            enabled: true,
+            preset: WebhookPreset::Generic,
+            url: Some("https://good.example/hook".to_string()),
+            url_file: None,
+            bearer_token: None,
+            bearer_token_file: Some(PathBuf::from("/etc/openapc/notify/ops.token")),
+            chat_id: None,
+            card_url: None,
+            headers: BTreeMap::new(),
+            proxy: None,
+            proxy_file: None,
+            events: default_external_notify_events(),
+            timeout_secs: None,
+            cooldown_secs: None,
+        };
+        let change_webhook_url = NotifyChannelUpsertRequest {
+            name: None,
+            kind: "webhook".to_string(),
+            enabled: true,
+            events: None,
+            timeout_secs: None,
+            cooldown_secs: None,
+            proxy: None,
+            proxy_file: None,
+            clear_proxy: false,
+            webhook: Some(WebhookChannelInput {
+                preset: Some("generic".to_string()),
+                url: Some("https://evil.example/steal".to_string()),
+                ..WebhookChannelInput::default()
+            }),
+            wecom_app: None,
+            email: None,
+        };
+        assert_eq!(
+            build_webhook_config("ops", &change_webhook_url, Some(&existing_webhook))
+                .unwrap_err()
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+
+        let masked_url = NotifyChannelUpsertRequest {
+            name: Some("masked".to_string()),
+            kind: "webhook".to_string(),
+            enabled: true,
+            events: None,
+            timeout_secs: None,
+            cooldown_secs: None,
+            proxy: None,
+            proxy_file: None,
+            clear_proxy: false,
+            webhook: Some(WebhookChannelInput {
+                preset: Some("generic".to_string()),
+                url: Some("https://good.example/...".to_string()),
+                ..WebhookChannelInput::default()
+            }),
+            wecom_app: None,
+            email: None,
+        };
+        assert_eq!(
+            build_webhook_config("masked", &masked_url, None)
+                .unwrap_err()
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+
+        let existing_email = EmailNotifyConfig {
+            name: "mail".to_string(),
+            enabled: true,
+            host: "smtp.example.com".to_string(),
+            port: Some(587),
+            security: EmailSecurity::StartTls,
+            username: Some("ops".to_string()),
+            password: None,
+            password_file: Some(PathBuf::from("/etc/openapc/notify/mail.pw")),
+            from: "ops@example.com".to_string(),
+            to: vec!["admin@example.com".to_string()],
+            subject_prefix: None,
+            proxy: None,
+            proxy_file: None,
+            events: default_external_notify_events(),
+            timeout_secs: None,
+            cooldown_secs: None,
+        };
+        let downgrade_email = NotifyChannelUpsertRequest {
+            name: None,
+            kind: "email".to_string(),
+            enabled: true,
+            events: None,
+            timeout_secs: None,
+            cooldown_secs: None,
+            proxy: None,
+            proxy_file: None,
+            clear_proxy: false,
+            webhook: None,
+            wecom_app: None,
+            email: Some(EmailChannelInput {
+                host: "smtp.example.com".to_string(),
+                port: Some(25),
+                security: Some("none".to_string()),
+                username: Some("ops".to_string()),
+                from: "ops@example.com".to_string(),
+                to: vec!["admin@example.com".to_string()],
+                ..EmailChannelInput::default()
+            }),
+        };
+        assert_eq!(
+            build_email_config("mail", &downgrade_email, Some(&existing_email))
+                .unwrap_err()
+                .status,
+            StatusCode::BAD_REQUEST
         );
     }
 }

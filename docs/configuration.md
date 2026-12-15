@@ -30,42 +30,43 @@ Command-line flags passed to `openapc-agent` override values loaded from the con
 | `serial_port` | None | Path such as `"/dev/ttyUSB0"` | Required when `driver = "serial"`. |
 | `serial_baud` | Auto-probe | e.g. `9600`, `57600`, `2400` | When omitted, OpenAPC probes MicroLink at `9600` and `57600` baud, then falls back to UPSLink at `2400` baud. Setting `2400` selects UPSLink directly. |
 | `mock_state_file` | None | File path | Optional for `driver = "mock"`. Reads `key=value` snapshot fields (`line_state`, `battery_capacity_percent`, `runtime_remaining_secs`, `load_percent`, etc.). Uses a built-in `online` snapshot when omitted. |
-| `low_runtime_secs` | `300` | Non-negative integer (seconds) | Remaining runtime threshold while `on_battery`. Live-editable via Web UI/API. |
+| `low_runtime_secs` | `300` | `0..=86400` (seconds) | Remaining runtime threshold while `on_battery`. Live-editable via Web UI/API. |
 | `low_battery_percent` | `15` | `0..=100` (%) | Battery capacity threshold while `on_battery`. Live-editable via Web UI/API. |
 | `output_load_threshold_percent` | `100` | `20..=100` (%) | Event-only threshold. Records an `output_load_high` event when current UPS load exceeds this value; does not trigger shutdown. Live-editable via Web UI/API. |
 | `turn_off_on_shutdown` | `false` | `true` / `false` | Opt-in UPS output power-off during automatic host shutdown. Only attempted when `shutdown.execute = true` as well. |
-| `turn_off_delay_secs` | `120` | Non-negative integer (seconds) | Delay sent to the UPS before it cuts output power. Keep this larger than `shutdown.grace_secs` and long enough for the OS to halt cleanly. |
+| `turn_off_delay_secs` | `120` | Non-negative integer (seconds) | Delay sent to the UPS before it cuts output power. When both `shutdown.execute` and `ups.turn_off_on_shutdown` are `true`, must be strictly greater than `shutdown.grace_secs.div_ceil(60).max(1) * 60`. |
 
 ### `[shutdown]`
 
 | Key | Default | Valid values / range | Notes |
 | --- | --- | --- | --- |
 | `execute` | `false` | `true` / `false` | Safety switch. `false` runs in dry-run mode (logs planned commands without shutting down the host or powering off the UPS). |
-| `delay_secs` | `60` | Non-negative integer (seconds) | Delay after low thresholds are confirmed before starting the host shutdown sequence. Live-editable via Web UI/API. |
-| `grace_secs` | `10` | Non-negative integer (seconds) | Additional grace interval used when queuing the host shutdown command before requesting UPS output power-off and immediate shutdown. Live-editable via Web UI/API. |
+| `delay_secs` | `60` | `0..=86400` (seconds) | Delay after low thresholds are confirmed before starting the host shutdown sequence. Live-editable via Web UI/API. |
+| `grace_secs` | `10` | `0..=86400` (seconds) | Additional grace interval added to the countdown and used when queuing `/sbin/shutdown -h +N` before requesting UPS output power-off and immediate shutdown. Live-editable via Web UI/API. |
 
 #### Shutdown Policy State Machine
 
 The shutdown policy in `src/agent/shutdown_policy.rs` operates conservatively to avoid false triggers from transient sensor glitches:
 
-1. **Confirmation**: While `line_state == "on_battery"`, OpenAPC requires **2 consecutive low samples** (`battery_capacity_percent <= low_battery_percent` or `runtime_remaining_secs <= low_runtime_secs`) before entering `Pending` (`shutdown_scheduled` event). A missing (`None`) sample resets the confirmation counter.
-2. **Pending Countdown**: Total delay is `delay_secs` (deadline tracked monotonically via `Instant`).
-   - If AC returns (`line_state == "online"`) or both battery and runtime thresholds recover before the deadline, the pending shutdown is cancelled (`Idle`).
-   - If UPS communication is lost while `Pending` and the deadline expires, OpenAPC proceeds to execute the scheduled shutdown.
-3. **Execution (`Started`)**: When the deadline is reached and thresholds are still low:
-   - Emits `shutdown_started` (which always bypasses external notification cooldowns).
+1. **Confirmation**: While `line_state == "on_battery"` (and not an online self-test/calibration where `ac_present=1`), OpenAPC requires **2 consecutive low samples** (`battery_capacity_percent <= low_battery_percent` or `runtime_remaining_secs <= low_runtime_secs`) before entering `Pending` (`shutdown_scheduled` event). A missing (`None`) sample before confirmation resets the counter; once confirmed, hysteresis (`+3%` battery / `+30s` runtime) prevents chatter around the boundary.
+2. **Pending Countdown**: Total countdown is `delay_secs + grace_secs` (tracked monotonically via `Instant`).
+   - Cancelling `Pending` due to AC return requires **2 consecutive `online` samples**; a single `online` glitch does not abort a pending shutdown.
+   - At the deadline, OpenAPC re-checks whether thresholds are still below their hysteresis recovery levels; if they recovered, the pending shutdown is cancelled (`Idle`).
+   - If UPS communication is lost (`Err` or `line_state == "unknown"`) while `Pending` and the deadline expires, OpenAPC proceeds to execute the scheduled shutdown and retries every 5 seconds on failure.
+3. **Execution (`Started`)**: When the deadline is reached and thresholds are still low (and no online calibration/self-test is active):
+   - Emits `shutdown_started` (which bypasses external notification cooldowns and flushes up to 3s when `shutdown.execute = true`).
    - If `shutdown.execute = true`:
-     - Queues host shutdown `grace_secs` in the future.
+     - Queues host shutdown (`/sbin/shutdown -h +<ceil(grace_secs / 60).max(1)>`).
      - If `ups.turn_off_on_shutdown = true`, requests delayed UPS output shutdown (`ups.turn_off_delay_secs`).
      - Executes immediate host shutdown.
    - If `shutdown.execute = false`, logs a dry-run planned command instead.
-4. **Online Recovery**: If input power returns `online` while in `Started` (for example in dry-run mode or when the host remained up), the state resets to `Idle`.
+4. **Online Recovery**: If input power returns `online` while in `Started` (for example in dry-run mode or when the host remained up), OpenAPC attempts `/sbin/shutdown -c` (when `shutdown.execute = true`) and resets the state to `Idle`.
 
 ### `[agent]`
 
 | Key | Default | Valid values / range | Notes |
 | --- | --- | --- | --- |
-| `poll_interval_secs` | `5` | Integer >= 1 (seconds) | UPS telemetry polling interval. Live-editable via Web UI/API. |
+| `poll_interval_secs` | `5` | `1..=3600` (seconds) | UPS telemetry polling interval. Live-editable via Web UI/API. |
 
 ### `[events]`
 

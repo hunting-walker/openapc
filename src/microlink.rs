@@ -2,9 +2,13 @@ use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::{app_error, AppResult};
+
+const MAX_DESCRIPTOR_STEPS: usize = 10_000;
+const MAX_DESCRIPTOR_USAGES: usize = 2_048;
+const MAX_BLOB_READ_DURATION: Duration = Duration::from_secs(30);
 
 pub const ACK: u8 = 254;
 pub const NAK: u8 = 253;
@@ -240,11 +244,28 @@ impl<T: DeviceTranslator> MicroLinkBlobReader<T> {
         }
 
         self.send_ack()?;
-        loop {
+        let deadline = Instant::now()
+            .checked_add(MAX_BLOB_READ_DURATION)
+            .unwrap_or_else(Instant::now);
+        let max_iterations = row_count.saturating_mul(2).max(4);
+
+        for expected_row in (1usize..).take(max_iterations) {
+            if Instant::now() >= deadline {
+                self.send_nak_best_effort();
+                return Err(app_error("microlink blob read exceeded total deadline"));
+            }
+
             let row = self.read_valid_row()?;
             if row.number == 0 {
                 self.send_nak_best_effort();
                 return Err(app_error("unexpected row 0 while reading microlink blob"));
+            }
+            if usize::from(row.number) != expected_row {
+                self.send_nak_best_effort();
+                return Err(app_error(format!(
+                    "unexpected microlink row {} (expected {expected_row})",
+                    row.number
+                )));
             }
 
             if !blob.set_row(row.clone()) {
@@ -256,11 +277,20 @@ impl<T: DeviceTranslator> MicroLinkBlobReader<T> {
             }
 
             if blob.is_last_row(&row) {
+                if blob.rows().iter().any(Option::is_none) {
+                    self.send_nak_best_effort();
+                    return Err(app_error("microlink blob is missing intermediate rows"));
+                }
                 return Ok(blob);
             }
 
             self.send_ack()?;
         }
+
+        self.send_nak_best_effort();
+        Err(app_error(
+            "microlink blob read exceeded row iteration limit",
+        ))
     }
 
     fn read_valid_row(&mut self) -> AppResult<Row> {
@@ -630,14 +660,9 @@ impl Blob {
 
         while remaining > 0 {
             let end = std::cmp::min(row_size, row_offset + remaining);
-            let zero_row;
             let row_data = match self.rows.get(row_index)? {
                 Some(row) if row.is_valid() => row.data_only(),
-                Some(_) => return None,
-                None => {
-                    zero_row = vec![0; row_size];
-                    &zero_row
-                }
+                _ => return None,
             };
 
             if row_data.len() < end {
@@ -820,6 +845,7 @@ struct DescriptorParser<'a> {
     atomic_described_start: isize,
     is_atomic: bool,
     end_descriptor: bool,
+    steps: usize,
 }
 
 impl<'a> DescriptorParser<'a> {
@@ -844,6 +870,7 @@ impl<'a> DescriptorParser<'a> {
             atomic_described_start: 0,
             is_atomic: false,
             end_descriptor: false,
+            steps: 0,
         }
     }
 
@@ -876,6 +903,10 @@ impl<'a> DescriptorParser<'a> {
         let mut skip_next = false;
         let mut value_size = 2usize;
         while self.descriptor_offset < self.descriptor.len() && !self.end_descriptor {
+            self.steps = self.steps.saturating_add(1);
+            if self.steps > MAX_DESCRIPTOR_STEPS {
+                return Err(app_error("microlink descriptor step limit exceeded"));
+            }
             let operator = self.descriptor[self.descriptor_offset];
             match operator {
                 0xF8 => {
@@ -1021,12 +1052,67 @@ impl<'a> DescriptorParser<'a> {
         let id = self.operand()?;
         let count = self.operand()?;
         self.advance_to_child()?;
+        if count == 0 {
+            return self.skip_collection_body(depth + 1);
+        }
         let child_start = self.descriptor_offset;
         let collection_path = format!("{path}{id:X}");
         for index in 0..count {
             self.descriptor_offset = child_start;
             let child_path = format!("{collection_path}[{index}].");
             self.parse_elements(depth + 1, child_path, usages)?;
+        }
+        Ok(())
+    }
+
+    fn skip_collection_body(&mut self, depth: usize) -> AppResult<()> {
+        if depth >= 40 {
+            return Err(app_error("microlink descriptor recursion limit exceeded"));
+        }
+        let mut value_size = 2usize;
+        while self.descriptor_offset < self.descriptor.len() && !self.end_descriptor {
+            self.steps = self.steps.saturating_add(1);
+            if self.steps > MAX_DESCRIPTOR_STEPS {
+                return Err(app_error("microlink descriptor step limit exceeded"));
+            }
+            match self.descriptor[self.descriptor_offset] {
+                0xF8 | 0xFE => {
+                    let _ = self.operand()?;
+                    self.advance_to_child()?;
+                    self.skip_collection_body(depth + 1)?;
+                }
+                0xFD => {
+                    let _ = self.operand()?;
+                    let _ = self.operand()?;
+                    self.advance_to_child()?;
+                    self.skip_collection_body(depth + 1)?;
+                }
+                0xF4 => {
+                    self.advance_to_child()?;
+                    self.skip_collection_body(depth + 1)?;
+                }
+                0xFF => {
+                    return Ok(());
+                }
+                0xF6 => {
+                    self.end_descriptor = true;
+                    return Ok(());
+                }
+                0xFC => {
+                    value_size = usize::from(self.operand()?);
+                }
+                0xFB | 0xF9 => {
+                    let _ = self.read_operand_bytes(value_size)?;
+                }
+                0xFA => {
+                    let _ = self.read_operand_bytes(value_size)?;
+                    let _ = self.read_operand_bytes(value_size)?;
+                }
+                _ => {
+                    value_size = 2;
+                }
+            }
+            self.descriptor_offset += 1;
         }
         Ok(())
     }
@@ -1113,6 +1199,9 @@ impl<'a> DescriptorParser<'a> {
         let usage = DescriptorUsage::new(path, id, self.usage_offset, self.row_size)?;
         let should_record = !skip && !matches!(id, 1..=3);
         if should_record {
+            if usages.len() >= MAX_DESCRIPTOR_USAGES {
+                return Err(app_error("microlink descriptor usage limit exceeded"));
+            }
             usages.push(usage.clone());
             self.current_usage_index = Some(usages.len() - 1);
         } else {
@@ -1745,5 +1834,56 @@ mod tests {
             translator.delay_between_write_and_read_ms(),
             HIGH_SPEED_SERIAL_DELAY_MS
         );
+    }
+
+    #[test]
+    fn blob_rejects_missing_rows_and_repeated_nonfinal_rows() {
+        let row0 = Row0::parse(descriptor_row0(3)).unwrap();
+        let mut incomplete = Blob::default();
+        assert!(incomplete.init(row0));
+        assert!(incomplete.set_row(Row::from_data(2, &[21; 12])));
+        assert!(incomplete.copy_device_descriptor_range(12, 12).is_none());
+
+        let looping = RecordingTranslator::new(vec![
+            descriptor_row0(3),
+            Row::from_data(1, &[1; 12]),
+            Row::from_data(1, &[1; 12]),
+            Row::from_data(2, &[2; 12]),
+        ]);
+        let mut reader = MicroLinkBlobReader::new(looping);
+        let err = reader
+            .read_blob()
+            .expect_err("repeated row 1 should fail")
+            .to_string();
+        assert!(err.contains("unexpected microlink row 1"));
+    }
+
+    #[test]
+    fn descriptor_parser_skips_zero_count_collection_array_and_bounds_expansion() {
+        // CollectionArray(id=1, count=0) [Namespace(2), usage=0x44, End, End], usage=0x20, EndDescriptor
+        let skip_bytes = [0xFD, 0x01, 0x00, 0xF8, 0x02, 0x44, 0xFF, 0xFF, 0x20, 0xF6];
+        let row0_header = [10, 32, 2, 0x12, 0x34, 5, 8, 0, 1, 0, 1, 0];
+        let mut full_row0 = vec![0u8; 32];
+        full_row0[..row0_header.len()].copy_from_slice(&row0_header);
+        full_row0[12..12 + skip_bytes.len()].copy_from_slice(&skip_bytes);
+        let row0 = Row0::parse(Row::from_data(0, &full_row0)).unwrap();
+        let mut blob = Blob::default();
+        assert!(blob.init(row0));
+        assert!(blob.set_row(Row::from_data(1, &[0u8; 32])));
+
+        let usages = parse_device_descriptor_usages(&blob).expect("parse zero-count array");
+        assert_eq!(usages.len(), 1);
+        assert_eq!(usages[0].fqun, "20");
+
+        // Nested CollectionArray(count=200) x CollectionArray(count=200) hits step/usage limit
+        let mut bomb_row0 = vec![0u8; 32];
+        bomb_row0[..row0_header.len()].copy_from_slice(&row0_header);
+        let bomb_bytes = [0xFD, 0x01, 200, 0xFD, 0x02, 200, 0x20, 0xFF, 0xFF, 0xF6];
+        bomb_row0[12..12 + bomb_bytes.len()].copy_from_slice(&bomb_bytes);
+        let bomb_r0 = Row0::parse(Row::from_data(0, &bomb_row0)).unwrap();
+        let mut bomb_blob = Blob::default();
+        assert!(bomb_blob.init(bomb_r0));
+        assert!(bomb_blob.set_row(Row::from_data(1, &[0u8; 32])));
+        assert!(parse_device_descriptor_usages(&bomb_blob).is_err());
     }
 }

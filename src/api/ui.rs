@@ -22,6 +22,7 @@ use super::ApiState;
 
 const X_CONTENT_TYPE_OPTIONS: HeaderName = HeaderName::from_static("x-content-type-options");
 const NOSNIFF: HeaderValue = HeaderValue::from_static("nosniff");
+const MAX_STATIC_ASSET_BYTES: u64 = 32 * 1024 * 1024;
 const ALLOW_GET_HEAD: HeaderValue = HeaderValue::from_static("GET, HEAD");
 const CACHE_IMMUTABLE: HeaderValue =
     HeaderValue::from_static("public, max-age=31536000, immutable");
@@ -379,6 +380,10 @@ fn read_directory_asset_sync(
         }));
     }
 
+    if chosen_meta.len() > MAX_STATIC_ASSET_BYTES {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
     let bytes = fs::read(&chosen_path).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Some(ResolvedAssetOutcome::Asset {
         served_path,
@@ -508,7 +513,9 @@ fn build_ok_response(
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, content_type)
         .header(CACHE_CONTROL, cache_control)
-        .header(X_CONTENT_TYPE_OPTIONS, NOSNIFF);
+        .header(X_CONTENT_TYPE_OPTIONS, NOSNIFF)
+        .header("x-frame-options", "DENY")
+        .header("referrer-policy", "no-referrer");
 
     if let Some(encoding) = content_encoding {
         response = response.header(CONTENT_ENCODING, HeaderValue::from_static(encoding));

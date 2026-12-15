@@ -847,6 +847,110 @@ describe('useOpenApc', () => {
     expect(eventKindMatchesFilter(conflictEvent, 'communication')).toBe(true)
     expect(eventKindMatchesFilter(conflictEvent, 'power')).toBe(false)
   })
+
+  it('rejects empty/invalid shutdownSeconds, resets confirmPowerOff on edit, and enforces single-flight controls', async () => {
+    let resolveSelfTest: ((response: Response) => void) | undefined
+    const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input), 'http://openapc.test').pathname
+      if (init?.method === 'POST' && path === '/api/v1/ups/self-tests') {
+        return new Promise<Response>((resolve) => {
+          resolveSelfTest = resolve
+        })
+      }
+      return successfulApiResponse(input)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const store = mountStore()
+    store.tokenDraft.value = 'secret'
+    await store.connect()
+    await flushPromises()
+    if (!store.authSession.value) {
+      throw new Error('auth session missing')
+    }
+    store.authSession.value.can_write = true
+    store.authSession.value.can_power_off = true
+
+    store.confirmPowerOff.value = true
+    store.shutdownSeconds.value = ''
+    await nextTick()
+    expect(store.confirmPowerOff.value).toBe(false)
+
+    store.confirmPowerOff.value = true
+    await store.scheduleOutputShutdown()
+    expect(countRequests(fetchMock, '/api/v1/ups/output-shutdowns')).toBe(0)
+    expect(store.error.value).toContain('non-negative integer')
+
+    const firstTest = store.runTestCommand('self-test')
+    const duplicateTest = store.runTestCommand('self-test')
+    expect(countRequests(fetchMock, '/api/v1/ups/self-tests')).toBe(1)
+
+    resolveSelfTest?.(jsonResponse({
+      command: 'self-test',
+      target: 'mock',
+      written: 1,
+      current: 1,
+      status: 'running'
+    }))
+    await Promise.all([firstTest, duplicateTest])
+    expect(countRequests(fetchMock, '/api/v1/ups/self-tests')).toBe(1)
+  })
+
+  it('validates apiBase, probes auth before persisting connection, resets drafts, and guards stale SSE 401s', async () => {
+    const store = mountStore()
+    store.tokenDraft.value = 'secret'
+    store.apiBaseDraft.value = 'ftp://invalid.example'
+    await store.connect()
+    expect(store.connected.value).toBe(false)
+    expect(store.error.value).toContain('http:// or https://')
+    expect(sessionStorage.getItem('openapc.token')).toBeNull()
+
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('network down')))
+    store.apiBaseDraft.value = ''
+    await store.connect()
+    expect(store.connected.value).toBe(false)
+    expect(store.error.value).toContain('network down')
+    expect(sessionStorage.getItem('openapc.token')).toBeNull()
+
+    const streamControllers: Array<ReadableStreamDefaultController<Uint8Array>> = []
+    let streamCount = 0
+    vi.stubGlobal('fetch', vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const path = new URL(String(input), 'http://openapc.test').pathname
+      if (path === '/api/v1/stream') {
+        streamCount += 1
+        if (streamCount === 1) {
+          return new Promise<Response>((resolve) => {
+            setTimeout(() => resolve(jsonResponse({ error: 'old stream 401' }, 401)), 50)
+          })
+        }
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            streamControllers.push(controller)
+          }
+        })
+        return Promise.resolve(new Response(body, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' }
+        }))
+      }
+      return successfulApiResponse(input)
+    }))
+
+    store.tokenDraft.value = 'token-one'
+    await store.connect()
+    expect(store.tokenDraft.value).toBe('')
+    expect(store.connected.value).toBe(true)
+
+    store.notifyDefaultsDraft.proxy = 'socks5h://user:pass@127.0.0.1:1080'
+    store.tokenDraft.value = 'token-two'
+    await store.connect()
+    await flushPromises()
+    expect(store.notifyDefaultsDraft.proxy).toBe('')
+
+    await vi.advanceTimersByTimeAsync(100)
+    await flushPromises()
+    expect(store.connected.value).toBe(true)
+  })
 })
 
 function mountStore(): OpenApcStore {
